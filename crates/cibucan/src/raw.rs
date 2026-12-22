@@ -53,7 +53,8 @@ impl Part {
 }
 
 /// What holds a unit's buffers, and how it gives them back. `release` is called exactly once for every unit, from
-/// whichever thread holds it last; `ready` answers whether a surface may be read now, and never sleeps.
+/// whichever thread holds it last; `ready` answers whether a surface may be read now, and never sleeps; `share`
+/// makes another unit on the same buffers.
 #[repr(C)]
 #[derive(Debug)]
 pub struct OwnerTable {
@@ -65,19 +66,34 @@ pub struct OwnerTable {
     pub release: unsafe extern "C" fn(ctx: *mut c_void, unit: *mut RawUnit),
     /// 1: ready; 0: not yet; negative: it never will be (the device failed). Null: always ready.
     pub ready: Option<unsafe extern "C" fn(ctx: *mut c_void, unit: *const RawUnit) -> i32>,
+    /// Writes into `out` another unit on the same buffers as `unit`, read-only, given back by itself: the buffers
+    /// are freed with the last of them. 0 when it did; negative when it cannot (`out` is then left empty). Null:
+    /// this owner's units are never shared. Whoever calls it clears [`WRITABLE`](crate::unit::flags::WRITABLE)
+    /// on `unit` as well.
+    pub share: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, unit: *const RawUnit, out: *mut RawUnit) -> i32,
+    >,
 }
 
 /// One unit as it crosses: fixed size, no name, no map, no text. Valid for any bit pattern; a slot whose `owner` is
 /// null is empty.
+///
+/// 256 bytes, four lines of a 64-byte cache: the parts in the first two and a half, then where it sits, then who
+/// gives it back.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RawUnit {
     /// Up to [`MAX_PARTS`]; `part_count` of them are used.
     pub parts: [Part; MAX_PARTS],
-    /// Where it begins on the flow's axis, in the axis's unit.
+    /// Where it begins on the flow's axis, in the axis's unit: where it is shown, cut and placed.
     pub start: i64,
     /// How long it is on the axis; 0 when the flow has no axis.
     pub length: u64,
+    /// The position on the axis it is to be handled by, for units that travel in another order than they are
+    /// placed (a unit that later ones are made from comes before them: placed at `start`, handled at `order`).
+    /// Equal to `start` otherwise: a producer whose units travel in the order they are placed writes `start` here
+    /// too. Where a unit sits, is cut and is placed, `start` wins; the order units are handed on in, `order` wins.
+    pub order: i64,
     /// [`flags`](crate::unit::flags).
     pub flags: u32,
     /// How many of `parts` are used.
@@ -92,20 +108,36 @@ pub struct RawUnit {
     pub fence_kind: u32,
     /// A fence the device signals when the surface is written, of `fence_kind`.
     pub fence: u64,
+    /// What changes with every unit and is no buffer (the changed rectangles of a screen, the levels measured over
+    /// one unit): `detail_len` bytes laid out as the flow's description names it (a fixed `repr(C)` layout its
+    /// form's owner declares), held by the same owner as the parts. Null when there is none. The core never reads
+    /// it.
+    pub detail: *const u8,
+    /// The bytes at `detail`.
+    pub detail_len: u64,
     /// Who gives it back: null for an empty slot.
     pub owner: *const OwnerTable,
     /// The owner's own pointer, handed to its table.
     pub ctx: *mut c_void,
     /// The owner's own number: which of its buffers this is.
     pub token: u64,
+    /// Zero: room for one more field without changing the size.
+    pub reserved2: u64,
 }
 
 const _: () = assert!(size_of::<Part>() == 40);
-const _: () = assert!(size_of::<RawUnit>() == 224);
+const _: () = assert!(size_of::<RawUnit>() == 256);
 const _: () = assert!(core::mem::offset_of!(RawUnit, start) == 160);
-const _: () = assert!(core::mem::offset_of!(RawUnit, flags) == 176);
-const _: () = assert!(core::mem::offset_of!(RawUnit, owner) == 200);
+const _: () = assert!(core::mem::offset_of!(RawUnit, order) == 176);
+const _: () = assert!(core::mem::offset_of!(RawUnit, flags) == 184);
+const _: () = assert!(core::mem::offset_of!(RawUnit, surface) == 192);
+const _: () = assert!(core::mem::offset_of!(RawUnit, detail) == 208);
+const _: () = assert!(core::mem::offset_of!(RawUnit, detail_len) == 216);
+const _: () = assert!(core::mem::offset_of!(RawUnit, owner) == 224);
+const _: () = assert!(core::mem::offset_of!(RawUnit, token) == 240);
 const _: () = assert!(align_of::<RawUnit>() == 8);
+const _: () = assert!(size_of::<OwnerTable>() == 32);
+const _: () = assert!(core::mem::offset_of!(OwnerTable, share) == 24);
 
 impl RawUnit {
     /// An empty slot.
@@ -113,6 +145,7 @@ impl RawUnit {
         parts: [Part::EMPTY; MAX_PARTS],
         start: 0,
         length: 0,
+        order: 0,
         flags: 0,
         part_count: 0,
         buffer: 0,
@@ -120,9 +153,12 @@ impl RawUnit {
         surface: 0,
         fence_kind: 0,
         fence: 0,
+        detail: ptr::null(),
+        detail_len: 0,
         owner: ptr::null(),
         ctx: ptr::null_mut(),
         token: 0,
+        reserved2: 0,
     };
 
     /// Whether the slot holds a unit.
@@ -147,6 +183,14 @@ pub trait Owner: Send + Sync + 'static {
         let _ = unit;
         1
     }
+
+    /// Another unit on the same buffers as `unit`, given back by itself through [`release`](Owner::release):
+    /// its parts, detail and token as this owner will know them again (`owner` and `ctx` are set by the caller).
+    /// `None`: this owner cannot share, which is the default.
+    fn share(&self, unit: &RawUnit) -> Option<RawUnit> {
+        let _ = unit;
+        None
+    }
 }
 
 struct Tables<O>(PhantomData<O>);
@@ -157,7 +201,41 @@ impl<O: Owner> Tables<O> {
         reserved: 0,
         release: release_shim::<O>,
         ready: Some(ready_shim::<O>),
+        share: Some(share_shim::<O>),
     };
+}
+
+/// # Safety
+///
+/// As [`ready_shim`]; `out` is valid for writing one record.
+unsafe extern "C" fn share_shim<O: Owner>(
+    ctx: *mut c_void,
+    unit: *const RawUnit,
+    out: *mut RawUnit,
+) -> i32 {
+    // SAFETY: the unit holds a count on the owner until it is released, so the pointer is live.
+    let owner = unsafe { &*ctx.cast_const().cast::<O>() };
+    // SAFETY: `unit` is valid for reading by this function's contract.
+    let raw = unsafe { &*unit };
+    let shared = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| owner.share(raw)))
+        .ok()
+        .flatten();
+    let made = match shared {
+        Some(mut made) => {
+            made.owner = &Tables::<O>::TABLE;
+            // SAFETY: `ctx` came from `Arc::into_raw` for the unit shared, which is still held: the count is live.
+            unsafe { Arc::increment_strong_count(ctx.cast_const().cast::<O>()) };
+            made.ctx = ctx;
+            made.flags &= !crate::unit::flags::WRITABLE;
+            made.part_count = made.part_count.min(MAX_PARTS as u8);
+            made
+        }
+        None => RawUnit::EMPTY,
+    };
+    let answer = if made.is_filled() { 0 } else { -1 };
+    // SAFETY: `out` is valid for writing one record by this function's contract.
+    unsafe { out.write(made) };
+    answer
 }
 
 /// # Safety
@@ -208,7 +286,8 @@ impl Unit {
     ///
     /// Each used part of `raw` is what [`buffer`](crate::unit::buffer) says it is, and for memory, `ptr` is valid
     /// for reading `len` and writing `capacity` bytes (writing only when [`flags::WRITABLE`](crate::unit::flags)
-    /// is set) until `owner` is asked to release it, with nothing else writing it meanwhile.
+    /// is set) until `owner` is asked to release it, with nothing else writing it meanwhile. The same holds of
+    /// `detail` for `detail_len` bytes when it is not null.
     pub unsafe fn owned_by<O: Owner>(owner: &Arc<O>, mut raw: RawUnit) -> Unit {
         raw.owner = &Tables::<O>::TABLE;
         raw.ctx = Arc::into_raw(Arc::clone(owner)).cast_mut().cast::<c_void>();
@@ -258,10 +337,111 @@ impl Unit {
         self.raw.flags
     }
 
-    /// Sets its place on the axis.
+    /// The position it is to be handled by: [`RawUnit::order`]. Equal to [`start`](Unit::start) unless set apart.
+    pub fn order(&self) -> i64 {
+        self.raw.order
+    }
+
+    /// Sets its place on the axis, and the order it is handled by to the same: call
+    /// [`set_order`](Unit::set_order) after it for a unit handled in another order.
     pub fn set_place(&mut self, start: i64, length: u64) {
         self.raw.start = start;
         self.raw.length = length;
+        self.raw.order = start;
+    }
+
+    /// Sets the position it is to be handled by, apart from where it is placed.
+    pub fn set_order(&mut self, order: i64) {
+        self.raw.order = order;
+    }
+
+    /// Its detail: the bytes laid out as the flow's description names; empty when it has none.
+    pub fn detail(&self) -> &[u8] {
+        if self.raw.detail.is_null() || self.raw.detail_len == 0 {
+            return &[];
+        }
+        let Ok(len) = usize::try_from(self.raw.detail_len) else {
+            return &[];
+        };
+        // SAFETY: a unit's detail is valid for reading `detail_len` bytes while it is held (`owned_by`'s contract).
+        unsafe { core::slice::from_raw_parts(self.raw.detail, len) }
+    }
+
+    /// Its detail to be written; `None` unless the unit is writable and has one.
+    pub fn detail_mut(&mut self) -> Option<&mut [u8]> {
+        if self.raw.flags & crate::unit::flags::WRITABLE == 0 || self.raw.detail.is_null() {
+            return None;
+        }
+        let len = usize::try_from(self.raw.detail_len).ok()?;
+        // SAFETY: a writable unit's detail is valid for writing `detail_len` bytes while it is held, and nothing
+        // else writes it (`owned_by`'s contract); `&mut self` makes this the only view.
+        Some(unsafe { core::slice::from_raw_parts_mut(self.raw.detail.cast_mut(), len) })
+    }
+
+    /// Another unit on the same buffers, read-only, given back by itself: the buffers are freed with the last of
+    /// the two. This one is no longer writable either. `None` when its owner cannot share.
+    pub fn share(&mut self) -> Option<Unit> {
+        // SAFETY: a held unit's owner table is live until it is released.
+        let table = unsafe { &*self.raw.owner };
+        if (table.size as usize) < core::mem::offset_of!(OwnerTable, share) + size_of::<usize>() {
+            return None;
+        }
+        let share = table.share?;
+        let mut out = RawUnit::EMPTY;
+        // SAFETY: the table's contract: `share` may be called on a held unit from any thread, and `out` is ours.
+        let answer = unsafe { share(self.raw.ctx, &self.raw, &mut out) };
+        if answer < 0 || !out.is_filled() {
+            return None;
+        }
+        self.raw.flags &= !crate::unit::flags::WRITABLE;
+        out.flags &= !crate::unit::flags::WRITABLE;
+        // SAFETY: the owner made `out` a unit of its own, to be released once, by its table's contract.
+        unsafe { Unit::from_raw(out) }
+    }
+
+    /// A copy of a unit in memory, its parts and detail in memory of its own, writable: what a tee does for an
+    /// owner that cannot share. Allocates. `None` for a surface or a range of a file.
+    pub fn copy(&self) -> Option<Unit> {
+        if self.raw.buffer != crate::unit::buffer::MEMORY {
+            return None;
+        }
+        let used = usize::from(self.raw.part_count);
+        let mut total = self.detail().len();
+        for at in 0..used {
+            total += self.bytes(at)?.len();
+        }
+        let mut bytes = Vec::with_capacity(total);
+        for at in 0..used {
+            bytes.extend_from_slice(self.bytes(at)?);
+        }
+        bytes.extend_from_slice(self.detail());
+        let mut copy = unit_of_vec(bytes);
+        let base = copy.raw.parts[0].ptr;
+        let mut raw = copy.raw;
+        let mut offset = 0usize;
+        for at in 0..used {
+            let len = self.raw.parts[at].len;
+            raw.parts[at] = Part {
+                // In bounds: the parts were copied one after another into this block.
+                ptr: base.wrapping_add(offset),
+                offset: 0,
+                len,
+                capacity: len,
+                stride: self.raw.parts[at].stride,
+            };
+            offset += len as usize;
+        }
+        raw.part_count = self.raw.part_count;
+        if self.raw.detail_len > 0 {
+            raw.detail = base.wrapping_add(offset).cast_const();
+            raw.detail_len = self.raw.detail_len;
+        }
+        raw.start = self.raw.start;
+        raw.length = self.raw.length;
+        raw.order = self.raw.order;
+        raw.flags = (self.raw.flags & !crate::unit::flags::LENT) | crate::unit::flags::WRITABLE;
+        copy.raw = raw;
+        Some(copy)
     }
 
     /// Sets the flags, keeping [`WRITABLE`](crate::unit::flags::WRITABLE) and
@@ -372,9 +552,13 @@ pub struct Pool {
 
 struct PoolShared {
     /// The buffers, one block each, from `Box::into_raw`: held as raw pointers so that no `Box` is ever moved or
-    /// borrowed while a unit writes through its pointer. Freed when the pool's last handle goes.
+    /// borrowed while a unit writes through its pointer. Freed when the pool's last handle goes. A buffer's detail,
+    /// when the pool has one, is the block's last `detail` bytes.
     blocks: Vec<*mut [u8]>,
     size: usize,
+    detail: usize,
+    /// How many units hold each buffer: more than one once shared.
+    holders: Vec<core::sync::atomic::AtomicU32>,
     free: std::sync::Mutex<Vec<u32>>,
     out: AtomicUsize,
     returned: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -407,6 +591,13 @@ impl core::fmt::Debug for Pool {
 
 impl Owner for PoolShared {
     fn release(&self, unit: &RawUnit) {
+        let Some(holders) = self.holders.get(unit.token as usize) else {
+            return;
+        };
+        // The last holder puts the buffer back.
+        if holders.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
         let mut free = self
             .free
             .lock()
@@ -421,29 +612,52 @@ impl Owner for PoolShared {
             returned();
         }
     }
+
+    fn share(&self, unit: &RawUnit) -> Option<RawUnit> {
+        self.holders
+            .get(unit.token as usize)?
+            .fetch_add(1, Ordering::AcqRel);
+        Some(*unit)
+    }
 }
 
 impl Pool {
     /// `count` buffers of `size` bytes each.
     pub fn new(count: usize, size: usize) -> Pool {
-        Pool::build(count, size, None)
+        Pool::build(count, size, 0, None)
     }
 
     /// The same, calling `returned` each time a buffer comes back: how a source that waits for room is woken.
     pub fn with_return(count: usize, size: usize, returned: Arc<dyn Fn() + Send + Sync>) -> Pool {
-        Pool::build(count, size, Some(returned))
+        Pool::build(count, size, 0, Some(returned))
     }
 
-    fn build(count: usize, size: usize, returned: Option<Arc<dyn Fn() + Send + Sync>>) -> Pool {
+    /// `count` buffers of `size` bytes, each with a detail of `detail` bytes ([`Unit::detail_mut`]), zeroed when
+    /// the pool is made and kept as the last unit left it.
+    pub fn with_detail(count: usize, size: usize, detail: usize) -> Pool {
+        Pool::build(count, size, detail, None)
+    }
+
+    fn build(
+        count: usize,
+        size: usize,
+        detail: usize,
+        returned: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Pool {
         let count = count.min(u32::MAX as usize);
         let blocks: Vec<*mut [u8]> = (0..count)
-            .map(|_| Box::into_raw(alloc::vec![0u8; size].into_boxed_slice()))
+            .map(|_| Box::into_raw(alloc::vec![0u8; size + detail].into_boxed_slice()))
+            .collect();
+        let holders = (0..count)
+            .map(|_| core::sync::atomic::AtomicU32::new(0))
             .collect();
         let free = (0..count as u32).rev().collect();
         Pool {
             shared: Arc::new(PoolShared {
                 blocks,
                 size,
+                detail,
+                holders,
                 free: std::sync::Mutex::new(free),
                 out: AtomicUsize::new(0),
                 returned,
@@ -460,14 +674,21 @@ impl Pool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop()?;
         self.shared.out.fetch_add(1, Ordering::AcqRel);
+        self.shared.holders[at as usize].store(1, Ordering::Release);
+        let block = self.shared.blocks[at as usize].cast::<u8>();
         let mut raw = RawUnit::EMPTY;
         raw.parts[0] = Part {
-            ptr: self.shared.blocks[at as usize].cast::<u8>(),
+            ptr: block,
             offset: 0,
             len: 0,
             capacity: self.shared.size as u64,
             stride: 0,
         };
+        if self.shared.detail > 0 {
+            // In bounds: the block is `size + detail` bytes.
+            raw.detail = block.wrapping_add(self.shared.size).cast_const();
+            raw.detail_len = self.shared.detail as u64;
+        }
         raw.part_count = 1;
         raw.buffer = crate::unit::buffer::MEMORY;
         raw.flags = crate::unit::flags::WRITABLE;
@@ -476,14 +697,14 @@ impl Pool {
         Some(unsafe { Unit::owned_by(&self.shared, raw) })
     }
 
-    /// Another handle on the same buffers.
+    /// Another handle on the same buffers (not a unit's [`share`](Unit::share)).
     pub fn share(&self) -> Pool {
         Pool {
             shared: Arc::clone(&self.shared),
         }
     }
 
-    /// How many buffers are out.
+    /// How many buffers are out: a buffer shared by several units counts once.
     pub fn out(&self) -> usize {
         self.shared.out.load(Ordering::Acquire)
     }
@@ -501,22 +722,35 @@ impl Pool {
 
 /// A unit over memory of its own, made once: for setup, a test, or memory a caller lends. Writable.
 pub fn unit_of_vec(bytes: Vec<u8>) -> Unit {
-    /// The block, from `Box::into_raw`, until it is given back.
-    struct Held(std::sync::Mutex<Option<Block>>);
+    /// The block, from `Box::into_raw`, until its last unit is given back; how many units hold it.
+    struct Held(std::sync::Mutex<(Option<Block>, usize)>);
     struct Block(*mut [u8]);
-    // SAFETY: the block is reached only through the unit's pointer and, once given back, by `release` alone.
+    // SAFETY: the block is reached only through its units' pointers and, once the last is given back, by `release`
+    // alone.
     unsafe impl Send for Block {}
     impl Owner for Held {
         fn release(&self, _: &RawUnit) {
-            let block = self
+            let mut held = self
                 .0
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.1 = held.1.saturating_sub(1);
+            let block = if held.1 == 0 { held.0.take() } else { None };
+            drop(held);
             if let Some(Block(block)) = block {
-                // SAFETY: from `Box::into_raw` below, taken out once; the unit that wrote through it is gone.
+                // SAFETY: from `Box::into_raw` below, taken out once; every unit that read through it is gone.
                 drop(unsafe { Box::from_raw(block) });
             }
+        }
+
+        fn share(&self, unit: &RawUnit) -> Option<RawUnit> {
+            let mut held = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.0.as_ref()?;
+            held.1 += 1;
+            Some(*unit)
         }
     }
     let len = bytes.len() as u64;
@@ -532,7 +766,7 @@ pub fn unit_of_vec(bytes: Vec<u8>) -> Unit {
     raw.part_count = 1;
     raw.buffer = crate::unit::buffer::MEMORY;
     raw.flags = crate::unit::flags::WRITABLE;
-    let owner = Arc::new(Held(std::sync::Mutex::new(Some(Block(block)))));
+    let owner = Arc::new(Held(std::sync::Mutex::new((Some(Block(block)), 1))));
     // SAFETY: the block is the owner's, which no one else reaches, and is freed only by `release`.
     unsafe { Unit::owned_by(&owner, raw) }
 }
@@ -870,6 +1104,90 @@ mod tests {
         assert!(unit.bytes(0).is_none());
         drop(unit);
         assert_eq!(Arc::strong_count(&owner), 1);
+    }
+
+    #[test]
+    fn a_shared_pool_buffer_goes_back_with_its_last_unit() {
+        let pool = Pool::new(1, 8);
+        let mut first = pool.take().expect("a buffer");
+        first.bytes_mut(0).expect("writable")[..2].copy_from_slice(b"hi");
+        first.set_len(0, 2);
+        first.set_place(10, 1);
+        first.set_order(7);
+        let second = first.share().expect("a pool shares");
+        assert!(first.bytes_mut(0).is_none(), "shared: no longer writable");
+        assert_eq!(second.bytes(0), Some(&b"hi"[..]));
+        assert_eq!((second.start(), second.order()), (10, 7));
+        assert_eq!(pool.out(), 1);
+        drop(first);
+        assert_eq!(pool.out(), 1, "the second still holds it");
+        assert!(pool.take().is_none());
+        drop(second);
+        assert_eq!(pool.out(), 0);
+        assert!(pool.take().is_some());
+    }
+
+    #[test]
+    fn a_shared_vec_unit_frees_its_memory_with_the_last() {
+        let mut unit = unit_of_vec(b"shared".to_vec());
+        let shares: Vec<Unit> = (0..3).map(|_| unit.share().expect("shares")).collect();
+        drop(unit);
+        for share in &shares {
+            assert_eq!(share.bytes(0), Some(&b"shared"[..]));
+        }
+        drop(shares);
+    }
+
+    #[test]
+    fn a_handle_whose_owner_cannot_share_is_not_shared_and_a_copy_is_memory_only() {
+        struct Plain;
+        impl Owner for Plain {
+            fn release(&self, _: &RawUnit) {}
+        }
+        let owner = Arc::new(Plain);
+        let mut unit = unit_of_handle(&owner, crate::unit::buffer::SURFACE, &[Part::EMPTY], 1, 0);
+        assert!(unit.share().is_none());
+        assert!(unit.copy().is_none());
+        drop(unit);
+        assert_eq!(Arc::strong_count(&owner), 1);
+    }
+
+    #[test]
+    fn a_copy_holds_every_part_and_the_detail() {
+        let pool = Pool::with_detail(1, 16, 4);
+        let mut unit = pool.take().expect("a buffer");
+        unit.bytes_mut(0).expect("writable")[..5].copy_from_slice(b"plane");
+        unit.set_len(0, 5);
+        unit.detail_mut()
+            .expect("a detail")
+            .copy_from_slice(&[1, 2, 3, 4]);
+        unit.set_place(3, 1);
+        unit.set_order(2);
+        let copy = unit.copy().expect("memory copies");
+        drop(unit);
+        assert_eq!(pool.out(), 0, "the copy holds nothing of the pool");
+        assert_eq!(copy.bytes(0), Some(&b"plane"[..]));
+        assert_eq!(copy.detail(), &[1, 2, 3, 4]);
+        assert_eq!((copy.start(), copy.order()), (3, 2));
+    }
+
+    #[test]
+    fn an_old_owner_table_without_share_is_read_only_as_far_as_it_declared() {
+        unsafe extern "C" fn release(_: *mut c_void, _: *mut RawUnit) {}
+        static OLD: OwnerTable = OwnerTable {
+            size: core::mem::offset_of!(OwnerTable, share) as u32,
+            reserved: 0,
+            release,
+            ready: None,
+            share: None,
+        };
+        let mut raw = RawUnit::EMPTY;
+        raw.owner = &OLD;
+        // SAFETY: the table releases nothing and the unit names no memory.
+        let mut unit = unsafe { Unit::from_raw(raw) }.expect("filled");
+        assert!(unit.share().is_none());
+        assert_eq!(unit.ready(), 1);
+        assert!(unit.detail().is_empty());
     }
 
     #[test]

@@ -272,6 +272,10 @@ pub struct Output {
     /// pages, a capture's flows.
     #[map(default)]
     pub repeats: bool,
+    /// Its units can be shared ([`Unit::share`](crate::unit::Unit::share)): one output fed to several steps costs
+    /// no copy. Without it a tee copies memory units, and a flow on a surface cannot be fed to several.
+    #[map(default)]
+    pub shares: bool,
 }
 
 impl Output {
@@ -301,6 +305,13 @@ impl Output {
     #[must_use]
     pub fn obeying(mut self, property: &str, compare: &[&str]) -> Output {
         self.obeys.push(Obeys::new(property, compare));
+        self
+    }
+
+    /// The same, its units shared without a copy.
+    #[must_use]
+    pub fn sharing(mut self) -> Output {
+        self.shares = true;
         self
     }
 }

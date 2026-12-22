@@ -16,8 +16,11 @@ cargo bench -p cibucan-benches --bench pass
 - Units come from a pool: nothing is allocated while the rounds run (proved apart in
   `testing/proofs/tests/allocations.rs`).
 - Cases: 64-byte units in batches of 16 and one at a time; one 1080p frame in three planes (3 110 400 bytes) and one
-  4K frame (12 441 600 bytes) a unit. The step never touches the bytes: only the unit record (224 bytes) moves.
+  4K frame (12 441 600 bytes) a unit. The step never touches the bytes: only the unit record (256 bytes) moves. Each
+  unit carries an `order` apart from its `start` and a 32-byte detail.
 - Beside them, a plain call of a function that takes and gives back the unit, and a copy of the unit's bytes.
+- What a tee costs a unit: `share` (another read-only unit on the same pooled buffer, both given back), timed sixteen
+  at a time, against `copy`, what a tee does for an owner that cannot share.
 
 ## Results
 
@@ -34,6 +37,17 @@ not measurements.
 | 64 B, one at a time | under the tick | under the tick | ≤ 200 ns | ≤ 400 ns | ≤ 800 ns |
 | 1080p, 3 planes | under the tick | 78 µs | ≤ 200 ns | ≤ 400 ns | ≤ 800 ns |
 | 4K, 3 planes | under the tick | 642 µs | ≤ 200 ns | ≤ 400 ns | ≤ 800 ns |
+
+With the 256-byte unit (order, detail and share added), 22 December 2026, the same machine:
+
+| case | 1 step | 2 steps | 4 steps | share, given back | a tee's copy (p50) |
+| --- | --- | --- | --- | --- | --- |
+| 64 B, batches of 16 | 31 ns | 62 ns | 125 ns | 31 ns | ≤ 100 ns |
+| 64 B, one at a time | ≤ 200 ns | ≤ 400 ns | ≤ 800 ns | 38 ns | ≤ 100 ns |
+| 1080p, 3 planes | ≤ 200 ns | ≤ 400 ns | ≤ 800 ns | 44 ns | 81 µs |
+| 4K, 3 planes | ≤ 200 ns | ≤ 400 ns | ≤ 800 ns | 44 ns | 2.3 ms |
+
+A share costs the same whatever the size; a copy of a 4K frame costs fifty thousand shares.
 
 Per call, a batch of 16 is offered in about 500 ns (p99 1.1 µs) and pulled in about 100 ns (p99 200 ns): about 31 ns
 and 6 ns per unit. One unit at a time, each offer and each pull reads one tick (p99 two). A step's cost does not

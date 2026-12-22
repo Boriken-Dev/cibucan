@@ -1,5 +1,7 @@
 //! The time one, two and four pass-through steps add per unit across a plugin boundary, for 64-byte units in
-//! batches and for 1080p and 4K planar pictures, beside a plain function call and a copy of the same bytes.
+//! batches and for 1080p and 4K planar pictures, beside a plain function call and a copy of the same bytes. Every
+//! unit carries an order apart from its start and a 32-byte detail. Then what a tee costs a unit: a share (another
+//! read-only unit on the same buffer, and both given back) against the copy made when an owner cannot share.
 //!
 //! Each call is timed by itself: one timer never spans two calls. A round offers a batch to the first step, pulls it,
 //! offers it to the next, and so on; each offer and each pull is a stage of its own, and what a unit costs is the
@@ -19,6 +21,10 @@ use cibucan::unit::{Pool, Slots, Unit};
 use cibucan::{RunHandle, Step};
 
 const ROUNDS: usize = 2_000;
+/// The bytes of each unit's detail.
+const DETAIL: usize = 32;
+/// Shares timed at once, so the timer's tick is divided among them.
+const SHARES: usize = 16;
 
 /// The nanoseconds of each call of one stage, kept in memory made before timing.
 struct Times(Vec<u64>);
@@ -67,7 +73,7 @@ fn open(step: &Arc<dyn Step>) -> RunHandle {
 /// One case through `depth` steps: each stage's median and 99th percentile per call, and the sum of medians per
 /// unit, in nanoseconds.
 fn through(step: &Arc<dyn Step>, case: &Case, depth: usize) -> (Vec<(String, u64, u64)>, f64) {
-    let pool = Pool::new(case.batch * 3, case.size);
+    let pool = Pool::with_detail(case.batch * 3, case.size, DETAIL);
     let mut runs: Vec<RunHandle> = (0..depth).map(|_| open(step)).collect();
     let mut slots: Vec<Slots> = (0..=depth).map(|_| Slots::new(case.batch)).collect();
     let mut offers: Vec<Times> = (0..depth).map(|_| Times::new()).collect();
@@ -77,6 +83,11 @@ fn through(step: &Arc<dyn Step>, case: &Case, depth: usize) -> (Vec<(String, u64
             let Some(mut unit) = pool.take() else { break };
             unit.set_len(0, case.size as u64);
             unit.set_stride(0, case.size as u64 / case.parts.max(1) as u64);
+            unit.set_place(round as i64, 1);
+            unit.set_order(round as i64 - 1);
+            if let Some(detail) = unit.detail_mut() {
+                detail[0] = round as u8;
+            }
             slots[0].put(unit).expect("room");
         }
         let timing = round >= 50;
@@ -176,6 +187,37 @@ fn main() {
             "memory copy: p50 {} ns, p99 {} ns per unit",
             copies.quantile(0.5),
             copies.quantile(0.99)
+        );
+        let pool = Pool::with_detail(1, case.size, DETAIL);
+        let mut shares = Times::new();
+        let mut held: Vec<Unit> = Vec::with_capacity(SHARES);
+        for _ in 0..ROUNDS {
+            let mut unit = pool.take().expect("a buffer");
+            unit.set_len(0, case.size as u64);
+            shares.time(|| {
+                for _ in 0..SHARES {
+                    held.push(unit.share().expect("a pool shares"));
+                }
+                held.clear();
+            });
+            drop(unit);
+        }
+        println!(
+            "share and give back: p50 {:.1} ns, p99 {:.1} ns per share",
+            shares.quantile(0.5) as f64 / SHARES as f64,
+            shares.quantile(0.99) as f64 / SHARES as f64
+        );
+        let mut copied = Times::new();
+        for _ in 0..ROUNDS.min(200) {
+            let mut unit = pool.take().expect("a buffer");
+            unit.set_len(0, case.size as u64);
+            let copy = copied.time(|| unit.copy().expect("memory copies"));
+            drop((copy, unit));
+        }
+        println!(
+            "a tee's copy (allocates): p50 {} ns, p99 {} ns per unit",
+            copied.quantile(0.5),
+            copied.quantile(0.99)
         );
         for depth in [1, 2, 4] {
             let (stages, per_unit) = through(&step, case, depth);

@@ -1,8 +1,9 @@
 //! What moves: units, the buffers they name, the pools they come from, and the slots they cross in.
 //!
-//! A [`Unit`] is a fixed-size record ([`RawUnit`], 224 bytes): up to [`MAX_PARTS`] parts, each a pointer or a
-//! handle with its length and stride; where it sits on the flow's axis; [`flags`]; and the owner it is given back
-//! to. It is move-only and given back exactly once, when whoever holds it last drops it, from any thread. Nothing
+//! A [`Unit`] is a fixed-size record ([`RawUnit`], 256 bytes, four cache lines): up to [`MAX_PARTS`] parts, each a
+//! pointer or a handle with its length and stride; where it sits on the flow's axis and the order it is handled by;
+//! [`flags`]; a detail laid out as the flow's description names; and the owner it is given back to. An owner may
+//! [`share`](Unit::share) a unit: another, read-only, on the same buffers, each given back by itself. It is move-only and given back exactly once, when whoever holds it last drops it, from any thread. Nothing
 //! in it is a name, a map or text: what the units of a flow are is said once, in the flow's description.
 //!
 //! Units cross a slot of the `cibucan_run` kind as one call for a whole batch: the caller's [`Slots`] viewed as

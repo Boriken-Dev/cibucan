@@ -12,6 +12,10 @@
 //! group are handed to the step as one stage ([`Stage::joined`]), and their units do not leave. An edge that needs a
 //! program is planned through only when [`Request::allow`] names programs; a need that is not met never is.
 //!
+//! A flow taken by several (stages, or the flows wanted) is a [`Tee`]: the runner hands each taker its own unit,
+//! shared without a copy when the edge that gives it says its units share, else copied, which the plan says. A flow
+//! on a surface whose units cannot be shared is never fed to several: that is no way.
+//!
 //! When there is no way, [`NoWay`] says why, for each flow wanted that could not be had.
 
 #![forbid(unsafe_code)]
@@ -109,6 +113,18 @@ pub struct Stage {
     pub gives: Vec<Described>,
 }
 
+/// One flow fed to several takers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
+pub struct Tee {
+    /// The flow.
+    pub source: Source,
+    /// How many take it: stages' inputs and flows wanted.
+    pub takers: u32,
+    /// Whether each taker but the first gets a copy of every unit, its units not being shared.
+    #[map(default)]
+    pub copies: bool,
+}
+
 /// The way found.
 #[derive(Debug, Clone, Default, PartialEq, ToValue, FromValue, Schema)]
 pub struct Plan {
@@ -118,6 +134,9 @@ pub struct Plan {
     pub outputs: Vec<Source>,
     /// What it costs.
     pub cost: f32,
+    /// The flows fed to several, and whether that copies.
+    #[map(default)]
+    pub tees: Vec<Tee>,
 }
 
 /// Why there is no way.
@@ -513,7 +532,59 @@ pub fn plan(request: &Request) -> Result<Plan, NoWay> {
     if !reasons.is_empty() {
         return Err(NoWay { reasons });
     }
-    Ok(extract(&search, &found))
+    let mut plan = extract(&search, &found);
+    plan.tees = tees(request, &plan).map_err(|reason| NoWay {
+        reasons: alloc::vec![reason],
+    })?;
+    Ok(plan)
+}
+
+/// The flows of `plan` taken by several, or why one cannot be.
+fn tees(request: &Request, plan: &Plan) -> Result<Vec<Tee>, String> {
+    let mut tees: Vec<Tee> = Vec::new();
+    let takers = plan
+        .stages
+        .iter()
+        .flat_map(|stage| stage.inputs.iter())
+        .chain(plan.outputs.iter());
+    for source in takers {
+        match tees.iter_mut().find(|tee| tee.source == *source) {
+            Some(tee) => tee.takers += 1,
+            None => tees.push(Tee {
+                source: *source,
+                takers: 1,
+                copies: false,
+            }),
+        }
+    }
+    tees.retain(|tee| tee.takers > 1);
+    for tee in &mut tees {
+        // A flow there is: what its feed's units are is not known here, so a copy is planned for.
+        let Some(stage_at) = tee.source.stage else {
+            tee.copies = true;
+            continue;
+        };
+        let stage = &plan.stages[stage_at as usize];
+        let output = stage.edges.last().and_then(|last| {
+            request.steps[stage.step as usize]
+                .edges
+                .iter()
+                .find(|edge| edge.name == *last)
+                .and_then(|edge| edge.gives.get(tee.source.at as usize))
+        });
+        let shares = output.is_some_and(|output| output.shares);
+        if !shares {
+            if let Some(on) = output.and_then(|output| output.on.as_deref()) {
+                return Err(format!(
+                    "a flow of form `{}` on `{on}` is taken by {} and its units cannot be shared",
+                    output.map_or("", |output| output.form.as_str()),
+                    tee.takers
+                ));
+            }
+            tee.copies = true;
+        }
+    }
+    Ok(tees)
 }
 
 /// The stages that make `found`, each once, in order.
@@ -634,6 +705,7 @@ fn extract(search: &Search<'_>, found: &[usize]) -> Plan {
         stages,
         outputs,
         cost,
+        tees: Vec::new(),
     }
 }
 

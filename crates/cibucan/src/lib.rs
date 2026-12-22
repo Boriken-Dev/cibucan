@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(unsafe_code)]
-// A unit that does not fit is handed back in `Err`: it is 224 bytes, and boxing it would allocate per unit.
+// A unit that does not fit is handed back in `Err`: it is 256 bytes, and boxing it would allocate per unit.
 #![allow(clippy::result_large_err)]
 
 extern crate alloc;

@@ -373,6 +373,8 @@ pub struct MockDevice {
     pub early: AtomicU64,
     /// How many asks a surface needs before it is ready.
     pub late_by: AtomicUsize,
+    /// Whether its surfaces may be shared: each share counts as one more out.
+    pub shares: core::sync::atomic::AtomicBool,
 }
 
 /// The surface kind of [`MockDevice`].
@@ -407,6 +409,14 @@ impl Owner for MockSurfaces {
             self.device.early.fetch_add(1, Ordering::AcqRel);
             0
         }
+    }
+
+    fn share(&self, unit: &RawUnit) -> Option<RawUnit> {
+        if !self.device.shares.load(Ordering::Acquire) {
+            return None;
+        }
+        self.device.out.fetch_add(1, Ordering::AcqRel);
+        Some(*unit)
     }
 }
 

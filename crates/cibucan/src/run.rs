@@ -6,6 +6,11 @@
 //! timer. A full queue stops its producer, which stops taking input, back to the feed; a live chain
 //! ([`Options::live`]) drops the oldest unit instead, marking the next one [`GAP`](crate::unit::flags::GAP).
 //!
+//! One output taken by several (stages or drains) is a tee: each taker has its own queue and goes at its own pace
+//! within its depth, and gets its own unit, [`share`](crate::unit::Unit::share)d from the one made, or a copy when
+//! its owner cannot share (memory only: a unit that can be neither ends the chain, failed). A taker whose queue is
+//! full holds the others back once their queues are full too, never more.
+//!
 //! However it ends (finished, cancelled, a run failing in the middle, a drain gone), every thread stops, every run
 //! is cancelled and dropped, and every unit held in a queue or a slot is given back.
 
@@ -215,6 +220,14 @@ impl Link {
         drop(state);
         self.consumer.wake();
         Ok(())
+    }
+
+    /// Whether a unit would go in without waiting.
+    fn has_room(&self, live: bool) -> bool {
+        live || {
+            let state = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            state.units.len() < state.depth
+        }
     }
 
     /// Takes the oldest unit, with its output; and whether the queue has ended and is empty.
@@ -468,11 +481,12 @@ impl Chain {
             let mut links = shared.links.lock().unwrap_or_else(PoisonError::into_inner);
             links.extend(outgoing.iter().map(|(_, link)| Arc::clone(link)));
         }
-        let links_from = |stage: Option<u32>, at: u32| -> Option<Arc<Link>> {
+        let links_from = |stage: Option<u32>, at: u32| -> Vec<Arc<Link>> {
             outgoing
                 .iter()
-                .find(|(source, _)| source.stage == stage && source.at == at)
+                .filter(|(source, _)| source.stage == stage && source.at == at)
                 .map(|(_, link)| Arc::clone(link))
+                .collect()
         };
 
         let mut threads = Vec::new();
@@ -597,7 +611,7 @@ fn failed(stage: Option<usize>, error: ProviderError) -> Ended {
 fn run_feed(
     mut feed: Box<dyn Feed>,
     waker: Waker,
-    link: Option<Arc<Link>>,
+    links: Vec<Arc<Link>>,
     shared: &Shared,
     options: Options,
 ) {
@@ -615,20 +629,28 @@ fn run_feed(
                 }
             }
         }
-        while let Some(unit) = slots.take() {
-            match &link {
-                Some(link) => match link.push(0, unit, options.live) {
-                    Ok(()) => moved = true,
-                    Err(unit) => {
+        let handed = (|| -> Result<(), ProviderError> {
+            while let Some(unit) = slots.take() {
+                if links.is_empty() {
+                    drop(unit);
+                    continue;
+                }
+                match push_all(links.iter(), 0, unit, options.live)? {
+                    None => moved = true,
+                    Some(unit) => {
                         let _ = slots.put(unit);
                         break;
                     }
-                },
-                None => drop(unit),
+                }
             }
+            Ok(())
+        })();
+        if let Err(error) = handed {
+            shared.end(failed(None, error));
+            break;
         }
         if !more && slots.is_empty() {
-            if let Some(link) = &link {
+            for link in &links {
                 link.end();
             }
             break;
@@ -738,7 +760,8 @@ fn run_stage(
     drop(run);
 }
 
-/// Hands the units of `slots` to the links of `output`, as many as there is room for. Answers whether any moved.
+/// Hands the units of `slots` to the links of `output` (every one of them: a tee), as many as there is room for.
+/// Answers whether any moved.
 fn deliver(
     output: u32,
     slots: &mut Slots,
@@ -746,27 +769,66 @@ fn deliver(
     rest: Option<&Arc<Link>>,
     options: Options,
 ) -> Result<bool, ProviderError> {
-    let link = outputs
-        .iter()
-        .find(|(at, _)| *at == output)
-        .map(|(_, link)| link)
-        .or(rest);
+    let named = outputs.iter().any(|(at, _)| *at == output);
     let mut moved = false;
     while let Some(unit) = slots.take() {
-        let Some(link) = link else {
+        let left = if named {
+            let links = outputs
+                .iter()
+                .filter(|(at, _)| *at == output)
+                .map(|(_, link)| link);
+            push_all(links, output, unit, options.live)?
+        } else if let Some(rest) = rest {
+            rest.push(output, unit, options.live).err()
+        } else {
             drop(unit);
-            moved = true;
-            continue;
+            None
         };
-        match link.push(output, unit, options.live) {
-            Ok(()) => moved = true,
-            Err(unit) => {
+        match left {
+            None => moved = true,
+            Some(unit) => {
                 let _ = slots.put(unit);
                 break;
             }
         }
     }
     Ok(moved)
+}
+
+/// Puts `unit` in every link of `links`: the unit itself in the first, and a share of it (or a copy) in each other.
+/// Hands it back untouched when one of them has no room; only this thread puts into them, so room seen stays.
+///
+/// # Errors
+///
+/// Bad value: the unit must go to several and can be neither shared nor copied.
+fn push_all<'a>(
+    links: impl Iterator<Item = &'a Arc<Link>> + Clone,
+    output: u32,
+    mut unit: Unit,
+    live: bool,
+) -> Result<Option<Unit>, ProviderError> {
+    if !links.clone().all(|link| link.has_room(live)) {
+        return Ok(Some(unit));
+    }
+    let mut links = links;
+    let Some(first) = links.next() else {
+        drop(unit);
+        return Ok(None);
+    };
+    for link in links {
+        let another = match unit.share() {
+            Some(another) => another,
+            None => unit.copy().ok_or_else(|| {
+                crate::error::bad_value(
+                    "a unit fed to several steps can be neither shared by its owner nor copied",
+                )
+            })?,
+        };
+        if let Err(back) = link.push(output, another, live) {
+            drop(back);
+        }
+    }
+    Ok(first.push(output, unit, live).err())
 }
 
 fn run_drain(

@@ -431,3 +431,71 @@ fn the_same_request_gives_the_same_plan() {
     let asked = device_steps(1.0);
     assert_eq!(plan(&asked), plan(&asked));
 }
+
+fn fed_to_two(output: Output) -> Request {
+    request(
+        vec![Described::new("a.source")],
+        vec![Want::of("a.left"), Want::of("a.right")],
+        vec![
+            step(
+                "make",
+                vec![edge("make", vec![Input::of("a.source")], vec![output], 1.0)],
+            ),
+            step(
+                "left",
+                vec![edge(
+                    "left",
+                    vec![Input::of("a.middle")],
+                    vec![Output::of("a.left")],
+                    1.0,
+                )],
+            ),
+            step(
+                "right",
+                vec![edge(
+                    "right",
+                    vec![Input::of("a.middle")],
+                    vec![Output::of("a.right")],
+                    1.0,
+                )],
+            ),
+        ],
+    )
+}
+
+#[test]
+fn one_flow_taken_by_two_is_a_tee_that_shares_when_its_units_do() {
+    let shared = plan(&fed_to_two(Output::of("a.middle").sharing())).expect("a way");
+    assert_eq!(
+        shared.tees,
+        vec![Tee {
+            source: Source {
+                stage: Some(0),
+                at: 0
+            },
+            takers: 2,
+            copies: false
+        }]
+    );
+    let copied = plan(&fed_to_two(Output::of("a.middle"))).expect("a way");
+    assert!(copied.tees[0].copies, "memory that is not shared is copied");
+}
+
+#[test]
+fn a_surface_that_cannot_be_shared_is_not_fed_to_two() {
+    let on = |output: Output| Output {
+        on: Some("a.device".to_string()),
+        ..output
+    };
+    let mut asked = fed_to_two(on(Output::of("a.middle")));
+    for step in &mut asked.steps[1..] {
+        step.edges[0].takes[0].on = vec!["a.device".to_string()];
+    }
+    let refused = plan(&asked).expect_err("no way");
+    assert!(refused.reasons[0].contains("cannot be shared"), "{refused}");
+    let mut shared = fed_to_two(on(Output::of("a.middle").sharing()));
+    for step in &mut shared.steps[1..] {
+        step.edges[0].takes[0].on = vec!["a.device".to_string()];
+    }
+    assert!(!plan(&shared).expect("a way").tees[0].copies);
+}

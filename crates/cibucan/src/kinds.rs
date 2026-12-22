@@ -77,6 +77,13 @@ pub trait Step: Send + Sync {
 /// `offer` the run takes units from the front, emptying each slot it takes; in `pull` it fills empty slots, and
 /// writes into a slot lent to it (flag [`LENT`](crate::unit::flags::LENT)), clearing the flag. Every filled slot
 /// holds a unit whose owner gives it back once; that is what each side promises the other.
+///
+/// **Hazard.** `offer` and `pull` are safe to call, yet the bytes they carry are followed as units: a caller that
+/// writes bytes it did not get from [`Slots`](crate::unit::Slots) forges units, and the run then frees or reads
+/// what they point at. From Rust, drive a run through [`RunHandle`](crate::flow::RunHandle), which only ever passes
+/// slots of real units; call these slots yourself only with bytes of an array of
+/// [`RawUnit`](crate::unit::RawUnit)s whose filled slots you own. The slot is bytes because the plugin interface
+/// carries no typed slice of records.
 #[guatiao::kind(object, name = "cibucan_run")]
 pub trait Run: Send {
     /// What holds now: [`readiness`]. Never waits.
