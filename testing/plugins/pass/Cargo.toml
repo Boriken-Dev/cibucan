@@ -1,0 +1,18 @@
+[package]
+name = "cibucan-test-pass"
+description = "A plugin library the tests load and nothing else does"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# A cdylib and nothing else: what a host maps, built for the tests beside them.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

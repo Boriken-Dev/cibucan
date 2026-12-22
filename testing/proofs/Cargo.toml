@@ -1,0 +1,28 @@
+[package]
+name = "cibucan-proofs"
+description = "What the core promises, proved across plugin libraries: an invented form, no allocation per unit, every unit given back however a chain ends, a device whose surfaces are late"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+guatiao = { workspace = true, features = ["load", "provider"] }
+
+[dev-dependencies]
+# Named so cargo builds their libraries beside the tests, which load them as a host would; never named in code.
+cibucan-test-flonk-maker = { path = "../plugins/flonk-maker" }
+cibucan-test-flonk-reader = { path = "../plugins/flonk-reader" }
+cibucan-test-pass = { path = "../plugins/pass" }
+
+# `deny`, not the workspace's `forbid`: the allocation proof's counting allocator implements `GlobalAlloc`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+std_instead_of_core = "warn"
+std_instead_of_alloc = "warn"

@@ -1,0 +1,21 @@
+[package]
+name = "cibucan-benches"
+description = "The time a pass-through step adds per unit across a plugin boundary, beside a plain call and a copy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bench]]
+name = "pass"
+harness = false
+
+[dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+cibucan-proofs = { path = "../testing/proofs" }
+# Named so cargo builds its library beside the bench, which loads it as a host would; never named in code.
+cibucan-test-pass = { path = "../testing/plugins/pass" }
+
+[lints]
+workspace = true

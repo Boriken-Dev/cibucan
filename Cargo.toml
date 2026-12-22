@@ -3,7 +3,7 @@ resolver = "3"
 # The core, media on top of it, what engines share, and each engine with its `plugin/` beside it: the engine is an
 # ordinary library and the plugin crate only names its provider for Guatiao. `examples` is a package of its own, so its
 # programs build with the workspace; `testing/` holds the plugin libraries the proofs load, and `benches/` the bench.
-members = ["crates/*", "crates/*/plugin", "examples"]
+members = ["crates/*", "crates/*/plugin", "examples", "testing/plugins/*", "testing/proofs", "benches"]
 
 [workspace.package]
 version = "0.0.0"
