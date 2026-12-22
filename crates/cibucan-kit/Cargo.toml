@@ -1,0 +1,20 @@
+[package]
+name = "cibucan-kit"
+description = "What a converter engine and its host share: a child process or a worker as a session, a conversion that falls back to the next device, MPEG-TS and fragmented MP4 followed and cut on the two-second clock, and a Matroska file read as a stream from a time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[dependencies]
+cibucan = { workspace = true }
+matroska-demuxer = { workspace = true }
+
+[dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

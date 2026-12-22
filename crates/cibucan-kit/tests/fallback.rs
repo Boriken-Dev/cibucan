@@ -1,0 +1,258 @@
+//! A conversion that fails goes on on the next candidate: given again what it was given when nothing was handed on
+//! yet, and from the same time, by asking for its input again, when something was.
+
+extern crate alloc;
+
+use alloc::sync::Arc;
+use core::time::Duration;
+use std::sync::Mutex;
+
+use cibucan::guatiao::library::{Object, ProviderError};
+use cibucan::models::Media;
+use cibucan::testing::drive;
+use cibucan::testing::mocks::Copying;
+use cibucan::{Session, SessionInfo, error, readiness};
+use cibucan_kit::mpegts::TsTracker;
+use cibucan_kit::{Fallback, Tracker};
+
+const TS: &str = "video/mp2t";
+
+fn packet(pid: u16, starts: bool, counter: u8, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![
+        0x47,
+        (u8::from(starts) << 6) | (pid >> 8) as u8,
+        pid as u8,
+        0x10 | (counter & 0x0f),
+    ];
+    packet.extend_from_slice(payload);
+    packet.resize(188, 0xff);
+    packet
+}
+
+fn section(table: u8, body: &[u8]) -> Vec<u8> {
+    let length = 5 + body.len() + 4;
+    let mut bytes = vec![0x00, table, 0xb0 | (length >> 8) as u8, length as u8];
+    bytes.extend_from_slice(&[0x00, 0x01, 0xc1, 0x00, 0x00]);
+    bytes.extend_from_slice(body);
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    bytes
+}
+
+/// A transport stream of MPEG-2 video from `from_ms` to `to_ms`, a picture a second, one a decoder can begin at
+/// every two seconds of the clock.
+fn stream(from_ms: u64, to_ms: u64) -> Vec<u8> {
+    let mut bytes = packet(0, true, 0, &section(0x00, &[0x00, 0x01, 0xf0, 0x00]));
+    bytes.extend(packet(
+        0x1000,
+        true,
+        0,
+        &section(
+            0x02,
+            &[0xe1, 0x00, 0xf0, 0x00, 0x02, 0xe1, 0x00, 0xf0, 0x00],
+        ),
+    ));
+    for (counter, time) in (from_ms..to_ms).step_by(1000).enumerate() {
+        let ticks = time * 90;
+        let stamp = [
+            0x21 | ((ticks >> 30) as u8 & 0x07) << 1,
+            (ticks >> 22) as u8,
+            ((ticks >> 15) as u8 & 0x7f) << 1 | 1,
+            (ticks >> 7) as u8,
+            (ticks as u8 & 0x7f) << 1 | 1,
+        ];
+        let mut payload = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5];
+        payload.extend_from_slice(&stamp);
+        let key = time % 2000 == 0;
+        payload.extend_from_slice(if key {
+            &[0, 0, 1, 0xb3]
+        } else {
+            &[0, 0, 1, 0x00]
+        });
+        bytes.extend(packet(0x100, true, counter as u8, &payload));
+        bytes.extend(packet(0x100, false, counter as u8, &[7; 32]));
+    }
+    bytes
+}
+
+/// The times a decoder can begin at in a transport stream, in order.
+fn begins(stream: &[u8]) -> Vec<u64> {
+    let mut tracker = TsTracker::new();
+    tracker.push(stream);
+    tracker
+        .cuts()
+        .iter()
+        .filter_map(|(_, time)| *time)
+        .collect()
+}
+
+/// A session that copies, and fails once so much of its output has been read.
+struct Failing {
+    inner: Copying,
+    read: usize,
+    after: usize,
+}
+
+impl Session for Failing {
+    fn poll(&mut self, interest: u32, timeout_ms: u32) -> Result<u32, ProviderError> {
+        if self.read >= self.after {
+            return Err(error::gone("the device stopped"));
+        }
+        self.inner.poll(interest, timeout_ms)
+    }
+    fn read(&mut self, dst: &mut [u8]) -> Result<i64, ProviderError> {
+        let room = (self.after - self.read).min(dst.len());
+        let got = self.inner.read(&mut dst[..room])?;
+        self.read += got as usize;
+        Ok(got)
+    }
+    fn write(&mut self, src: &[u8]) -> Result<i64, ProviderError> {
+        self.inner.write(src)
+    }
+    fn end_input(&mut self) -> Result<(), ProviderError> {
+        self.inner.end_input()
+    }
+    fn info(&mut self) -> Result<SessionInfo, ProviderError> {
+        self.inner.info()
+    }
+    fn close(&mut self) -> Result<(), ProviderError> {
+        self.inner.close()
+    }
+}
+
+fn copying() -> Copying {
+    Copying::new(
+        Media {
+            format: TS.to_string(),
+            ..Media::default()
+        },
+        None,
+        64 * 1024 * 1024,
+    )
+}
+
+type Told = Arc<Mutex<Vec<(String, Option<u64>)>>>;
+
+/// A fallback over `gpu`, which fails after `after` bytes of output, then `software`, which does not; and the opens
+/// and failures it told of.
+fn fallback(after: usize, input_again: bool) -> (Fallback, Told, Arc<Mutex<Vec<String>>>) {
+    let opened: Told = Arc::default();
+    let failed: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (opens, fails) = (Arc::clone(&opened), Arc::clone(&failed));
+    let session = Fallback::open(
+        vec![
+            "busy".to_string(),
+            "gpu".to_string(),
+            "software".to_string(),
+        ],
+        TS,
+        input_again,
+        Box::new(
+            move |candidate: &str, at: Option<u64>| -> Result<Object<dyn Session>, ProviderError> {
+                opens.lock().unwrap().push((candidate.to_string(), at));
+                match candidate {
+                    "busy" => Err(error::busy("every place is taken")),
+                    "gpu" => Ok(Failing {
+                        inner: copying(),
+                        read: 0,
+                        after,
+                    }
+                    .into_object()),
+                    _ => Ok(copying().into_object()),
+                }
+            },
+        ),
+        Box::new(move |candidate: &str, _why: &str| {
+            fails.lock().unwrap().push(candidate.to_string())
+        }),
+    )
+    .expect("one opens");
+    (session, opened, failed)
+}
+
+#[test]
+fn a_device_that_fails_before_anything_was_handed_on_is_replaced_unseen() {
+    let input = stream(0, 20_000);
+    let (mut session, opened, failed) = fallback(0, false);
+    let output = drive(&mut session, &input, Duration::from_secs(10)).expect("converted");
+    assert_eq!(output, input);
+    assert_eq!(session.current(), "software");
+    // Busy is no failure: it is not told of, and is not left out of later opens.
+    assert_eq!(*failed.lock().unwrap(), ["gpu"]);
+    assert_eq!(
+        opened
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["busy", "gpu", "software"]
+    );
+}
+
+#[test]
+fn a_device_that_fails_part_of_the_way_is_gone_on_from_the_same_time() {
+    let input = stream(0, 20_000);
+    // A third of the way through.
+    let (mut session, opened, failed) = fallback(input.len() / 3, true);
+    let mut output = Vec::new();
+    let mut buffer = vec![0u8; 4096];
+    let mut written = false;
+    let mut asked = None;
+    for _ in 0..10_000 {
+        if !written {
+            assert_eq!(session.write(&input).expect("taken") as usize, input.len());
+            session.end_input().expect("ended");
+            written = true;
+        }
+        let ready = session.poll(readiness::READABLE, 10).expect("polls");
+        if ready & readiness::AGAIN != 0 {
+            let again = session.info().expect("info").again.expect("where from");
+            assert_eq!(again.axis, "time");
+            // The host gives it again from a place a little before: a cue.
+            let begins_at = again.start - 1000;
+            session.again(begins_at).expect("goes on");
+            asked = Some(again.start);
+            let rest = stream(begins_at, 20_000);
+            assert_eq!(session.write(&rest).expect("taken") as usize, rest.len());
+            session.end_input().expect("ended");
+            continue;
+        }
+        if ready & readiness::READABLE != 0 {
+            let got = session.read(&mut buffer).expect("read") as usize;
+            output.extend_from_slice(&buffer[..got]);
+        } else if ready & readiness::ENDED != 0 {
+            break;
+        }
+    }
+    let asked = asked.expect("it asked for its input again");
+    assert_eq!(
+        asked % 2000,
+        0,
+        "from a place a decoder can begin at: {asked}"
+    );
+    assert_eq!(*failed.lock().unwrap(), ["gpu"]);
+    assert_eq!(
+        opened.lock().unwrap().last(),
+        Some(&("software".to_string(), Some(asked - 1000)))
+    );
+    // Every place to begin at, once and in order: nothing lost and nothing twice.
+    assert_eq!(
+        begins(&output),
+        (0..20_000).step_by(2000).collect::<Vec<u64>>()
+    );
+}
+
+#[test]
+fn without_the_input_again_a_failure_part_of_the_way_ends_the_session_with_why() {
+    let input = stream(0, 20_000);
+    let (mut session, _, failed) = fallback(input.len() / 3, false);
+    let ended = drive(&mut session, &input, Duration::from_secs(10)).expect_err("it failed");
+    assert!(ended.contains("could not go on elsewhere"), "{ended}");
+    assert_eq!(*failed.lock().unwrap(), ["gpu"]);
+}
+
+#[test]
+fn a_format_that_is_not_cut_is_handed_on_as_it_comes() {
+    assert!(Tracker::for_format("video/x-matroska").is_none());
+    assert!(Tracker::for_format(TS).is_some());
+}
