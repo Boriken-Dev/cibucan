@@ -5,16 +5,20 @@
 [![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](https://github.com/Boriken-Dev/cibucan/blob/main/LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/Boriken-Dev/cibucan/test.yml)](https://github.com/Boriken-Dev/cibucan/actions/workflows/test.yml)
 
-cibucan is **a shared, neutral converter: a client says what it can play, each engine says what it can do on
-this machine now, and a planner answers every way the client can have an item**, the original always among them. The
-contract names no engine and no single medium; FFmpeg is one engine of streams, with hardware decoding and encoding
-where a device proves it can.
+cibucan is **a shared, neutral converter: steps loaded from plugins say what they take and give, a planner finds
+the cheapest chain, and a runner moves units through it on threads**, without allocating per unit. The core names no
+medium and no engine; media, FFmpeg, pictures and text are crates on top of it.
 
 ## Features
 
-- **[`cibucan`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan)**: the Guatiao kind
-  `cibucan_converter`, formats as MIME types, open limits, ranges, the planner, and a contract suite with two mock
-  engines (streams, and pictures).
+- **[`cibucan`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan)**: units of up to four parts in
+  pools, batches across a plugin boundary, the Guatiao kind `cibucan_converter` (a step's edges and its run), the
+  pure planner and the runner with back-pressure. Forms are open names; `bytes` is one of them.
+- **[`cibucan-media`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-media)**: formats as MIME
+  types, open limits, ranges, picture and sound forms with typed views, the byte session engines of whole streams
+  implement, the planner of every way a client can have an item, and a contract suite with two mock engines.
+- **[`cibucan-pictures`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-pictures)** and
+  **[`cibucan-text`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-text)**: two small engines.
 - **[`cibucan-kit`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-kit)**: a child
   process or a worker as a session, a conversion that falls back to the next device from the same time, MPEG-TS and
   fragmented MP4 followed and cut on a two-second clock, and a Matroska file read from a time.
@@ -34,7 +38,8 @@ cibucan-ffmpeg = { git = "https://github.com/Boriken-Dev/cibucan", default-featu
 
 | Feature | Adds | Needed for |
 | --- | --- | --- |
-| `cibucan/testing` | the contract suite and mocks | testing an engine |
+| `cibucan/testing` | queues, pools, counting drains, a mock device, the step suite | testing a step |
+| `cibucan-media/testing` | the byte converter suite and mocks | testing a media engine |
 | `cibucan-ffmpeg/library` (default) | `ffmpeg-next` | conversions on FFmpeg's libraries; their development files to build |
 
 ## Quick start
@@ -50,8 +55,10 @@ with its output on the item's clock, and the pieces it is cut into on the two-se
 
 | Crate | Purpose |
 | --- | --- |
-| `cibucan` | the contract and the planner |
-| `cibucan-kit` | what engines and hosts share |
+| `cibucan` | units, the step kind, the planner and the runner |
+| `cibucan-media` | media forms, formats, limits and the media planner |
+| `cibucan-kit` | what engines of byte sessions and hosts share |
+| `cibucan-pictures`, `cibucan-text` | two engines, each with its `plugin/` |
 | `cibucan-ffmpeg` | the FFmpeg engine; `plugin/` is the library a host loads |
 | `examples` | how a host uses it |
 
@@ -61,7 +68,7 @@ Each crate's `AGENTS.md` is its API header.
 
 ```bash
 python tools/build.py
-cargo test --workspace --no-default-features --features cibucan/testing
+cargo test --workspace --no-default-features --features cibucan/testing,cibucan-media/testing
 ```
 
 The FFmpeg engine's `library` feature needs the development files of libavformat, libavcodec, libavfilter and

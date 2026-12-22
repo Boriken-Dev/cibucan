@@ -7,20 +7,29 @@ the repository fits together and how to work in it.
 
 | Path | What |
 | --- | --- |
-| `crates/cibucan/` | the contract: the kind, models, formats, limits, the planner, `testing` |
-| `crates/cibucan-kit/` | sessions over processes and threads, fallback across devices, trackers, the 2 s cutter, slicing |
+| `crates/cibucan/` | the core: units, pools, batches, the kinds `Step`, `Run` and `Signal`, the planner, the runner, `testing` |
+| `crates/cibucan-media/` | media on top of the core: formats, limits, typed views over a unit, the byte session kind, `plan` |
+| `crates/cibucan-kit/` | sessions over processes and threads, fallback across devices, trackers, the 2 s cutter, slicing, `ByteStep` |
 | `crates/cibucan-ffmpeg/` | the FFmpeg engine, its `plugin/` (one `providers!` line) and its worker and stand-in programs |
+| `crates/cibucan-pictures/` | still pictures through the `image` crate, and its `plugin/` |
+| `crates/cibucan-text/` | lines of text, split by a key into outputs found while running, and its `plugin/` |
+| `testing/plugins/` | plugin libraries the proofs load: an invented form known to two of them, a pass-through step |
+| `testing/proofs/` | the proofs across plugin boundaries: invented form, allocations, endings, a mock device |
+| `benches/` | the cost of a step across a plugin boundary; its `README.md` records the numbers |
 | `examples/` | a package of examples, built with the workspace |
 | `tools/` | `sdk.lock` (the only toolchain pin), `build.py` and `build.cfg` |
 
 ## Rules that are easy to miss
 
-- The contract names no engine and no single medium. The kind's name is in its attribute in `kinds.rs`; the crate
-  prefix is `PREFIX`. A quality profile, a device id's syntax and FFmpeg's names stay in the FFmpeg crate.
-- An engine depends on `cibucan` and `cibucan-kit` only.
+- The core names no medium, no file type and no engine; `tests/flows.rs` greps for such words. Media lives in
+  `cibucan-media`; a quality profile, a device id's syntax and FFmpeg's names stay in the FFmpeg crate.
+- `unsafe` lives only in `crates/cibucan/src/raw.rs`, each block with its reason; a test holds that list.
+- An engine depends on `cibucan`, and on `cibucan-media` and `cibucan-kit` when it works on media or bytes sessions.
 - Guatiao is pinned by commit, and declares `links`: one build holds one revision.
-- `include/cibucan.kinds.json` is generated: `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --test
-  description_is_current`. The kinds' hashes are pinned in `tests/contract.rs`; a change to a kind changes them.
+- `include/*.kinds.json` are generated: `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --test flows` and
+  `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan-media --test description_is_current`. The kinds' hashes are pinned in
+  `tests/flows.rs` and `tests/contract.rs`; a change to a kind changes them.
+- The FFmpeg engine runs the `ffmpeg` program only when its host says so (`command = true` or `mode = "command"`).
 - A command line is a list of words; nothing of an item's name, path or text reaches it.
 - Every text file is LF. No binary is committed: fixtures are made by the tests.
 
@@ -28,8 +37,8 @@ the repository fits together and how to work in it.
 
 ```bash
 python tools/build.py
-cargo clippy --workspace --all-targets --no-default-features --features cibucan/testing -- -D warnings
-cargo test --workspace --no-default-features --features cibucan/testing
+cargo clippy --workspace --all-targets --no-default-features --features cibucan/testing,cibucan-media/testing -- -D warnings
+cargo test --workspace --no-default-features --features cibucan/testing,cibucan-media/testing
 ```
 
 With FFmpeg's development files, `--all-features` builds the libraries' mode as well; CI does both, and runs the
