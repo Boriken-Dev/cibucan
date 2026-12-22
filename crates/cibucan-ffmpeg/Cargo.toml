@@ -30,11 +30,13 @@ test = false
 
 [dependencies]
 cibucan = { workspace = true }
+cibucan-media = { workspace = true }
 cibucan-kit = { workspace = true }
 ffmpeg-next = { workspace = true, optional = true }
 
 [dev-dependencies]
 cibucan = { workspace = true, features = ["testing"] }
+cibucan-media = { workspace = true, features = ["testing"] }
 
 [[test]]
 name = "real_ffmpeg"

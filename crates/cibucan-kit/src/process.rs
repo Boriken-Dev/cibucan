@@ -12,9 +12,9 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use cibucan::guatiao::library::ProviderError;
-use cibucan::{Session, readiness};
-use cibucan::{SessionInfo, error};
+use cibucan_media::guatiao::library::ProviderError;
+use cibucan_media::{Session, readiness};
+use cibucan_media::{SessionInfo, error};
 
 use crate::ReaderSession;
 use crate::feed::{Fed, Taken};
@@ -329,7 +329,7 @@ mod tests {
                 .expect_err("there is no such program");
         assert_eq!(
             refused.status,
-            cibucan::guatiao::Status::GUATIAO_ERR_NOT_FOUND
+            cibucan_media::guatiao::Status::GUATIAO_ERR_NOT_FOUND
         );
         assert!(
             refused

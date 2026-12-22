@@ -1,443 +1,433 @@
-//! The planner, by table: an item, what a client takes, the engines at hand, and the ways that come out.
+//! The planner, case by case.
 
-use alloc::string::{String, ToString};
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use super::*;
-use crate::models::{Cost, Device};
+use crate::model::{Cost, Edge, Edges, Input, Need, Output, compare};
 
-fn device(id: &str, kind: &str, encodes: &[&str]) -> Device {
-    Device {
-        id: id.to_string(),
-        name: id.to_string(),
-        kind: kind.to_string(),
-        decodes: encodes.iter().map(|codec| codec.to_string()).collect(),
-        encodes: encodes.iter().map(|codec| codec.to_string()).collect(),
-        at_once: None,
-    }
-}
-
-fn ability(from: &str, to: &str, lossless: bool, cpu: f32) -> Ability {
-    Ability {
-        from: from.to_string(),
-        to: to.to_string(),
-        limits: if lossless {
-            Vec::new()
-        } else {
-            limits::WELL_KNOWN
-                .iter()
-                .map(|name| name.to_string())
-                .collect()
-        },
-        options: None,
-        seek: crate::seek::BY_INPUT.to_string(),
-        streaming: true,
-        lossless,
-        devices: if lossless {
-            Vec::new()
-        } else {
-            vec![
-                device(
-                    "software",
-                    device_kind::SOFTWARE,
-                    &["h264", "hevc", "aac", "ac3"],
-                ),
-                device("gpu:0", device_kind::HARDWARE, &["h264", "hevc"]),
-            ]
-        },
+fn edge(name: &str, takes: Vec<Input>, gives: Vec<Output>, cost: f32) -> Edge {
+    Edge {
+        name: name.to_string(),
+        takes,
+        gives,
         cost: Cost {
-            cpu,
-            ratio: 1.0,
-            latency_ms: 0,
+            per_unit: cost,
+            ..Cost::default()
         },
+        ..Edge::default()
     }
 }
 
-/// An engine of picture and sound: repackages into a transport stream and an MP4, and converts into either.
-fn streams() -> Abilities {
-    Abilities {
-        engine: "streams".to_string(),
-        abilities: vec![
-            ability("video/*", "video/mp2t", true, 0.1),
-            ability("video/*", "video/mp4", true, 0.1),
-            ability(
-                "video/*",
-                "video/mp2t; codecs=\"avc1,hvc1,mp4a.40.2,ac-3\"",
-                false,
-                1.0,
-            ),
-            ability(
-                "video/*",
-                "video/mp4; codecs=\"avc1,hvc1,mp4a.40.2\"",
-                false,
-                1.0,
-            ),
-            ability("audio/*", "audio/aac", false, 0.3),
-        ],
-        failed: Vec::new(),
+fn step(name: &str, edges: Vec<Edge>) -> Edges {
+    Edges {
+        step: name.to_string(),
+        edges,
         why: None,
     }
 }
 
-/// An engine of still pictures: any into a grey one, held to a size, and its own limit of pages.
-fn pictures() -> Abilities {
-    Abilities {
-        engine: "pictures".to_string(),
-        abilities: vec![Ability {
-            from: "image/*".to_string(),
-            to: "image/x-portable-graymap".to_string(),
-            limits: vec![
-                limits::MAX_WIDTH.to_string(),
-                limits::MAX_HEIGHT.to_string(),
-                limits::MAX_EDGE.to_string(),
-                "max_pages".to_string(),
-            ],
-            options: None,
-            seek: crate::seek::NONE.to_string(),
-            streaming: false,
-            lossless: false,
-            devices: Vec::new(),
-            cost: Cost {
-                cpu: 0.2,
-                ratio: 1.0,
-                latency_ms: 0,
-            },
-        }],
-        failed: Vec::new(),
-        why: None,
-    }
-}
-
-fn item(format: &str, properties: &[(&str, u64)]) -> Media {
-    Media {
-        format: format.to_string(),
-        properties: properties
-            .iter()
-            .map(|(name, value)| (name.to_string(), *value))
-            .collect(),
-    }
-}
-
-fn accept(format: &str, limits: &[(&str, u64)]) -> Accept {
-    Accept {
-        format: format.to_string(),
-        limits: limits
-            .iter()
-            .map(|(name, value)| (name.to_string(), *value))
-            .collect(),
-    }
-}
-
-fn asked(input: Media, accepts: Vec<Accept>) -> Request {
+fn request(have: Vec<Described>, want: Vec<Want>, steps: Vec<Edges>) -> Request {
     Request {
-        input,
-        accepts,
-        limits: Limits::new(),
-        engines: vec![streams(), pictures()],
+        have,
+        want,
+        steps,
+        leaving: 1.0,
+        ..Request::default()
     }
 }
 
-/// Each way as a line: `route accepted? device: changes => output`.
-fn lines(ways: &[Way]) -> Vec<String> {
-    ways.iter()
-        .map(|way| {
-            let taken = if way.accepted { "+" } else { "-" };
-            let on = way.device.clone().unwrap_or_default();
-            format!("{taken}{} [{on}] => {}", describe(way), way.output.format)
-        })
+fn names(plan: &Plan) -> Vec<Vec<String>> {
+    plan.stages
+        .iter()
+        .map(|stage| stage.edges.clone())
         .collect()
 }
 
-const BROADCAST: &str = "video/mp2t; codecs=\"mp4v.61,ac-3\"";
-const H264_AAC_TS: &str = "video/mp2t; codecs=\"avc1,mp4a.40.2\"";
-const H264_AAC_MP4: &str = "video/mp4; codecs=\"avc1,mp4a.40.2\"";
-const H264_AAC_MKV: &str = "video/x-matroska; codecs=\"avc1.640028,mp4a.40.2\"";
-
 #[test]
-fn an_item_the_client_takes_as_it_is_is_the_original_first_and_alone() {
-    let ways = plan(&asked(
-        item(
-            H264_AAC_TS,
-            &[(property::HEIGHT, 1080), (property::WIDTH, 1920)],
-        ),
-        vec![accept(H264_AAC_TS, &[])],
+fn what_is_had_already_needs_no_stage() {
+    let plan = plan(&request(
+        vec![Described::new("a.thing")],
+        vec![Want::of("a.thing")],
+        Vec::new(),
     ))
-    .expect("a plan");
-    assert_eq!(lines(&ways), [format!("+original [] => {H264_AAC_TS}")]);
-    assert!(ways[0].spec.is_none() && ways[0].lossless);
+    .expect("a way");
+    assert!(plan.stages.is_empty());
+    assert_eq!(plan.outputs, vec![Source { stage: None, at: 0 }]);
 }
 
 #[test]
-fn a_limit_the_original_already_meets_changes_nothing() {
-    let ways = plan(&asked(
-        item(
-            H264_AAC_TS,
-            &[
-                (property::HEIGHT, 720),
-                (property::WIDTH, 1280),
-                (property::RATE_KBPS, 3000),
+fn the_cheapest_of_two_chains_is_taken() {
+    let steps = vec![step(
+        "s",
+        vec![
+            edge("direct", vec![Input::of("a")], vec![Output::of("c")], 5.0),
+            edge("a_to_b", vec![Input::of("a")], vec![Output::of("b")], 1.0),
+            edge("b_to_c", vec![Input::of("b")], vec![Output::of("c")], 1.0),
+        ],
+    )];
+    let plan = plan(&request(
+        vec![Described::new("a")],
+        vec![Want::of("c")],
+        steps,
+    ))
+    .expect("a way");
+    assert_eq!(
+        names(&plan),
+        vec![vec!["a_to_b".to_string()], vec!["b_to_c".to_string()]]
+    );
+    assert!((plan.cost - 2.0).abs() < 1e-6);
+}
+
+#[test]
+fn an_edge_takes_only_what_its_limits_accept() {
+    let steps = vec![step(
+        "s",
+        vec![
+            edge(
+                "small_only",
+                vec![Input::of("a").accepting(Limit::at_most("size", 10))],
+                vec![Output::of("b")],
+                1.0,
+            ),
+            edge("any", vec![Input::of("a")], vec![Output::of("b")], 3.0),
+        ],
+    )];
+    let big = Described::new("a").with("size", 20u64);
+    let plan = plan(&request(vec![big], vec![Want::of("b")], steps.clone())).expect("a way");
+    assert_eq!(names(&plan), vec![vec!["any".to_string()]]);
+    let small = Described::new("a").with("size", 5u64);
+    let plan = super::plan(&request(vec![small], vec![Want::of("b")], steps)).expect("a way");
+    assert_eq!(names(&plan), vec![vec!["small_only".to_string()]]);
+}
+
+#[test]
+fn a_wanted_limit_is_asked_of_an_edge_that_obeys_it() {
+    let steps = vec![step(
+        "s",
+        vec![edge(
+            "shrink",
+            vec![Input::of("a")],
+            vec![
+                Output::of("a")
+                    .keeping(0)
+                    .obeying("size", &[compare::AT_MOST]),
             ],
-        ),
-        vec![accept(
-            H264_AAC_TS,
-            &[(limits::MAX_HEIGHT, 1080), (limits::MAX_RATE_KBPS, 4000)],
+            1.0,
         )],
+    )];
+    let plan = plan(&request(
+        vec![Described::new("a").with("size", 100u64)],
+        vec![Want::of("a").holding(Limit::at_most("size", 10))],
+        steps,
     ))
-    .expect("a plan");
-    assert_eq!(ways[0].route, route::ORIGINAL);
-    assert!(ways[0].accepted);
-    assert_eq!(ways.len(), 1, "{:?}", lines(&ways));
+    .expect("a way");
+    assert_eq!(plan.stages.len(), 1);
+    assert_eq!(plan.stages[0].holds[0], vec![Limit::at_most("size", 10)]);
+    assert!(Limit::exactly("size", 10u64).holds(&plan.stages[0].gives[0].description));
 }
 
 #[test]
-fn another_container_is_a_repackaging_and_the_original_is_still_offered() {
-    let ways = plan(&asked(
-        item(H264_AAC_MKV, &[]),
-        vec![accept(H264_AAC_TS, &[])],
-    ))
-    .expect("a plan");
-    let lines = lines(&ways);
-    assert_eq!(
-        lines[0],
-        "+container: format video/x-matroska -> video/mp2t [] => video/mp2t; codecs=\"avc1,mp4a.40.2\""
-    );
-    // The original comes last, marked as not taken, for a client that asks for it anyway.
-    assert_eq!(
-        lines.last().map(String::as_str),
-        Some(format!("-original [] => {H264_AAC_MKV}").as_str())
-    );
-    let spec = ways[0].spec.as_ref().expect("a repackaging is opened");
-    assert!(spec.limits.is_empty(), "only the differences: {spec:?}");
-    assert_eq!(ways[0].engine, Some(0));
-    assert_eq!(ways[0].ability, Some(0), "the cheaper repackager first");
-}
-
-#[test]
-fn a_broadcast_is_converted_track_by_track_with_its_limits_named_one_by_one() {
-    let ways = plan(&asked(
-        item(
-            BROADCAST,
-            &[
-                (property::WIDTH, 1920),
-                (property::HEIGHT, 1080),
-                (property::INTERLACED, 1),
-            ],
-        ),
-        vec![accept(H264_AAC_TS, &[(limits::MAX_HEIGHT, 720)])],
-    ))
-    .expect("a plan");
-    let first = &ways[0];
-    assert_eq!(
-        describe(first),
-        "converted: picture mpeg2video -> h264, sound ac3 -> aac, max_height 1080 -> 720, deinterlace"
-    );
-    // Hardware over software for the same output.
-    assert_eq!(first.device.as_deref(), Some("gpu:0"));
-    assert!(first.hardware && !first.lossless);
-    assert_eq!(ways[1].device.as_deref(), Some("software"));
-    assert_eq!(ways[1].output, first.output);
-    assert_eq!(first.output.format, H264_AAC_TS);
-    assert_eq!(first.output.properties.get(property::HEIGHT), Some(720));
-    assert_eq!(first.output.properties.get(property::WIDTH), Some(1280));
-    assert_eq!(first.output.properties.get(property::INTERLACED), Some(0));
-    let spec = first.spec.as_ref().expect("a conversion is opened");
-    assert_eq!(spec.limits, Limits::new().with(limits::MAX_HEIGHT, 720));
-    assert_eq!(spec.device.as_deref(), Some("gpu:0"));
-    let stream = spec.stream.as_ref().expect("a stream says its detail");
-    assert_eq!(stream.deinterlace, Some(true));
-    assert_eq!(stream.input.interlaced, Some(true));
-    // The original is there, not taken.
-    let original = ways.last().expect("the original");
-    assert_eq!(
-        (original.route.as_str(), original.accepted),
-        (route::ORIGINAL, false)
-    );
-}
-
-#[test]
-fn a_limit_on_what_the_item_does_not_declare_is_enforced() {
-    let ways = plan(&asked(
-        item(H264_AAC_TS, &[]),
-        vec![accept(H264_AAC_TS, &[(limits::MAX_HEIGHT, 720)])],
-    ))
-    .expect("a plan");
-    assert_eq!(ways[0].route, route::CONVERTED);
-    assert_eq!(describe(&ways[0]), "converted: max_height -> 720");
-    assert!(!ways.last().expect("the original").accepted);
-}
-
-#[test]
-fn a_limit_on_a_medium_the_item_has_not_got_does_not_apply() {
-    let ways = plan(&asked(
-        item("audio/mpeg", &[(property::CHANNELS, 2)]),
-        vec![accept(
-            "audio/mpeg",
-            &[(limits::MAX_WIDTH, 640), (limits::MAX_CHANNELS, 2)],
+fn a_limit_nobody_can_hold_is_a_reason() {
+    let steps = vec![step(
+        "s",
+        vec![edge(
+            "copy",
+            vec![Input::of("a")],
+            vec![Output::of("b")],
+            1.0,
         )],
+    )];
+    let refused = plan(&request(
+        vec![Described::new("a")],
+        vec![Want::of("b").holding(Limit::at_most("size", 10))],
+        steps,
     ))
-    .expect("a plan");
-    assert_eq!(lines(&ways), ["+original [] => audio/mpeg"]);
+    .expect_err("no way");
+    assert!(
+        refused
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("cannot hold `size`")),
+        "{refused}"
+    );
 }
 
 #[test]
-fn sound_held_to_two_channels_is_mixed_down_as_stated() {
-    let ways = plan(&asked(
-        item(
-            "audio/mp4; codecs=\"mp4a.40.2\"",
-            &[(property::CHANNELS, 6)],
-        ),
-        vec![accept("audio/aac", &[(limits::MAX_CHANNELS, 2)])],
+fn a_form_nothing_gives_is_named() {
+    let refused = plan(&request(
+        vec![Described::new("a")],
+        vec![Want::of("zzz")],
+        Vec::new(),
     ))
-    .expect("a plan");
-    let way = &ways[0];
-    assert_eq!(way.route, route::CONVERTED, "{:?}", lines(&ways));
-    let stream = way
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.stream.as_ref())
-        .expect("a stream");
-    assert_eq!(stream.downmix.as_deref(), Some(crate::downmix::STEREO));
-    assert_eq!(way.output.properties.get(property::CHANNELS), Some(2));
-}
-
-#[test]
-fn the_clients_liking_orders_ways_that_change_as_much() {
-    let ways = plan(&asked(
-        item(H264_AAC_MKV, &[]),
-        vec![accept(H264_AAC_MP4, &[]), accept(H264_AAC_TS, &[])],
-    ))
-    .expect("a plan");
-    let essences: Vec<String> = ways
-        .iter()
-        .filter(|way| way.route == route::CONTAINER)
-        .map(|way| {
-            Format::parse(&way.output.format)
-                .expect("a format")
-                .essence()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(essences.first().map(String::as_str), Some("video/mp4"));
-    assert!(essences.iter().any(|essence| essence == "video/mp2t"));
-}
-
-#[test]
-fn an_original_the_client_takes_comes_before_any_change_whatever_its_liking() {
-    let ways = plan(&asked(
-        item(H264_AAC_TS, &[]),
-        vec![accept(H264_AAC_MP4, &[]), accept(H264_AAC_TS, &[])],
-    ))
-    .expect("a plan");
-    assert_eq!(ways[0].route, route::ORIGINAL);
-    assert!(ways[0].accepted);
-    assert_eq!(ways[1].route, route::CONTAINER);
-}
-
-#[test]
-fn a_picture_is_planned_like_a_film_with_its_own_engine_and_limits() {
-    let ways = plan(&asked(
-        item(
-            "image/x-portable-pixmap",
-            &[(property::WIDTH, 4000), (property::HEIGHT, 3000)],
-        ),
-        vec![accept("image/*", &[(limits::MAX_EDGE, 1000)])],
-    ))
-    .expect("a plan");
-    let lines = lines(&ways);
+    .expect_err("no way");
     assert_eq!(
-        lines,
-        [
-            "+converted: format image/x-portable-pixmap -> image/x-portable-graymap, max_edge 4000 -> 1000 [] => \
-             image/x-portable-graymap",
-            "-original [] => image/x-portable-pixmap",
+        refused.reasons,
+        vec!["nothing here gives form `zzz`".to_string()]
+    );
+}
+
+#[test]
+fn an_edge_of_two_inputs_fires_once_both_are_made() {
+    let steps = vec![
+        step(
+            "split",
+            vec![edge(
+                "split",
+                vec![Input::of("whole")],
+                vec![Output::of("left"), Output::of("right")],
+                1.0,
+            )],
+        ),
+        step(
+            "join",
+            vec![edge(
+                "join",
+                vec![Input::of("left"), Input::of("right")],
+                vec![Output::of("pair")],
+                1.0,
+            )],
+        ),
+    ];
+    let plan = plan(&request(
+        vec![Described::new("whole")],
+        vec![Want::of("pair")],
+        steps,
+    ))
+    .expect("a way");
+    assert_eq!(plan.stages.len(), 2);
+    assert_eq!(
+        plan.stages[1].inputs,
+        vec![
+            Source {
+                stage: Some(0),
+                at: 0
+            },
+            Source {
+                stage: Some(0),
+                at: 1
+            }
         ]
     );
-    assert_eq!(ways[0].engine, Some(1));
-    assert_eq!(ways[0].output.properties.get(property::WIDTH), Some(1000));
-    assert_eq!(ways[0].output.properties.get(property::HEIGHT), Some(750));
+}
+
+#[test]
+fn several_wanted_flows_share_their_stages() {
+    let steps = vec![step(
+        "s",
+        vec![
+            edge(
+                "open",
+                vec![Input::of("file")],
+                vec![Output::of("inner")],
+                1.0,
+            ),
+            edge(
+                "first",
+                vec![Input::of("inner")],
+                vec![Output::of("x")],
+                1.0,
+            ),
+            edge(
+                "second",
+                vec![Input::of("inner")],
+                vec![Output::of("y")],
+                1.0,
+            ),
+        ],
+    )];
+    let plan = plan(&request(
+        vec![Described::new("file")],
+        vec![Want::of("x"), Want::of("y")],
+        steps,
+    ))
+    .expect("a way");
+    assert_eq!(plan.stages.len(), 3, "{:?}", names(&plan));
+    assert!((plan.cost - 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_program_is_planned_through_only_when_the_host_allows_it() {
+    let mut by_program = edge("command", vec![Input::of("a")], vec![Output::of("b")], 0.5);
+    by_program.needs.push(Need {
+        kind: need::PROGRAM.to_string(),
+        name: "tool".to_string(),
+        amount: None,
+        met: true,
+    });
+    let library = edge("library", vec![Input::of("a")], vec![Output::of("b")], 2.0);
+    let steps = vec![step("s", vec![by_program.clone(), library])];
+    let mut asked = request(vec![Described::new("a")], vec![Want::of("b")], steps);
+    assert_eq!(
+        names(&plan(&asked).expect("a way")),
+        vec![vec!["library".to_string()]]
+    );
+    asked.allow.push(need::PROGRAM.to_string());
+    assert_eq!(
+        names(&plan(&asked).expect("a way")),
+        vec![vec!["command".to_string()]]
+    );
+    asked.steps = vec![step("s", vec![by_program])];
+    asked.allow.clear();
+    let refused = plan(&asked).expect_err("no way");
     assert!(
-        ways[0]
-            .spec
-            .as_ref()
-            .is_some_and(|spec| spec.stream.is_none())
+        refused
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("programs are not allowed")),
+        "{refused}"
     );
 }
 
 #[test]
-fn a_limit_nobody_knows_is_refused_by_name_and_one_an_engine_holds_is_planned() {
-    let unknown = plan(&asked(
-        item(H264_AAC_TS, &[]),
-        vec![accept(H264_AAC_TS, &[("max_loudness", 3)])],
+fn an_unmet_need_is_never_planned_through() {
+    let mut needs_device = edge(
+        "on_device",
+        vec![Input::of("a")],
+        vec![Output::of("b")],
+        1.0,
+    );
+    needs_device.needs.push(Need {
+        kind: need::DEVICE.to_string(),
+        name: "gpu0".to_string(),
+        amount: None,
+        met: false,
+    });
+    let refused = plan(&request(
+        vec![Described::new("a")],
+        vec![Want::of("b")],
+        vec![step("s", vec![needs_device])],
+    ))
+    .expect_err("no way");
+    assert!(
+        refused.reasons[0].contains("needs device `gpu0`"),
+        "{refused}"
+    );
+}
+
+fn device_steps(leaving: f32) -> Request {
+    let on = |output: Output| Output {
+        on: Some("dev.surface".to_string()),
+        ..output
+    };
+    let device_in = |form: &str| Input {
+        on: vec!["dev.surface".to_string()],
+        ..Input::of(form)
+    };
+    let mut upload = edge(
+        "upload",
+        vec![Input::of("raw")],
+        vec![on(Output::of("grid"))],
+        1.0,
+    );
+    upload.joins = Some("dev".to_string());
+    let mut scale = edge(
+        "scale",
+        vec![device_in("grid")],
+        vec![on(Output::of("scaled"))],
+        1.0,
+    );
+    scale.joins = Some("dev".to_string());
+    let mut download = edge(
+        "download",
+        vec![device_in("scaled")],
+        vec![Output::of("scaled")],
+        1.0,
+    );
+    download.joins = Some("dev".to_string());
+    let cpu_grid = edge(
+        "cpu_grid",
+        vec![Input::of("raw")],
+        vec![Output::of("grid")],
+        1.0,
+    );
+    let cpu_scale = edge(
+        "cpu_scale",
+        vec![Input::of("grid")],
+        vec![Output::of("scaled")],
+        2.5,
+    );
+    Request {
+        have: vec![Described::new("raw")],
+        want: vec![Want::of("scaled")],
+        steps: vec![
+            step("device", vec![upload, scale, download]),
+            step("cpu", vec![cpu_grid, cpu_scale]),
+        ],
+        leaving,
+        ..Request::default()
+    }
+}
+
+#[test]
+fn neighbours_of_one_group_are_joined_into_one_stage() {
+    let plan = plan(&device_steps(1.0)).expect("a way");
+    assert_eq!(plan.stages.len(), 1, "{:?}", names(&plan));
+    assert!(plan.stages[0].joined);
+    assert_eq!(
+        plan.stages[0].edges,
+        vec![
+            "upload".to_string(),
+            "scale".to_string(),
+            "download".to_string()
+        ]
+    );
+}
+
+#[test]
+fn leaving_a_device_costs() {
+    // Within the group leaving costs nothing; across steps it does. With the device's units made to leave it,
+    // dearly, the processor's way wins.
+    let mut asked = device_steps(1.0);
+    asked.steps[0].edges[1].joins = None;
+    asked.steps[0].edges[2].joins = None;
+    asked.leaving = 10.0;
+    let plan = plan(&asked).expect("a way");
+    assert_eq!(
+        names(&plan),
+        vec![vec!["cpu_grid".to_string()], vec!["cpu_scale".to_string()]]
+    );
+}
+
+#[test]
+fn the_search_is_bounded() {
+    // Forty forms from one, and what is wanted is behind the last of them.
+    let mut edges: Vec<Edge> = (0..40)
+        .map(|at| {
+            edge(
+                &alloc::format!("e{at}"),
+                vec![Input::of("n")],
+                vec![Output::of(&alloc::format!("f{at}"))],
+                1.0,
+            )
+        })
+        .collect();
+    edges.push(edge(
+        "last",
+        vec![Input::of("f39")],
+        vec![Output::of("wanted")],
+        1.0,
     ));
-    assert_eq!(
-        unknown,
-        Err(PlanError::UnknownLimit("max_loudness".to_string()))
+    let mut asked = request(
+        vec![Described::new("n")],
+        vec![Want::of("wanted")],
+        vec![step("s", edges)],
     );
-    assert_eq!(
-        unknown.expect_err("refused").to_string(),
-        "no output here can be held to the limit `max_loudness`"
-    );
-    let held = plan(&asked(
-        item("image/png", &[("pages", 40)]),
-        vec![accept("image/*", &[("max_pages", 10)])],
-    ))
-    .expect("a limit an engine holds");
-    assert_eq!(
-        describe(&held[0]),
-        "converted: format image/png -> image/x-portable-graymap, max_pages 40 -> 10"
+    assert!(plan(&asked).is_ok());
+    asked.most = 8;
+    let refused = plan(&asked).expect_err("no way");
+    assert!(
+        refused
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stopped at 8 flows")),
+        "{refused}"
     );
 }
 
 #[test]
-fn a_format_that_does_not_read_is_refused_with_its_place() {
-    assert_eq!(
-        plan(&asked(item("video", &[]), Vec::new())),
-        Err(PlanError::InputFormat)
-    );
-    assert_eq!(
-        plan(&asked(
-            item(H264_AAC_TS, &[]),
-            vec![accept(H264_AAC_TS, &[]), accept("mp4", &[])]
-        )),
-        Err(PlanError::AcceptedFormat(1))
-    );
-}
-
-#[test]
-fn with_no_engine_at_hand_the_original_is_all_there_is() {
-    let mut request = asked(item(BROADCAST, &[]), vec![accept(H264_AAC_TS, &[])]);
-    request.engines.clear();
-    let ways = plan(&request).expect("a plan");
-    assert_eq!(lines(&ways), [format!("-original [] => {BROADCAST}")]);
-    assert_eq!(first_conversion(&ways), None);
-}
-
-#[test]
-fn the_limits_asked_besides_the_clients_hold_too_at_the_tighter_value() {
-    let mut request = asked(
-        item(
-            H264_AAC_TS,
-            &[(property::HEIGHT, 1080), (property::WIDTH, 1920)],
-        ),
-        vec![accept(H264_AAC_TS, &[(limits::MAX_HEIGHT, 720)])],
-    );
-    request.limits = Limits::new().with(limits::MAX_HEIGHT, 480);
-    let ways = plan(&request).expect("a plan");
-    assert_eq!(describe(&ways[0]), "converted: max_height 1080 -> 480");
-    assert_eq!(ways[0].output.properties.get(property::WIDTH), Some(852));
-}
-
-#[test]
-fn a_rate_held_lower_than_the_items_is_one_change() {
-    let ways = plan(&asked(
-        item(H264_AAC_TS, &[(property::RATE_KBPS, 8000)]),
-        vec![accept(H264_AAC_TS, &[(limits::MAX_RATE_KBPS, 3000)])],
-    ))
-    .expect("a plan");
-    assert_eq!(describe(&ways[0]), "converted: max_rate_kbps 8000 -> 3000");
-    assert_eq!(
-        ways[0].output.properties.get(property::RATE_KBPS),
-        Some(3000)
-    );
+fn the_same_request_gives_the_same_plan() {
+    let asked = device_steps(1.0);
+    assert_eq!(plan(&asked), plan(&asked));
 }

@@ -8,12 +8,12 @@ use core::time::Duration;
 use std::io::Read;
 use std::process::ExitCode;
 
-use cibucan::limits::{Limits, MAX_HEIGHT};
-use cibucan::models::Media;
-use cibucan::plan::first_conversion;
-use cibucan::{Accept, Converter, Request, Session, StreamSpec, plan, readiness};
 use cibucan_ffmpeg::{FfmpegConfig, FfmpegConverter};
 use cibucan_kit::{Cutter, slice};
+use cibucan_media::limits::{Limits, MAX_HEIGHT};
+use cibucan_media::models::Media;
+use cibucan_media::plan::first_conversion;
+use cibucan_media::{Accept, ByteConverter, Request, Session, StreamSpec, plan, readiness};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

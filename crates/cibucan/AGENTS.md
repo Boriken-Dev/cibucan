@@ -1,80 +1,115 @@
 # cibucan — API header
 
-The converter contract: a Guatiao kind any engine implements, the models that cross it, formats as MIME types, open
-limits, and a pure planner of every way a client can have an item. It names no engine and no single medium. It is
-written against `core` and `alloc`; `unsafe` is forbidden. Feature `testing`: the contract suite and two mock engines.
+The core: flows, not media. A Guatiao kind any engine implements as steps over open forms, fixed-size units passed by
+reference from pools, a pure planner of the cheapest chain, and a runner on threads. It names no medium, no way of
+encoding one, no file type and no engine (`tests/flows.rs` holds a list of such words).
+`unsafe` is in `src/raw.rs` alone. Feature `testing`: a pass-through step, a test queue, a mock device, counting
+feeds and drains, the contract suite.
 
 ## Kinds
 
 ```rust
 // kind "cibucan_converter"
-pub trait Converter: Send + Sync {
-    fn abilities(&self) -> Result<Abilities, ProviderError>;          // what it can do here, now
-    fn open(&self, spec: Spec) -> Result<Object<dyn Session>, ProviderError>;
+pub trait Step: Send + Sync {
+    fn edges(&self) -> Result<Edges, ProviderError>;                                  // what it can do here, now
+    fn open(&self, open: Open, signal: Object<dyn Signal>) -> Result<Object<dyn Run>, ProviderError>;
     fn notices(&self) -> Result<Vec<Notice>, ProviderError> { Ok(vec![]) }
+    fn options(&self) -> Result<Value, ProviderError> { Ok(Value::null()) }           // its options' schema
 }
-// object kind "cibucan_session"
-pub trait Session: Send {
-    fn poll(&mut self, interest: u32, timeout_ms: u32) -> Result<u32, ProviderError>; // readiness bits
-    fn read(&mut self, dst: &mut [u8]) -> Result<i64, ProviderError>;
-    fn write(&mut self, src: &[u8]) -> Result<i64, ProviderError>;
-    fn end_input(&mut self) -> Result<(), ProviderError>;   // no more input; output finishes
-    fn info(&mut self) -> Result<SessionInfo, ProviderError>;
-    fn close(&mut self) -> Result<(), ProviderError>;       // ends now
-    fn again(&mut self, begins_at: u64) -> Result<(), ProviderError>; // default: unsupported
+// object kind "cibucan_run": every slot answers at once, none waits
+pub trait Run: Send {
+    fn poll(&mut self) -> Result<u32, ProviderError>;                                 // readiness bits
+    fn offer(&mut self, input: u32, units: &mut [u8]) -> Result<u64, ProviderError>;  // takes from the front
+    fn pull(&mut self, output: u32, units: &mut [u8]) -> Result<u64, ProviderError>;  // fills empty and lent slots
+    fn end(&mut self, input: u32) -> Result<(), ProviderError>;
+    fn outputs(&mut self) -> Result<u32, ProviderError>;                              // grows for a repeating output
+    fn describe(&mut self, output: u32) -> Result<Map, ProviderError>;
+    fn progress(&mut self) -> Result<Progress, ProviderError>;
+    fn cancel(&mut self) -> Result<(), ProviderError>;
 }
-pub mod readiness { READABLE = 1, WRITABLE = 2, ENDED = 4, AGAIN = 8 }
-pub const PREFIX: &str = "cibucan";   // every kind and crate of the family begins with it
-pub const KINDS: &[Describe];               // for kind_document: include/cibucan.kinds.json
+// object kind "cibucan_signal"
+pub trait Signal: Send + Sync { fn wake(&self); }                                     // any thread, never waits
+pub mod readiness { OUTPUT = 1, ROOM = 2, ENDED = 4, CHANGED = 8 }
+pub mod moved { ENDED = 1 << 32, CHANGED = 1 << 33, FULL = 1 << 34, count(answer) -> u32 }
+pub const PREFIX: &str = "cibucan"; pub const BYTES: &str = "bytes"; pub const KINDS: &[Describe];
 ```
 
-`AGAIN`: the session wants its input again from `SessionInfo::again` (a `Range` on the item's clock); the host calls
-`again(start)` and writes from there. Only a session whose spec said `StreamSpec::input_again` asks.
+`offer` and `pull` answer the count of units moved in the low 32 bits and `moved` bits above. A unit slot is the bytes
+of an array of `RawUnit`s; a slot whose owner is null is empty.
 
-## Models
+## Models (setup only, never per unit)
 
-- `Abilities { engine, abilities: Vec<Ability>, failed: Vec<DeviceFailure>, why: Option<String> }`: `why` is set
-  exactly when `abilities` is empty.
-- `Ability { from, to, limits: Vec<String>, options: Option<Value>, seek, streaming, lossless, devices, cost }`.
-  `from` may be a pattern (`video/*`); codecs in `to` are what it writes; a lossless ability listing none keeps the
-  input's.
-- `Device { id, name, kind, decodes, encodes, at_once }`, `kind` in `device_kind` (`software`, `hardware`).
-- `DeviceFailure { device, tried, reason }`, `Cost { cpu, ratio = 1.0, latency_ms }`.
-- `Spec { from, to, limits, range: Option<Range>, device, options, stream: Option<StreamSpec> }`.
-- `StreamSpec { input: StreamInfo, keep_clock, starts_at_ms, fragment_ms, deinterlace, picture, picture_track,
-  sound_track, every_sound, downmix, input_again }`; `StreamInfo { width, height, rate_kbps, frame_rate, interlaced,
-  has_picture }`.
-- `Media { format, properties: Limits }`, `SessionInfo { output: Media, device, again: Option<Range> }`,
-  `Notice { component, version, license, text }`.
-- `seek`: `none`, `by_input`, `by_time`, `by_units`. `downmix::STEREO` is ITU-R BS.775.
+- `Described { form, description: Map }`, `new(form)`, `with(property, value)`, `property(name)`.
+- `Limit { property, compare, value }`: `at_most`, `at_least`, `exactly`, `one_of`; `holds(&Map)` (a property the
+  description lacks does not hold), `holds_for(&Value)`, `apply(&mut Map)`. `compare::{AT_MOST, AT_LEAST, EXACTLY,
+  ONE_OF, ALL}`. Numbers compare by value, text by bytes.
+- `Edge { name, takes: Vec<Input>, gives: Vec<Output>, needs: Vec<Need>, cost: Cost, lossy, seek, streams, joins }`.
+- `Input { forms, accepts: Vec<Limit>, on: Vec<String> }` (`of`, `accepting`, `takes`); `Output { form, sets: Map,
+  keeps: Option<u32>, obeys: Vec<Obeys>, on: Option<String>, repeats }` (`of`, `setting`, `keeping`, `obeying`);
+  `Obeys { property, compare: Vec<String> }`.
+- `Need { kind, name, amount, met = true }`, `need::{PROGRAM, LIBRARY, DEVICE, MEMORY, DISK}`;
+  `Cost { per_unit, setup, latency_ms }`, `total()`; `seek::{NONE, BY_INPUT, BY_POSITION}`.
+- `Edges { step, edges, why }`; `Open { edges: Vec<String>, inputs: Vec<Described>, holds: Vec<Vec<Limit>>, from,
+  options }`; `Progress { taken, given, position, end }`; `Notice { component, version, license, text }`.
+- `model::bytes::{TYPE, LENGTH}`: the properties of the core's own form, `bytes`.
 
-## Formats and limits
+## Units (`unit`)
 
-- `formats::Format::parse(text)`, `with_codecs(essence, families)`, `essence()`, `top()`, `codecs()`,
-  `codecs_or_implied()`, `covers(&Format)`, `covers_essence(&str)`; `Display` writes it back. Codec families follow
-  FFmpeg's names (`formats::codec::H264 = "h264"`); `family_of("avc1.640028") == "h264"`, `tag_of("h264") == "avc1"`,
-  `medium_of`, `implied_codec`. Well-known essences in `formats::known`.
-- `limits::Limits` (a sorted map of names to `u64`): `new`, `with`, `get`, `set`, `remove`, `names`, `tightest`.
-  Well-known names: `MAX_WIDTH`, `MAX_HEIGHT`, `MAX_EDGE`, `MAX_RATE_KBPS`, `MAX_FRAME_RATE` (thousandths),
-  `MAX_CHANNELS`, `MAX_SAMPLE_RATE`, `QUALITY` (1 to 100); `measure(name)` says which `property` and medium.
-- `Range { axis, start, end }`, `axis` in `limits::axis` (`time` in ms, `units`, `bytes`).
-- `check_limits(&Ability, &Spec)`: `bad value` naming the first limit the ability does not hold. `unknown_limit`.
-- `ability_for(&[Ability], &Spec) -> Option<&Ability>`.
-- `error::{unsupported, not_found, bad_value, busy, gone, internal, is_unsupported, is_busy}`.
+- `RawUnit` (`repr(C)`, 224 bytes, valid for any bit pattern): `parts: [Part; 4]`, `start: i64`, `length: u64`,
+  `flags`, `part_count`, `buffer`, `surface`, `fence_kind`, `fence`, `owner: *const OwnerTable`, `ctx`, `token`.
+  `Part { ptr, offset, len, capacity, stride }`. `OwnerTable { size, release, ready }`.
+- `Unit`: move-only, released on drop. `start`, `length`, `flags`, `set_place`, `set_flags` (keeps `WRITABLE` and
+  `LENT`), `mark_filled`, `parts`, `buffer`, `bytes(at)`, `bytes_mut(at)` (writable memory only), `set_len`,
+  `set_stride`, `ready()` (1, 0, negative; never sleeps), `into_raw`; `unsafe owned_by`, `unsafe from_raw`.
+- `Owner` (Rust owners: `release`, `ready`); `Pool::{new, with_return, take, out, count, size, share}`;
+  `unit_of_vec(Vec<u8>)`; `unit_of_handle(&Arc<O>, buffer, &[Part], surface, token)`.
+- `Slots::{new, put, take, compact, filled, is_empty, is_full, capacity, as_bytes_mut}`; `Batch::{of, take, put,
+  put_at, take_lent, is_filled, capacity}`, `unsafe Batch::from_bytes`.
+- `flags::{BEGINS, GAP, LAST, WRITABLE, LENT}`, `buffer::{MEMORY, FILE, SURFACE}`, `MAX_PARTS = 4`.
 
-## Planner
+## Flows in Rust (`flow`)
 
-`plan(&Request) -> Result<Vec<Way>, PlanError>` with `Request { input: Media, accepts: Vec<Accept>, limits, engines:
-Vec<Abilities> }` and `Accept { format, limits }`. Pure: the same request gives the same ways. The original is always
-in the answer (`route::ORIGINAL`), marked `accepted` or not; then repackaged (`route::CONTAINER`) and converted
-(`route::CONVERTED`) ways. A limit the item meets changes nothing. Order: accepted first, then fewest changes, lossless,
-the client's liking, hardware over software for the same output, cost. `Way { route, accepted, output, changes, engine,
-ability, device, hardware, lossless, cost, spec }`; `first_conversion(&[Way])`, `describe(&Way)`.
+`trait Flow` (`poll`, `offer(&mut Batch)`, `pull(&mut Batch)`, `end`, `outputs`, `describe`, `progress`, `cancel`);
+`into_run(flow) -> Object<dyn Run>`; `RunHandle::{new, poll, offer(&mut Slots), pull(&mut Slots), end, outputs,
+describe, progress, cancel}` answering `Moved { count, ended, changed, full }`; `signal(fn)`, `no_signal()`.
 
-## Testing (feature `testing`)
+## Planner (`plan`)
 
-- `testing::drive(&mut dyn Session, input, within) -> Result<Vec<u8>, String>`.
-- `testing::suite::converter(&dyn Converter, &Case) -> Report`; `Case { spec, input, within }`; `Report::{is_ok,
-  failures, broke, assert_ok}`; `UNKNOWN_LIMIT`; `refuses_limit(&ProviderError, name)`.
-- `testing::mocks::MockStreams` (streams, with a software and a hardware device), `MockPictures` (pictures to PGM,
-  its own limit `MAX_BYTES`), `Copying::new(output, device, room)`, `Picture`, `pixmap(w, h)`.
+`plan(&Request) -> Result<Plan, NoWay>`. `Request { have, want: Vec<Want>, steps: Vec<Edges>, allow, leaving = 1.0,
+most }`, `Want { form, limits, on }` (`of`, `holding`). `Plan { stages, outputs: Vec<Source>, cost }`, `Stage { step,
+edges, joined, inputs: Vec<Source>, holds, gives }`, `Source { stage: Option<u32>, at }`, `NoWay { reasons }`,
+`MOST = 4096`. Pure; an edge needing a program only when `allow` names `program`; an unmet need never.
+
+## Runner (`run`)
+
+`Chain::{new(Options), feed, stage(run, inputs, waker), drain(source, drain, output), drain_rest(stage, drain),
+of_plan(plan, have, steps, feeds, options), start}`; `Running::{cancel, wait -> Ended}` (drop cancels);
+`Ended::{Finished, Cancelled, Failed { stage, error, again }, ReaderGone}`; `Options { depth = 8, batch = 8, live }`;
+`trait Feed { feed(&mut Slots, &Waker) -> Result<bool> }`, `trait Drain { take(output, Unit) -> Result<(), Gone>; end }`;
+`Waker::{new, wake, generation, wait, signal}`.
+
+## Errors
+
+`error::{unsupported, not_found, bad_value, busy, gone, internal, is_unsupported, is_busy, may_help_again}`.
+
+## Choices made for a second language
+
+- A batch is bytes over an array of fixed records, not a list of values: a C or Dart caller fills an array it owns and
+  makes one call; nothing is converted per unit.
+- An answer's count and flags share one `u64`, so `offer` and `pull` need no out-structure across the boundary.
+- A run never waits: a caller in any language waits on its own primitive, woken by the `Signal` it handed in.
+- Owner tables carry `size`, so an older owner is read only as far as it declared.
+
+## Gotchas
+
+- `Batch::from_bytes` trusts that filled slots are units: the kind's contract between both sides. A Rust caller
+  passing bytes it did not get from `Slots` to a run's raw slot breaks that contract.
+- A `Unit` dropped is given back: to hand one to another language, `into_raw` it.
+- Regenerate `include/cibucan.kinds.json` with `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --features testing --test
+  flows`; the kinds' hashes are pinned in the same test.
+- `src/raw.rs` is checked under Miri: `cargo +nightly miri test -p cibucan --lib --features testing` (and
+  `-p cibucan-text --lib`, which runs a chain through the kind's table on the runner's threads). A block of memory a
+  unit points into is held as a raw pointer from `Box::into_raw`, never as a `Box`: moving a `Box` would invalidate
+  the unit's pointer.
+- `Unit::from_raw` must not use `bool::then_some`: its argument is built first, and an empty record built as a `Unit`
+  would be released when dropped.

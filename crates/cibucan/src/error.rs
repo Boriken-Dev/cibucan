@@ -1,7 +1,9 @@
-//! The refusals an engine answers with, by what they mean.
+//! The refusals a step answers with, by what they mean.
 //!
 //! Every slot answers `Result<_, ProviderError>`; these build the error with the status a host acts on. The message is
 //! for a person and never quotes an item's name, path or text.
+
+#![forbid(unsafe_code)]
 
 use guatiao::Status;
 use guatiao::library::ProviderError;
@@ -44,4 +46,10 @@ pub fn is_unsupported(error: &ProviderError) -> bool {
 /// Whether `error` means "try again later, or elsewhere".
 pub fn is_busy(error: &ProviderError) -> bool {
     error.status == Status::GUATIAO_ERR_BUSY
+}
+
+/// Whether trying again could help: the step was busy, or what it ran on went away. Anything else fails the same
+/// way again.
+pub fn may_help_again(error: &ProviderError) -> bool {
+    error.status == Status::GUATIAO_ERR_BUSY || error.status == Status::GUATIAO_ERR_GONE
 }

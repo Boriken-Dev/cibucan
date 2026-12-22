@@ -1,0 +1,247 @@
+//! The core's contract: it names no medium, its `unsafe` is in one file, its kinds are the tables built steps were
+//! built against, and its committed description is what this build describes.
+
+use std::path::{Path, PathBuf};
+
+use cibucan::guatiao::library::Kind;
+use cibucan::guatiao::library::kind::{kind_document, undescribed_kinds};
+use cibucan::guatiao::{Alloc, Map, Schema, Value};
+use cibucan::{KINDS, Run, Signal, Step};
+use guatiao_serde::Presentation;
+use guatiao_serde::text::json;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir)
+        .expect("a directory")
+        .filter_map(Result::ok)
+    {
+        let path = entry.path();
+        if path.is_dir() {
+            files(&path, out);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "rs" || ext == "md" || ext == "toml")
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Words a core of flows never says: a medium, a codec, a file type, an engine.
+const MEDIA_WORDS: &[&str] = &[
+    "video",
+    "videos",
+    "audio",
+    "picture",
+    "pictures",
+    "image",
+    "images",
+    "photo",
+    "photos",
+    "sound",
+    "sounds",
+    "music",
+    "movie",
+    "film",
+    "frame",
+    "frames",
+    "pixel",
+    "pixels",
+    "codec",
+    "codecs",
+    "jpeg",
+    "jpg",
+    "png",
+    "webp",
+    "gif",
+    "heic",
+    "mp4",
+    "mkv",
+    "matroska",
+    "h264",
+    "hevc",
+    "av1",
+    "aac",
+    "mp3",
+    "mime",
+    "ffmpeg",
+    "subtitle",
+    "subtitles",
+    "pdf",
+    "csv",
+];
+
+#[test]
+fn the_core_names_no_medium_codec_file_type_or_engine() {
+    let mut paths = vec![
+        root().join("README.md"),
+        root().join("AGENTS.md"),
+        root().join("Cargo.toml"),
+    ];
+    files(&root().join("src"), &mut paths);
+    let mut found = Vec::new();
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (line_at, line) in text.lines().enumerate() {
+            let lower = line.to_lowercase();
+            for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if MEDIA_WORDS.contains(&word) {
+                    found.push(format!("{}:{}: {word}", path.display(), line_at + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "the core names media:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn unsafe_is_in_the_one_file_that_needs_it() {
+    // `raw.rs`: a unit's layout, the owner table it is given back through, and the view of a slot's bytes as units.
+    // No safe API reads a peer's `repr(C)` records out of bytes or calls a function pointer they carry.
+    let allowed = [root().join("src").join("raw.rs")];
+    let mut paths = Vec::new();
+    files(&root().join("src"), &mut paths);
+    for path in paths
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+    {
+        let text = std::fs::read_to_string(path).expect("readable");
+        let has = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .any(|line| line.contains("unsafe ") || line.contains("unsafe{"));
+        assert_eq!(has, allowed.contains(path), "{}", path.display());
+    }
+}
+
+fn table<K: ?Sized + Kind>() -> (&'static str, bool, u32) {
+    (K::NAME, K::OBJECT, K::FLOOR_HASH)
+}
+
+#[test]
+fn every_kind_has_the_table_built_steps_were_built_against() {
+    let tables = [
+        table::<dyn Step>(),
+        table::<dyn Run>(),
+        table::<dyn Signal>(),
+    ];
+    assert_eq!(
+        tables, PINNED,
+        "a slot of a kind was added, removed or changed: every step built before this change is now refused at load"
+    );
+}
+
+const PINNED: [(&str, bool, u32); 3] = [
+    ("cibucan_converter", false, 2_247_534_507),
+    ("cibucan_run", true, 1_724_230_820),
+    ("cibucan_signal", true, 285_977_336),
+];
+
+fn required<T: Schema>() -> Vec<String> {
+    let schema = T::schema().expect("a model has a schema");
+    let map: &Map = (&schema).try_into().expect("a model's schema is a map");
+    let mut keys: Vec<String> = match map.get("required") {
+        None => Vec::new(),
+        Some(list) => {
+            let list: &[Value] = list.try_into().expect("required is a list");
+            list.iter()
+                .map(|key| <&str>::try_from(key).expect("text").to_string())
+                .collect()
+        }
+    };
+    keys.sort();
+    keys
+}
+
+#[test]
+fn every_model_requires_the_keys_built_steps_send() {
+    use cibucan::model::*;
+    use cibucan::plan::{Plan, Request, Source, Stage, Want};
+    let found = vec![
+        ("Described", required::<Described>()),
+        ("Limit", required::<Limit>()),
+        ("Obeys", required::<Obeys>()),
+        ("Input", required::<Input>()),
+        ("Output", required::<Output>()),
+        ("Need", required::<Need>()),
+        ("Cost", required::<Cost>()),
+        ("Edge", required::<Edge>()),
+        ("Edges", required::<Edges>()),
+        ("Open", required::<Open>()),
+        ("Progress", required::<Progress>()),
+        ("Notice", required::<Notice>()),
+        ("Want", required::<Want>()),
+        ("Request", required::<Request>()),
+        ("Source", required::<Source>()),
+        ("Stage", required::<Stage>()),
+        ("Plan", required::<Plan>()),
+    ];
+    let keys = |list: &[&str]| {
+        list.iter()
+            .map(|key| key.to_string())
+            .collect::<Vec<String>>()
+    };
+    let pinned = vec![
+        ("Described", keys(&["form"])),
+        ("Limit", keys(&["compare", "property", "value"])),
+        ("Obeys", keys(&["property"])),
+        ("Input", keys(&["forms"])),
+        ("Output", keys(&["form"])),
+        ("Need", keys(&["kind"])),
+        ("Cost", keys(&[])),
+        ("Edge", keys(&["gives", "name", "takes"])),
+        ("Edges", keys(&["step"])),
+        ("Open", keys(&["edges"])),
+        ("Progress", keys(&[])),
+        ("Notice", keys(&["component", "text"])),
+        ("Want", keys(&["form"])),
+        ("Request", keys(&["have", "want"])),
+        ("Source", keys(&["at"])),
+        ("Stage", keys(&["edges", "inputs", "step"])),
+        ("Plan", keys(&["cost", "outputs", "stages"])),
+    ];
+    assert_eq!(
+        found, pinned,
+        "a model's required keys changed: steps already built send the old ones"
+    );
+}
+
+fn rendered() -> String {
+    let document = kind_document(KINDS);
+    let value: Value = json::from_str(&document, Alloc::rust(), Presentation::new()).expect("JSON");
+    let mut text = json::to_string_pretty(&value, Presentation::new()).expect("written");
+    text.push('\n');
+    text
+}
+
+/// The committed description, `include/cibucan.kinds.json`: what Guatiao's generators read to write the kinds for
+/// other languages. Regenerate it with `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --features testing --test flows`.
+#[test]
+fn the_committed_description_is_what_this_build_describes() {
+    let path = root().join("include").join("cibucan.kinds.json");
+    let fresh = rendered();
+    if std::env::var_os("CIBUCAN_WRITE_KINDS").is_some() {
+        std::fs::create_dir_all(root().join("include")).expect("made");
+        std::fs::write(&path, &fresh).expect("written");
+    }
+    let committed = std::fs::read_to_string(&path).expect("committed");
+    assert!(
+        committed == fresh,
+        "regenerate: CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --features testing --test flows"
+    );
+    let names = ["cibucan_converter", "cibucan_run", "cibucan_signal"];
+    assert_eq!(
+        undescribed_kinds(&kind_document(KINDS), names).expect("a document"),
+        Vec::<&str>::new()
+    );
+}

@@ -2,19 +2,19 @@
   "kinds": [
     {
       "name": "cibucan_converter",
-      "floor_hash": 1481934529,
+      "floor_hash": 2247534507,
       "object": false,
-      "doc": "An engine that converts one format into another: video, sound, pictures, documents, captures.",
+      "doc": "An engine's step: what it can do, and a run of it.",
       "slots": [
         {
-          "name": "abilities",
+          "name": "edges",
           "required": true,
           "fallible": true,
           "args": [],
           "answer": {
             "type": "value"
           },
-          "doc": "What it can do on this machine now: an engine whose program or libraries are missing answers no ability and\nsays why, rather than failing."
+          "doc": "What it can do on this machine now: a step whose program, library or device is missing answers no edge and\nsays why, or says so in each edge's [`needs`](crate::model::Edge::needs), rather than failing."
         },
         {
           "name": "open",
@@ -22,16 +22,22 @@
           "fallible": true,
           "args": [
             {
-              "name": "spec",
+              "name": "open",
               "type": "value",
               "pass": "borrowed"
+            },
+            {
+              "name": "signal",
+              "type": "object",
+              "kind": "cibucan_signal",
+              "pass": "taken"
             }
           ],
           "answer": {
             "type": "object",
-            "kind": "cibucan_session"
+            "kind": "cibucan_run"
           },
-          "doc": "Starts one conversion. Unsupported when it cannot make this one; bad value for a limit it does not know (by\nits name); busy when it could but has no capacity left."
+          "doc": "Starts a run of `open`'s edges. Units come in by [`Run::offer`] and go out by [`Run::pull`]; `signal` is\ncalled whenever either may move again. It takes no credentials and opens no network: what it reads comes in\nas units.\n\nUnsupported when it cannot run this; bad value for a limit it cannot hold (by its property); busy when it\ncould but has no room now."
         },
         {
           "name": "notices",
@@ -41,100 +47,142 @@
           "answer": {
             "type": "value"
           },
-          "doc": "What it uses that is somebody else's, for a host to show. Empty from an engine that states nothing."
+          "doc": "What it uses that is somebody else's, for a host to show."
+        },
+        {
+          "name": "options",
+          "required": false,
+          "fallible": true,
+          "args": [],
+          "answer": {
+            "type": "value"
+          },
+          "doc": "The schema of its options; null when it takes none."
         }
       ]
     },
     {
-      "name": "cibucan_session",
-      "floor_hash": 1386023591,
+      "name": "cibucan_signal",
+      "floor_hash": 285977336,
       "object": true,
-      "doc": "One conversion: bytes in, bytes out.\n\nThe caller owns it and drives it from one thread at a time. Dropping it ends the conversion and releases what it\nholds (a process, a device), whether or not [`close`](Session::close) was called. Output that nobody reads stops\nthe conversion: it is bounded by its reader, never buffered whole.",
+      "doc": "What a run calls when it may move again. May be called from any thread, as often as it likes; never waits.",
+      "slots": [
+        {
+          "name": "wake",
+          "required": true,
+          "fallible": false,
+          "args": [],
+          "doc": "Something may have changed."
+        }
+      ]
+    },
+    {
+      "name": "cibucan_run",
+      "floor_hash": 1724230820,
+      "object": true,
+      "doc": "A run of a step: pulled for output and offered input, bounded by its reader.\n\nThe caller owns it and drives it from one thread at a time. Dropping it ends the run and gives back every unit\nit holds. A unit slot is the bytes of an array of [`RawUnit`](crate::unit::RawUnit)s, empty slots null: in\n`offer` the run takes units from the front, emptying each slot it takes; in `pull` it fills empty slots, and\nwrites into a slot lent to it (flag [`LENT`](crate::unit::flags::LENT)), clearing the flag. Every filled slot\nholds a unit whose owner gives it back once; that is what each side promises the other.",
       "slots": [
         {
           "name": "poll",
           "required": true,
           "fallible": true,
-          "args": [
-            {
-              "name": "interest",
-              "type": "u32"
-            },
-            {
-              "name": "timeout_ms",
-              "type": "u32"
-            }
-          ],
+          "args": [],
           "answer": {
             "type": "u32"
           },
-          "doc": "Waits up to `timeout_ms` for one of the states in `interest` ([`readiness`]) to hold, and answers every one that\nholds then. `ENDED` and `AGAIN` end the wait whether or not they were asked for. Zero when the time passed\nwith nothing."
+          "doc": "What holds now: [`readiness`]. Never waits."
         },
         {
-          "name": "read",
+          "name": "offer",
           "required": true,
           "fallible": true,
           "args": [
             {
-              "name": "dst",
+              "name": "input",
+              "type": "u32"
+            },
+            {
+              "name": "units",
               "type": "bytes_mut"
             }
           ],
           "answer": {
-            "type": "i64"
+            "type": "u64"
           },
-          "doc": "Copies up to `dst.len()` bytes of output into `dst` and answers how many. Zero is \"nothing now\", never the end:\n`poll` says that."
+          "doc": "Offers the units in `units` to input `input`: it takes them from the front, as many as it has room for, and\nanswers how many with [`moved`] bits."
         },
         {
-          "name": "write",
+          "name": "pull",
           "required": true,
           "fallible": true,
           "args": [
             {
-              "name": "src",
-              "type": "bytes"
+              "name": "output",
+              "type": "u32"
+            },
+            {
+              "name": "units",
+              "type": "bytes_mut"
             }
           ],
           "answer": {
-            "type": "i64"
+            "type": "u64"
           },
-          "doc": "Offers `src` as input and answers how many bytes were taken, which may be none: the conversion is behind."
+          "doc": "Fills `units` from output `output`, as many as it has, and answers how many with [`moved`] bits."
         },
         {
-          "name": "end_input",
+          "name": "end",
+          "required": true,
+          "fallible": true,
+          "args": [
+            {
+              "name": "input",
+              "type": "u32"
+            }
+          ],
+          "doc": "No more input on `input`."
+        },
+        {
+          "name": "outputs",
           "required": true,
           "fallible": true,
           "args": [],
-          "doc": "No more input: what is converted of it is still read until `poll` says `ENDED`."
+          "answer": {
+            "type": "u32"
+          },
+          "doc": "How many outputs there are now; grows while it runs for an edge whose output repeats."
         },
         {
-          "name": "info",
+          "name": "describe",
+          "required": true,
+          "fallible": true,
+          "args": [
+            {
+              "name": "output",
+              "type": "u32"
+            }
+          ],
+          "answer": {
+            "type": "map"
+          },
+          "doc": "Output `output`'s description now: given once when it opens, and again when it changes."
+        },
+        {
+          "name": "progress",
           "required": true,
           "fallible": true,
           "args": [],
           "answer": {
             "type": "value"
           },
-          "doc": "What comes out, and what it runs on."
+          "doc": "How far it is."
         },
         {
-          "name": "close",
+          "name": "cancel",
           "required": true,
           "fallible": true,
           "args": [],
-          "doc": "Ends the conversion now: nothing more is read or written."
-        },
-        {
-          "name": "again",
-          "required": false,
-          "fallible": true,
-          "args": [
-            {
-              "name": "begins_at",
-              "type": "u64"
-            }
-          ],
-          "doc": "Answers [`readiness::AGAIN`]: what is written from now on is the item again, beginning at `begins_at` on the\naxis [`SessionInfo::again`](crate::SessionInfo::again) names, which is at or before where it asked. Output goes\non from where it was. Unsupported from a session that never asks."
+          "doc": "Ends it now: what it holds is given back, nothing more moves."
         }
       ]
     }

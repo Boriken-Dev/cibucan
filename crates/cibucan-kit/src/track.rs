@@ -1,6 +1,6 @@
 //! Following a converted stream by its format: whole pieces out, what a joiner needs first, and where it can be cut.
 
-use cibucan::formats::{Format, known};
+use cibucan_media::formats::{Format, known};
 
 use crate::mp4::Mp4Tracker;
 use crate::mpegts::TsTracker;

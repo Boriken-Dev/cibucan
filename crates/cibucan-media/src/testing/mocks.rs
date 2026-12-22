@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use guatiao::library::{Object, ProviderError};
 
 use crate::formats::{Format, known};
-use crate::kinds::{Converter, Session, readiness};
+use crate::kinds::{ByteConverter, Session, readiness};
 use crate::limits::{self, Limits, property};
 use crate::models::{Abilities, Ability, Cost, Device, Media, Notice, SessionInfo, Spec};
 use crate::{ability_for, check_limits, device_kind, error, seek};
@@ -102,7 +102,7 @@ impl MockStreams {
     }
 }
 
-impl Converter for MockStreams {
+impl ByteConverter for MockStreams {
     fn abilities(&self) -> Result<Abilities, ProviderError> {
         Ok(Abilities {
             engine: "mock streams".to_string(),
@@ -266,7 +266,7 @@ impl MockPictures {
     }
 }
 
-impl Converter for MockPictures {
+impl ByteConverter for MockPictures {
     fn abilities(&self) -> Result<Abilities, ProviderError> {
         Ok(Abilities {
             engine: "mock pictures".to_string(),

@@ -190,16 +190,5 @@ pub struct SessionInfo {
     pub again: Option<Range>,
 }
 
-/// Something an engine uses that is somebody else's, said the way its licence asks: to whoever uses what the engine
-/// is part of. A host shows these where a person can read them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
-pub struct Notice {
-    /// What it is: `FFmpeg`.
-    pub component: String,
-    /// Its version, as it says it itself.
-    pub version: Option<String>,
-    /// Its licence, as how it was built decides.
-    pub license: Option<String>,
-    /// What there is to say of it, as plain text.
-    pub text: String,
-}
+/// Something an engine uses that is somebody else's: the core's notice.
+pub use cibucan::model::Notice;

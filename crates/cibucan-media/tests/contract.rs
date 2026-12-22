@@ -10,14 +10,14 @@
 //! These tests record both. A failure here is not a test to update in passing: it means every engine already built
 //! stops loading (a table) or starts failing at its first call (a key).
 
-use cibucan::guatiao::library::Kind;
-use cibucan::guatiao::{Map, Schema, Value};
-use cibucan::models::{
+use cibucan_media::guatiao::library::Kind;
+use cibucan_media::guatiao::{Map, Schema, Value};
+use cibucan_media::models::{
     Abilities, Ability, Cost, Device, DeviceFailure, Media, Notice, SessionInfo, Spec, StreamInfo,
     StreamSpec,
 };
-use cibucan::plan::{Accept, Change, Request, Way};
-use cibucan::{Converter, Limits, Range, Session};
+use cibucan_media::plan::{Accept, Change, Request, Way};
+use cibucan_media::{Limits, Range, Session};
 
 fn table<K: ?Sized + Kind>() -> (&'static str, bool, u32) {
     (K::NAME, K::OBJECT, K::FLOOR_HASH)
@@ -25,7 +25,7 @@ fn table<K: ?Sized + Kind>() -> (&'static str, bool, u32) {
 
 #[test]
 fn every_kind_has_the_table_built_engines_were_built_against() {
-    let tables = [table::<dyn Converter>(), table::<dyn Session>()];
+    let tables = [table::<dyn Session>()];
     assert_eq!(
         tables, PINNED,
         "a slot of a kind was added, removed or changed, or a type one of them names was renamed: every engine built \
@@ -33,10 +33,7 @@ fn every_kind_has_the_table_built_engines_were_built_against() {
     );
 }
 
-const PINNED: [(&str, bool, u32); 2] = [
-    ("cibucan_converter", false, 1_481_934_529),
-    ("cibucan_session", true, 1_386_023_591),
-];
+const PINNED: [(&str, bool, u32); 1] = [("cibucan_media_session", true, 1_386_023_591)];
 
 /// The keys a model's schema requires, sorted.
 fn required<T: Schema>() -> Vec<String> {

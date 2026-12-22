@@ -1,6 +1,6 @@
 [package]
 name = "cibucan"
-description = "The converter contract: a Guatiao kind any engine implements (abilities, a session that converts bytes, notices), formats as MIME types, open limits, and a planner of every way a client can have an item"
+description = "Flows, not media: a Guatiao kind any engine implements as steps over open forms, fixed-size units passed by reference from pools, a pure planner of the cheapest chain, and a runner on threads"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,8 @@ exclude = [".*", "*.local.*"]
 
 [features]
 default = []
-# The contract suite every engine runs, and two mock engines: one of streams, one of pictures. Never needed by an engine
-# at run time.
+# A pass-through step, a mock device whose surfaces are ready late, and the contract suite every step runs. Never
+# needed by an engine at run time.
 testing = []
 
 [dependencies]
@@ -22,11 +22,18 @@ guatiao = { workspace = true, features = ["provider"] }
 guatiao-serde = { workspace = true }
 
 [[test]]
-name = "suite"
+name = "flows"
 required-features = ["testing"]
 
-[lints]
-workspace = true
+# The one module that holds `unsafe` is allowed it there; everything else forbids it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+std_instead_of_core = "warn"
+std_instead_of_alloc = "warn"
 
 [package.metadata.docs.rs]
 all-features = true

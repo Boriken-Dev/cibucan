@@ -12,7 +12,7 @@ use guatiao::library::ProviderError;
 
 use super::drive;
 use crate::formats::Format;
-use crate::kinds::{Converter, readiness};
+use crate::kinds::{ByteConverter, readiness};
 use crate::models::Spec;
 use crate::{device_kind, seek};
 
@@ -94,7 +94,7 @@ pub const UNKNOWN_LIMIT: &str = "max_coqui_suite_unknown";
 const UNREAD_BOUND: usize = 64 * 1024 * 1024;
 
 /// Runs every check on `engine`, converting `case`.
-pub fn converter(engine: &dyn Converter, case: &Case) -> Report {
+pub fn converter(engine: &dyn ByteConverter, case: &Case) -> Report {
     let mut report = Report::default();
     let abilities = match engine.abilities() {
         Ok(abilities) => abilities,

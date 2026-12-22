@@ -10,6 +10,7 @@ exclude = [".*", "*.local.*"]
 
 [dev-dependencies]
 cibucan = { workspace = true }
+cibucan-media = { workspace = true }
 cibucan-kit = { workspace = true }
 cibucan-ffmpeg = { workspace = true }
 

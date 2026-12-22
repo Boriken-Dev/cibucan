@@ -14,6 +14,8 @@ share, so that neither writes it twice.
   input, its standard output is read back, dropping it kills and reaps it), `PipedSession` (work on a thread between
   two pipes) and `ReaderSession` (anything that reads). Each is bounded by its reader: output nobody reads stops the
   work.
+- **`ByteStep`**: an engine of byte sessions (`cibucan_media::ByteConverter`) offered as the core's step, an edge
+  per ability, its sessions run as flows of pooled units.
 - **`Fallback`**: a conversion that goes on when what runs it fails, on the next device and then the processor, from
   the same place a decoder can begin at.
 - **Following an output** (`track`, `mpegts`, `mp4`, `fmp4`): whole packets or fragments out, the tables or opening

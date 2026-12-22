@@ -7,9 +7,9 @@ use core::time::Duration;
 use std::io::{PipeReader, PipeWriter};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 
-use cibucan::guatiao::library::ProviderError;
-use cibucan::{Session, readiness};
-use cibucan::{SessionInfo, error};
+use cibucan_media::guatiao::library::ProviderError;
+use cibucan_media::{Session, readiness};
+use cibucan_media::{SessionInfo, error};
 
 use crate::ReaderSession;
 use crate::feed::{Fed, Taken};

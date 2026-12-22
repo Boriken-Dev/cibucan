@@ -1,25 +1,22 @@
-//! Every way a client can have an item, best first.
+//! The cheapest chain of edges from what there is to what is wanted.
 //!
-//! [`plan`] compares what the item is with what the client takes, and keeps **only the differences**. For each format
-//! the client takes, in its order of liking, and each ability that could make it, it names what would change, one
-//! thing at a time, and what would come out:
+//! [`plan`] is pure: the same [`Request`] gives the same [`Plan`]. It searches the flows that can be made, cheapest
+//! first, firing an edge once every flow it takes is made (a generalisation of Dijkstra's search to edges that take
+//! several flows), and stops after [`Request::most`] flows. A flow is its form, its description and where its units
+//! are; an edge takes one when the form is one it names and the description holds every limit it accepts. An edge's
+//! output keeps an input's description where it says so, sets what it sets, and when it obeys a limit that is wanted
+//! (or that a next edge accepts), it is asked to hold it, which the stage carries in [`Stage::holds`].
 //!
-//! | route | when |
-//! | --- | --- |
-//! | `original` | nothing changes: the item as it is |
-//! | `container` | only the format around the tracks changes: they are copied into another |
-//! | `converted` | a track is coded again: another codec, a limit, a picture deinterlaced |
+//! Costs: each edge's [`Cost::total`](crate::model::Cost::total), plus [`Request::leaving`] for each flow whose units
+//! leave a device for another step. Neighbours of one step whose edges share a [`joins`](crate::model::Edge::joins)
+//! group are handed to the step as one stage ([`Stage::joined`]), and their units do not leave. An edge that needs a
+//! program is planned through only when [`Request::allow`] names programs; a need that is not met never is.
 //!
-//! The original is always in the answer, marked [`Way::accepted`] when the client said it takes it, so a client may
-//! ask for it anyway. A limit the original already meets changes nothing; a limit on a medium the item does not have
-//! (a picture's width, for sound alone) does not apply; a limit on something the item does not declare is enforced
-//! rather than assumed met. Ways are ordered by: taken by the client, fewest changes, nothing coded again, the
-//! client's liking, hardware over software for the same output, then cost.
-//!
-//! A format that lists no codecs and implies none (`image/png`) is its own codec: its one track changes when the
-//! format does. An ability that lists no codecs in its `to` is a repackager when it is `lossless`, and otherwise
-//! writes its own format's one codec (a picture resizer's `image/jpeg`).
+//! When there is no way, [`NoWay`] says why, for each flow wanted that could not be had.
 
+#![forbid(unsafe_code)]
+
+use alloc::collections::BinaryHeap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -28,650 +25,706 @@ use core::fmt;
 
 use guatiao::{FromValue, Map, Schema, ToValue};
 
-use crate::formats::{Format, medium};
-use crate::limits::{self, Limits, property};
-use crate::models::{Abilities, Ability, Media, Spec, StreamInfo, StreamSpec};
-use crate::{device_kind, downmix};
+use crate::model::{Described, Edge, Edges, Limit, need};
 
-/// The routes a [`Way`] takes.
-pub mod route {
-    /// Nothing changes.
-    pub const ORIGINAL: &str = "original";
-    /// The tracks are copied into another format.
-    pub const CONTAINER: &str = "container";
-    /// A track is coded again.
-    pub const CONVERTED: &str = "converted";
-}
+/// The most flows a search considers when the request does not say.
+pub const MOST: u32 = 4096;
 
-/// What a [`Change`] changes, beside the limits, which it names by their own names.
-pub mod change {
-    /// The format around the tracks, or a whole item's format.
-    pub const FORMAT: &str = "format";
-    /// The picture's codec.
-    pub const PICTURE: &str = "picture";
-    /// The sound's codec.
-    pub const SOUND: &str = "sound";
-    /// An interlaced picture made progressive.
-    pub const DEINTERLACE: &str = "deinterlace";
-}
-
-/// One format a client takes, with the limits it takes it under.
-#[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
-pub struct Accept {
-    /// The format, with the codecs it takes in it; a pattern is allowed (`image/*`). No codecs listed for a medium:
-    /// any of it.
-    pub format: String,
-    /// What it takes the format under.
+/// A flow wanted.
+#[derive(Debug, Clone, Default, PartialEq, ToValue, FromValue, Schema)]
+pub struct Want {
+    /// Its form.
+    pub form: String,
+    /// What its description must hold.
     #[map(default)]
-    pub limits: Limits,
+    pub limits: Vec<Limit>,
+    /// Where its units are to be: a surface kind; memory when absent.
+    pub on: Option<String>,
+}
+
+impl Want {
+    /// A flow of `form`, in memory.
+    pub fn of(form: &str) -> Want {
+        Want {
+            form: form.to_string(),
+            ..Want::default()
+        }
+    }
+
+    /// The same, holding `limit`.
+    #[must_use]
+    pub fn holding(mut self, limit: Limit) -> Want {
+        self.limits.push(limit);
+        self
+    }
 }
 
 /// What [`plan`] is asked.
 #[derive(Debug, Clone, Default, PartialEq, ToValue, FromValue, Schema)]
 pub struct Request {
-    /// What the item is.
-    pub input: Media,
-    /// What the client takes, in its order of liking.
-    pub accepts: Vec<Accept>,
-    /// The limits asked for besides the client's: a person's choice, a link's width.
+    /// The flows there are.
+    pub have: Vec<Described>,
+    /// The flows wanted.
+    pub want: Vec<Want>,
+    /// What each step at hand can do, by its place.
     #[map(default)]
-    pub limits: Limits,
-    /// What each engine at hand can do.
+    pub steps: Vec<Edges>,
+    /// The kinds of need the host allows that are held back otherwise: [`need::PROGRAM`].
     #[map(default)]
-    pub engines: Vec<Abilities>,
+    pub allow: Vec<String>,
+    /// What it costs a flow's units to leave a device for another step.
+    #[map(default = 1.0)]
+    pub leaving: f32,
+    /// The most flows the search considers; [`MOST`] when 0.
+    #[map(default)]
+    pub most: u32,
 }
 
-/// One thing that changes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
-pub struct Change {
-    /// What: [`change`], or a limit's name.
-    pub what: String,
-    /// What it was, when known.
-    pub from: Option<String>,
-    /// What it becomes.
-    pub to: Option<String>,
+/// Where a stage's input comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
+pub struct Source {
+    /// The stage it is an output of; absent for a flow there is ([`Request::have`]).
+    pub stage: Option<u32>,
+    /// Which output of that stage, or which flow there is.
+    pub at: u32,
 }
 
-/// One way the client can have the item.
+/// One step's run in a plan.
 #[derive(Debug, Clone, Default, PartialEq, ToValue, FromValue, Schema)]
-pub struct Way {
-    /// [`route`].
-    pub route: String,
-    /// Whether the client said it takes what comes out. Only the original may be in the answer without.
-    pub accepted: bool,
-    /// What comes out.
-    pub output: Media,
-    /// What changes, one thing at a time; empty for the original.
+pub struct Stage {
+    /// The step, by its place in [`Request::steps`].
+    pub step: u32,
+    /// The edges, by name: one, or neighbours joined.
+    pub edges: Vec<String>,
+    /// Whether neighbours were joined into it.
     #[map(default)]
-    pub changes: Vec<Change>,
-    /// The engine that makes it, by its place in [`Request::engines`].
-    pub engine: Option<u32>,
-    /// The ability of that engine, by its place.
-    pub ability: Option<u32>,
-    /// The device it runs on, when the ability lists devices.
-    pub device: Option<String>,
-    /// Whether that device is hardware.
+    pub joined: bool,
+    /// Where each flow it takes comes from.
+    pub inputs: Vec<Source>,
+    /// The limits each output is held to.
     #[map(default)]
-    pub hardware: bool,
-    /// Whether nothing is coded again.
+    pub holds: Vec<Vec<Limit>>,
+    /// What each output is expected to be.
     #[map(default)]
-    pub lossless: bool,
-    /// The ability's cost.
-    #[map(default)]
+    pub gives: Vec<Described>,
+}
+
+/// The way found.
+#[derive(Debug, Clone, Default, PartialEq, ToValue, FromValue, Schema)]
+pub struct Plan {
+    /// The stages, each after those it takes from.
+    pub stages: Vec<Stage>,
+    /// Where each flow wanted comes from, in the order of [`Request::want`].
+    pub outputs: Vec<Source>,
+    /// What it costs.
     pub cost: f32,
-    /// What to open the engine with; absent for the original.
-    pub spec: Option<Spec>,
 }
 
-/// Why a request cannot be planned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PlanError {
-    /// The item's format does not read as one.
-    InputFormat,
-    /// An accepted format does not read as one; its place in the list.
-    AcceptedFormat(usize),
-    /// A limit nobody knows: not well known, and no ability holds an output to it.
-    UnknownLimit(String),
+/// Why there is no way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NoWay {
+    /// Each reason, for a person.
+    pub reasons: Vec<String>,
 }
 
-impl fmt::Display for PlanError {
+impl fmt::Display for NoWay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PlanError::InputFormat => f.write_str("the item's format is not `type/subtype`"),
-            PlanError::AcceptedFormat(at) => {
-                write!(f, "accepted format {at} is not `type/subtype`")
-            }
-            PlanError::UnknownLimit(name) => f.write_str(&crate::unknown_limit(name)),
-        }
+        f.write_str("no way: ")?;
+        f.write_str(&self.reasons.join("; "))
     }
 }
 
-impl core::error::Error for PlanError {}
+impl core::error::Error for NoWay {}
 
-/// One track of an item: its medium and its codec, which for a format that names none is the format itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Track {
-    medium: String,
-    codec: Option<String>,
-    /// The codec is the format's own essence.
-    by_format: bool,
+/// How a flow was made.
+#[derive(Debug, Clone)]
+enum Made {
+    Have(u32),
+    Fired {
+        step: u32,
+        edge: u32,
+        inputs: Vec<usize>,
+        output: u32,
+        holds: Vec<Limit>,
+    },
 }
 
-/// The tracks of an item of `format`.
-fn tracks_of(format: &Format) -> Vec<Track> {
-    let codecs = format.codecs_or_implied();
-    let first_of = |of: &str| {
-        codecs
-            .iter()
-            .find(|family| crate::formats::medium_of(family) == Some(of))
-            .cloned()
-    };
-    let track = |of: &str, codec: Option<String>| Track {
-        medium: of.to_string(),
-        codec,
-        by_format: false,
-    };
-    match format.top() {
-        "video" | "audio" if !codecs.is_empty() => {
-            let mut tracks = Vec::new();
-            if let Some(codec) = first_of(medium::PICTURE) {
-                tracks.push(track(medium::PICTURE, Some(codec)));
-            }
-            if let Some(codec) = first_of(medium::SOUND) {
-                tracks.push(track(medium::SOUND, Some(codec)));
-            }
-            tracks
-        }
-        // Codecs nobody said: a picture, and sound, are taken to be there, coded in what nobody knows.
-        "video" => alloc::vec![track(medium::PICTURE, None), track(medium::SOUND, None)],
-        "audio" => alloc::vec![track(medium::SOUND, None)],
-        top => {
-            let of = if top == "image" { medium::PICTURE } else { top };
-            alloc::vec![Track {
-                medium: of.to_string(),
-                codec: Some(format.essence().to_string()),
-                by_format: true,
-            }]
-        }
+#[derive(Debug, Clone)]
+struct Node {
+    flow: Described,
+    on: Option<String>,
+    cost: f32,
+    made: Made,
+    done: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct Queued(f32, usize);
+
+impl Eq for Queued {}
+
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The heap is a max-heap: the cheapest, then the first made, comes out first.
+        other.0.total_cmp(&self.0).then(other.1.cmp(&self.1))
     }
 }
 
-/// A limit's value as the item has it: the larger of two for `max_edge`, 100 for an unknown quality (an original's),
-/// the property named after it for a limit that is not well known (`max_pages` is measured on `pages`).
-fn measured(name: &str, properties: &Limits) -> Option<u64> {
-    match limits::measure(name) {
-        Some(measure) if name == limits::QUALITY => {
-            Some(properties.get(measure.properties[0]).unwrap_or(100))
-        }
-        Some(measure) => {
-            let mut most = None;
-            for property in measure.properties {
-                let value = properties.get(property)?;
-                most = Some(most.map_or(value, |have: u64| have.max(value)));
-            }
-            most
-        }
-        None => properties.get(name.strip_prefix("max_").unwrap_or(name)),
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
-/// The medium a limit is held on: its own, or for one of the whole item the picture where there is one.
-fn medium_held(name: &str, tracks: &[Track]) -> Option<String> {
-    match limits::measure(name).and_then(|measure| measure.medium) {
-        Some(of) => tracks
-            .iter()
-            .any(|track| track.medium == of)
-            .then(|| of.to_string()),
-        None => tracks
-            .iter()
-            .find(|track| track.medium == medium::PICTURE)
-            .or_else(|| tracks.first())
-            .map(|track| track.medium.clone()),
-    }
+struct Search<'a> {
+    request: &'a Request,
+    nodes: Vec<Node>,
+    queue: BinaryHeap<Queued>,
+    most: usize,
+    bounded: bool,
+    relevant: Vec<Limit>,
 }
 
-/// The limits of `limits` the item does not meet, each with the medium it is held on. A limit on a medium the item
-/// does not have is not there.
-fn unmet(limits: &Limits, input: &Media, tracks: &[Track]) -> Vec<(String, u64, String)> {
-    limits
-        .iter()
-        .filter_map(|(name, value)| {
-            let held_on = medium_held(name, tracks)?;
-            let met = measured(name, &input.properties).is_some_and(|have| have <= value);
-            (!met).then(|| (name.to_string(), value, held_on))
+impl Search<'_> {
+    fn usable(&self, edge: &Edge) -> bool {
+        edge.needs.iter().all(|needed| {
+            needed.met
+                && (needed.kind != need::PROGRAM
+                    || self.request.allow.iter().any(|kind| kind == need::PROGRAM))
         })
-        .collect()
-}
+    }
 
-/// What `properties` become under the limits that change them. A moving picture's sides are made even, as its
-/// encoders require; a still picture's are not.
-fn shaped(
-    properties: &Limits,
-    unmet: &[(String, u64, String)],
-    deinterlaced: bool,
-    moving: bool,
-) -> Limits {
-    let mut out = properties.clone();
-    let limit = |name: &str| unmet.iter().find(|(n, _, _)| n == name).map(|(_, v, _)| *v);
-    if let (Some(width), Some(height)) = (
-        properties.get(property::WIDTH),
-        properties.get(property::HEIGHT),
-    ) && width > 0
-        && height > 0
-    {
-        // The scale as a fraction, so a side held to a limit comes out exactly at it.
-        let mut by: (u128, u128) = (1, 1);
-        let mut within = |most: Option<u64>, side: u64| {
-            if let Some(most) = most
-                && u128::from(most) * by.1 < u128::from(side) * by.0
-            {
-                by = (u128::from(most), u128::from(side));
+    fn add(&mut self, flow: Described, on: Option<String>, cost: f32, made: Made) {
+        if let Some(at) = self
+            .nodes
+            .iter()
+            .position(|node| node.flow == flow && node.on == on)
+        {
+            let node = &mut self.nodes[at];
+            if !node.done && cost < node.cost {
+                node.cost = cost;
+                node.made = made;
+                self.queue.push(Queued(cost, at));
             }
-        };
-        within(limit(limits::MAX_WIDTH), width);
-        within(limit(limits::MAX_HEIGHT), height);
-        within(limit(limits::MAX_EDGE), width.max(height));
-        if by.0 < by.1 {
-            let even = |side: u64| {
-                let scaled = u128::from(side) * by.0 / by.1;
-                let step = if moving { 2 } else { 1 };
-                u64::try_from(scaled / step).unwrap_or(u64::MAX).max(1)
-                    * u64::try_from(step).unwrap_or(1)
+            return;
+        }
+        if self.nodes.len() >= self.most {
+            self.bounded = true;
+            return;
+        }
+        self.nodes.push(Node {
+            flow,
+            on,
+            cost,
+            made,
+            done: false,
+        });
+        self.queue.push(Queued(cost, self.nodes.len() - 1));
+    }
+
+    /// The cheapest made flow that input `port` of `edge` takes, other than those in `taken`.
+    fn cheapest_for(&self, edge: &Edge, port: usize, taken: &[usize]) -> Option<usize> {
+        let input = &edge.takes[port];
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(at, node)| {
+                node.done && !taken.contains(at) && input.takes(&node.flow, node.on.as_deref())
+            })
+            .min_by(|(a_at, a), (b_at, b)| a.cost.total_cmp(&b.cost).then(a_at.cmp(b_at)))
+            .map(|(at, _)| at)
+    }
+
+    /// Whether `node` was made by an edge of `step` in `group`.
+    fn made_in_group(&self, node: usize, step: u32, group: Option<&str>) -> bool {
+        let Some(group) = group else { return false };
+        match &self.nodes[node].made {
+            Made::Fired { step: by, edge, .. } => {
+                *by == step
+                    && self.request.steps[*by as usize].edges[*edge as usize]
+                        .joins
+                        .as_deref()
+                        == Some(group)
+            }
+            Made::Have(_) => false,
+        }
+    }
+
+    fn fire(&mut self, step: u32, edge_at: u32, inputs: Vec<usize>) {
+        let edge = &self.request.steps[step as usize].edges[edge_at as usize];
+        let mut cost = edge.cost.total();
+        for &input in &inputs {
+            cost += self.nodes[input].cost;
+            if self.nodes[input].on.is_some()
+                && !self.made_in_group(input, step, edge.joins.as_deref())
+            {
+                cost += self.request.leaving.max(0.0);
+            }
+        }
+        let mut made = Vec::new();
+        for (output_at, output) in edge.gives.iter().enumerate() {
+            let mut description = match output.keeps {
+                Some(kept) => inputs
+                    .get(kept as usize)
+                    .map(|&input| self.nodes[input].flow.description.clone())
+                    .unwrap_or_default(),
+                None => Map::new(),
             };
-            out.set(property::WIDTH, even(width));
-            out.set(property::HEIGHT, even(height));
+            for entry in output.sets.iter() {
+                description.set(entry.key(), entry.value().clone());
+            }
+            let applicable: Vec<&Limit> = self
+                .relevant
+                .iter()
+                .filter(|limit| {
+                    output.obeys.iter().any(|obeys| obeys.can(limit)) && !limit.holds(&description)
+                })
+                .collect();
+            let mut variants: Vec<Vec<Limit>> = alloc::vec![Vec::new()];
+            for limit in &applicable {
+                variants.push(alloc::vec![(*limit).clone()]);
+            }
+            if applicable.len() > 1 {
+                variants.push(applicable.iter().map(|limit| (*limit).clone()).collect());
+            }
+            for holds in variants {
+                let mut held = description.clone();
+                for limit in &holds {
+                    limit.apply(&mut held);
+                }
+                let flow = Described {
+                    form: output.form.clone(),
+                    description: held,
+                };
+                made.push((
+                    flow,
+                    output.on.clone(),
+                    Made::Fired {
+                        step,
+                        edge: edge_at,
+                        inputs: inputs.clone(),
+                        output: output_at as u32,
+                        holds,
+                    },
+                ));
+            }
+        }
+        for (flow, on, how) in made {
+            self.add(flow, on, cost, how);
         }
     }
-    let lower = |out: &mut Limits, property: &str, name: &str| {
-        if let (Some(have), Some(most)) = (properties.get(property), limit(name)) {
-            out.set(property, have.min(most));
+
+    /// Fires every edge one of whose inputs `node` (just made final) can be.
+    fn expand(&mut self, node: usize) {
+        let request = self.request;
+        for (step_at, step) in request.steps.iter().enumerate() {
+            for (edge_at, edge) in step.edges.iter().enumerate() {
+                if !self.usable(edge) {
+                    continue;
+                }
+                for port in 0..edge.takes.len() {
+                    let flow = &self.nodes[node];
+                    if !edge.takes[port].takes(&flow.flow, flow.on.as_deref()) {
+                        continue;
+                    }
+                    let mut inputs: Vec<usize> = Vec::with_capacity(edge.takes.len());
+                    let mut whole = true;
+                    for other in 0..edge.takes.len() {
+                        if other == port {
+                            inputs.push(node);
+                            continue;
+                        }
+                        match self.cheapest_for(edge, other, &inputs) {
+                            Some(found) if found != node => inputs.push(found),
+                            _ => {
+                                whole = false;
+                                break;
+                            }
+                        }
+                    }
+                    if whole {
+                        self.fire(step_at as u32, edge_at as u32, inputs);
+                    }
+                }
+            }
         }
-    };
-    lower(&mut out, property::FRAME_RATE, limits::MAX_FRAME_RATE);
-    lower(&mut out, property::CHANNELS, limits::MAX_CHANNELS);
-    lower(&mut out, property::SAMPLE_RATE, limits::MAX_SAMPLE_RATE);
-    if let Some(most) = limit(limits::MAX_RATE_KBPS) {
-        let rate = properties
-            .get(property::RATE_KBPS)
-            .map_or(most, |have| have.min(most));
-        out.set(property::RATE_KBPS, rate);
     }
-    if let Some(quality) = limit(limits::QUALITY) {
-        out.set(property::QUALITY, quality);
+
+    fn found(&self, want: &Want) -> Option<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.done
+                    && node.flow.form == want.form
+                    && node.on == want.on
+                    && want
+                        .limits
+                        .iter()
+                        .all(|limit| limit.holds(&node.flow.description))
+            })
+            .min_by(|(a_at, a), (b_at, b)| a.cost.total_cmp(&b.cost).then(a_at.cmp(b_at)))
+            .map(|(at, _)| at)
     }
-    if deinterlaced {
-        out.set(property::INTERLACED, 0);
+
+    fn why_not(&self, want: &Want) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let made_of_form: Vec<&Node> = self
+            .nodes
+            .iter()
+            .filter(|node| node.done && node.flow.form == want.form)
+            .collect();
+        let givers: Vec<(&Edges, &Edge)> = self
+            .request
+            .steps
+            .iter()
+            .flat_map(|step| step.edges.iter().map(move |edge| (step, edge)))
+            .filter(|(_, edge)| edge.gives.iter().any(|output| output.form == want.form))
+            .collect();
+        if made_of_form.is_empty() && givers.is_empty() {
+            reasons.push(format!("nothing here gives form `{}`", want.form));
+        }
+        for (step, edge) in &givers {
+            let named = format!("`{}` of `{}`", edge.name, step.step);
+            for needed in &edge.needs {
+                if !needed.met {
+                    reasons.push(format!(
+                        "{named} needs {} `{}`, which is not here",
+                        needed.kind, needed.name
+                    ));
+                } else if needed.kind == need::PROGRAM && !self.usable(edge) {
+                    reasons.push(format!(
+                        "{named} runs the program `{}`, and programs are not allowed",
+                        needed.name
+                    ));
+                }
+            }
+            for input in &edge.takes {
+                let taken = self
+                    .nodes
+                    .iter()
+                    .any(|node| node.done && input.takes(&node.flow, node.on.as_deref()));
+                if !taken {
+                    reasons.push(format!(
+                        "{named} takes {}, which nothing here gives as it accepts",
+                        input.forms.join(" or ")
+                    ));
+                }
+            }
+            for limit in &want.limits {
+                let output = edge.gives.iter().find(|output| output.form == want.form);
+                let holds = output.is_some_and(|output| {
+                    output.obeys.iter().any(|obeys| obeys.can(limit)) || limit.holds(&output.sets)
+                });
+                if !holds && output.is_some_and(|output| output.keeps.is_none()) {
+                    reasons.push(format!(
+                        "{named} cannot hold `{}` {}",
+                        limit.property, limit.compare
+                    ));
+                }
+            }
+        }
+        if !made_of_form.is_empty() {
+            for limit in &want.limits {
+                if !made_of_form
+                    .iter()
+                    .any(|node| limit.holds(&node.flow.description))
+                {
+                    reasons.push(format!(
+                        "form `{}` is made, but never holding `{}` {}",
+                        want.form, limit.property, limit.compare
+                    ));
+                }
+            }
+            if made_of_form.iter().all(|node| node.on != want.on) {
+                reasons.push(format!(
+                    "form `{}` is made, but not where it is wanted",
+                    want.form
+                ));
+            }
+        }
+        if self.bounded {
+            reasons.push(format!("the search stopped at {} flows", self.most));
+        }
+        if reasons.is_empty() {
+            reasons.push(format!("no chain of edges reaches form `{}`", want.form));
+        }
+        reasons
     }
-    out
 }
 
-/// Every way the client can have the item, best first.
+/// The cheapest way from what there is to everything wanted.
 ///
 /// # Errors
 ///
-/// [`PlanError`] when a format does not read, or a limit is one nobody knows.
-pub fn plan(request: &Request) -> Result<Vec<Way>, PlanError> {
-    let input = Format::parse(&request.input.format).map_err(|_| PlanError::InputFormat)?;
-    let accepts: Vec<Format> = request
-        .accepts
-        .iter()
-        .enumerate()
-        .map(|(at, accept)| {
-            Format::parse(&accept.format).map_err(|_| PlanError::AcceptedFormat(at))
-        })
-        .collect::<Result<_, _>>()?;
-    let held_anywhere = |name: &str| {
-        request
-            .engines
-            .iter()
-            .flat_map(|engine| &engine.abilities)
-            .any(|ability| ability.limits.iter().any(|held| held == name))
+/// [`NoWay`], with a reason for each flow wanted that cannot be had.
+pub fn plan(request: &Request) -> Result<Plan, NoWay> {
+    let mut relevant: Vec<Limit> = Vec::new();
+    let mut note = |limit: &Limit| {
+        if !relevant.contains(limit) {
+            relevant.push(limit.clone());
+        }
     };
-    let asked = request
-        .accepts
-        .iter()
-        .flat_map(|accept| accept.limits.names())
-        .chain(request.limits.names());
-    for name in asked {
-        if limits::measure(name).is_none() && !held_anywhere(name) {
-            return Err(PlanError::UnknownLimit(name.to_string()));
+    for want in &request.want {
+        want.limits.iter().for_each(&mut note);
+    }
+    for step in &request.steps {
+        for edge in &step.edges {
+            edge.takes
+                .iter()
+                .flat_map(|input| &input.accepts)
+                .for_each(&mut note);
         }
     }
-
-    let tracks = tracks_of(&input);
-    let mut original = Way {
-        route: route::ORIGINAL.to_string(),
-        accepted: false,
-        output: request.input.clone(),
-        lossless: true,
-        ..Way::default()
+    let most = match request.most {
+        0 => MOST,
+        most => most,
+    } as usize;
+    let mut search = Search {
+        request,
+        nodes: Vec::new(),
+        queue: BinaryHeap::new(),
+        most,
+        bounded: false,
+        relevant,
     };
-    let mut original_liking = usize::MAX;
-    let mut ways: Vec<(usize, Way)> = Vec::new();
-    for (liking, (accept, wanted)) in request.accepts.iter().zip(&accepts).enumerate() {
-        let limits = request.limits.tightest(&accept.limits);
-        let unmet = unmet(&limits, &request.input, &tracks);
-        let takes_codec = |track: &Track| match &track.codec {
-            Some(_) if track.by_format => true,
-            Some(codec) => {
-                let listed = of_medium(&wanted.codecs_or_implied(), &track.medium);
-                listed.is_empty() || listed.contains(codec)
-            }
-            None => of_medium(&wanted.codecs_or_implied(), &track.medium).is_empty(),
-        };
-        if wanted.covers_essence(input.essence())
-            && tracks.iter().all(takes_codec)
-            && unmet.is_empty()
-        {
-            original.accepted = true;
-            original_liking = original_liking.min(liking);
+    for (at, flow) in request.have.iter().enumerate() {
+        search.add(flow.clone(), None, 0.0, Made::Have(at as u32));
+    }
+    while let Some(Queued(cost, at)) = search.queue.pop() {
+        if search.nodes[at].done || cost > search.nodes[at].cost {
             continue;
         }
-        for (engine_at, engine) in request.engines.iter().enumerate() {
-            for (ability_at, ability) in engine.abilities.iter().enumerate() {
-                let through = Through {
-                    input: &request.input,
-                    input_format: &input,
-                    tracks: &tracks,
-                    wanted,
-                    unmet: &unmet,
-                    ability,
+        search.nodes[at].done = true;
+        if request.want.iter().all(|want| search.found(want).is_some()) {
+            break;
+        }
+        search.expand(at);
+    }
+
+    let mut found = Vec::new();
+    let mut reasons = Vec::new();
+    for want in &request.want {
+        match search.found(want) {
+            Some(at) => found.push(at),
+            None => reasons.extend(search.why_not(want)),
+        }
+    }
+    if !reasons.is_empty() {
+        return Err(NoWay { reasons });
+    }
+    Ok(extract(&search, &found))
+}
+
+/// The stages that make `found`, each once, in order.
+fn extract(search: &Search<'_>, found: &[usize]) -> Plan {
+    let mut stages: Vec<Stage> = Vec::new();
+    // For each stage: the inputs and the edge, to find it again.
+    let mut keys: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+    let mut sources: Vec<Option<Source>> = alloc::vec![None; search.nodes.len()];
+
+    fn visit(
+        search: &Search<'_>,
+        node: usize,
+        stages: &mut Vec<Stage>,
+        keys: &mut Vec<(u32, u32, Vec<usize>)>,
+        sources: &mut Vec<Option<Source>>,
+    ) -> Source {
+        if let Some(source) = sources[node] {
+            return source;
+        }
+        let source = match &search.nodes[node].made {
+            Made::Have(at) => Source {
+                stage: None,
+                at: *at,
+            },
+            Made::Fired {
+                step,
+                edge,
+                inputs,
+                output,
+                holds,
+            } => {
+                let froms: Vec<Source> = inputs
+                    .iter()
+                    .map(|&input| visit(search, input, stages, keys, sources))
+                    .collect();
+                let edge_of = &search.request.steps[*step as usize].edges[*edge as usize];
+                let key = (*step, *edge, inputs.clone());
+                let at = match keys.iter().position(|have| *have == key) {
+                    Some(at)
+                        if stages[at].holds[*output as usize].is_empty()
+                            || stages[at].holds[*output as usize] == *holds =>
+                    {
+                        at
+                    }
+                    _ => {
+                        keys.push(key);
+                        stages.push(Stage {
+                            step: *step,
+                            edges: alloc::vec![edge_of.name.clone()],
+                            joined: false,
+                            inputs: froms,
+                            holds: alloc::vec![Vec::new(); edge_of.gives.len()],
+                            gives: edge_of
+                                .gives
+                                .iter()
+                                .map(|output| Described::new(&output.form))
+                                .collect(),
+                        });
+                        stages.len() - 1
+                    }
                 };
-                for mut way in through.ways() {
-                    way.engine = Some(engine_at as u32);
-                    way.ability = Some(ability_at as u32);
-                    ways.push((liking, way));
+                stages[at].holds[*output as usize] = holds.clone();
+                stages[at].gives[*output as usize] = search.nodes[node].flow.clone();
+                Source {
+                    stage: Some(at as u32),
+                    at: *output,
+                }
+            }
+        };
+        sources[node] = Some(source);
+        source
+    }
+
+    let mut outputs: Vec<Source> = found
+        .iter()
+        .map(|&node| visit(search, node, &mut stages, &mut keys, &mut sources))
+        .collect();
+    let cost = {
+        let mut cost = 0.0f32;
+        let mut seen: Vec<usize> = Vec::new();
+        for &node in found {
+            let mut stack = alloc::vec![node];
+            while let Some(at) = stack.pop() {
+                if let Made::Fired { inputs, .. } = &search.nodes[at].made {
+                    stack.extend(inputs.iter().copied());
+                }
+                if !seen.contains(&at) {
+                    seen.push(at);
                 }
             }
         }
+        for &node in found {
+            cost = cost.max(search.nodes[node].cost);
+        }
+        if found.len() > 1 {
+            // Several flows share their stages: each stage counted once.
+            cost = 0.0;
+            let mut fired: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+            for &at in &seen {
+                if let Made::Fired {
+                    step, edge, inputs, ..
+                } = &search.nodes[at].made
+                {
+                    let key = (*step, *edge, inputs.clone());
+                    if !fired.contains(&key) {
+                        cost += search.request.steps[*step as usize].edges[*edge as usize]
+                            .cost
+                            .total();
+                        fired.push(key);
+                    }
+                }
+            }
+        }
+        cost
+    };
+    join(search.request, &mut stages, &mut outputs);
+    Plan {
+        stages,
+        outputs,
+        cost,
     }
-    ways.push((original_liking, original));
-    ways.sort_by(|(a_liking, a), (b_liking, b)| order(a, *a_liking, b, *b_liking));
-    let mut kept: Vec<Way> = Vec::new();
-    for (_, way) in ways {
-        let same = |have: &Way| {
-            have.route == way.route
-                && have.output == way.output
-                && have.engine == way.engine
-                && have.ability == way.ability
-                && have.device == way.device
+}
+
+/// Hands neighbours of one step and one group to the step as one stage: a stage whose only input is the only
+/// output of the stage before it, used by nothing else.
+fn join(request: &Request, stages: &mut Vec<Stage>, outputs: &mut [Source]) {
+    loop {
+        let group_of = |stage: &Stage| {
+            let step = &request.steps[stage.step as usize];
+            let last = stage.edges.last()?;
+            step.edges
+                .iter()
+                .find(|edge| edge.name == *last)?
+                .joins
+                .clone()
         };
-        if !kept.iter().any(same) {
-            kept.push(way);
-        }
-    }
-    Ok(kept)
-}
-
-/// The preference between two ways: taken first, then fewest changes, nothing coded again, the client's liking (which
-/// tells different outputs apart), hardware over software for the same output, then cost.
-fn order(a: &Way, a_liking: usize, b: &Way, b_liking: usize) -> Ordering {
-    b.accepted
-        .cmp(&a.accepted)
-        .then(a.changes.len().cmp(&b.changes.len()))
-        .then(b.lossless.cmp(&a.lossless))
-        .then(a_liking.cmp(&b_liking))
-        .then(b.hardware.cmp(&a.hardware))
-        .then(a.cost.total_cmp(&b.cost))
-}
-
-/// The codecs of `codecs` that code `of`.
-fn of_medium(codecs: &[String], of: &str) -> Vec<String> {
-    codecs
-        .iter()
-        .filter(|family| crate::formats::medium_of(family) == Some(of))
-        .cloned()
-        .collect()
-}
-
-/// One ability asked to make one accepted format.
-struct Through<'a> {
-    input: &'a Media,
-    input_format: &'a Format,
-    tracks: &'a [Track],
-    wanted: &'a Format,
-    unmet: &'a [(String, u64, String)],
-    ability: &'a Ability,
-}
-
-impl Through<'_> {
-    /// The ways through this ability: one, or one a device that could run it.
-    fn ways(&self) -> Vec<Way> {
-        let ability = self.ability;
-        let (Ok(from), Ok(made)) = (Format::parse(&ability.from), Format::parse(&ability.to))
-        else {
-            return Vec::new();
+        let first_of = |stage: &Stage| {
+            let step = &request.steps[stage.step as usize];
+            let first = stage.edges.first()?;
+            step.edges
+                .iter()
+                .find(|edge| edge.name == *first)?
+                .joins
+                .clone()
         };
-        if !from.covers(self.input_format) {
-            return Vec::new();
-        }
-        // The output's essence: the client's, or the ability's where the client gave a pattern.
-        let essence = if !self.wanted.is_pattern() {
-            self.wanted.essence().to_string()
-        } else if !made.is_pattern() && self.wanted.covers_essence(made.essence()) {
-            made.essence().to_string()
-        } else {
-            return Vec::new();
-        };
-        if !made.covers_essence(&essence) {
-            return Vec::new();
-        }
-        if self
-            .unmet
-            .iter()
-            .any(|(name, _, _)| !ability.limits.iter().any(|held| held == name))
-        {
-            return Vec::new();
-        }
-        let writes = made.codecs_or_implied();
-        let wanted_codecs = self.wanted.codecs_or_implied();
-        let mut out_tracks = Vec::new();
-        let mut changes = Vec::new();
-        let mut coded = Vec::new();
-        for track in self.tracks {
-            let limited = self.unmet.iter().any(|(_, _, on)| *on == track.medium);
-            let listed = of_medium(&wanted_codecs, &track.medium);
-            let keep = if track.by_format {
-                !limited && essence == self.input_format.essence()
-            } else {
-                let taken = match &track.codec {
-                    Some(codec) => listed.is_empty() || listed.contains(codec),
-                    None => listed.is_empty(),
-                };
-                let carried = match &track.codec {
-                    Some(codec) => ability.lossless || writes.is_empty() || writes.contains(codec),
-                    None => ability.lossless || writes.is_empty(),
-                };
-                !limited && taken && carried
+        let mut merged = None;
+        'search: for (b_at, b) in stages.iter().enumerate() {
+            let [
+                Source {
+                    stage: Some(a_at),
+                    at: 0,
+                },
+            ] = b.inputs[..]
+            else {
+                continue;
             };
-            if keep {
-                out_tracks.push(track.codec.clone());
+            let a = &stages[a_at as usize];
+            if a.step != b.step
+                || a.gives.len() != 1
+                || group_of(a).is_none()
+                || group_of(a) != first_of(b)
+            {
                 continue;
             }
-            if ability.lossless {
-                return Vec::new();
+            let users = stages
+                .iter()
+                .flat_map(|stage| &stage.inputs)
+                .chain(outputs.iter())
+                .filter(|source| source.stage == Some(a_at))
+                .count();
+            if users == 1 {
+                merged = Some((a_at as usize, b_at));
+                break 'search;
             }
-            let codec = if track.by_format {
-                if !writes.is_empty() {
-                    return Vec::new();
+        }
+        let Some((a_at, b_at)) = merged else { return };
+        let b = stages[b_at].clone();
+        let a = &mut stages[a_at];
+        a.edges.extend(b.edges);
+        a.joined = true;
+        // What was asked of the first's one output is asked of the stage still: every output carries it.
+        let earlier = a.holds.first().cloned().unwrap_or_default();
+        a.holds = b
+            .holds
+            .into_iter()
+            .map(|mut holds| {
+                for limit in &earlier {
+                    if !holds.contains(limit) {
+                        holds.insert(0, limit.clone());
+                    }
                 }
-                essence.clone()
-            } else {
-                let mut choices: Vec<String> = match listed.is_empty() {
-                    false => listed.clone(),
-                    true => track
-                        .codec
-                        .iter()
-                        .cloned()
-                        .chain(of_medium(&writes, &track.medium))
-                        .collect(),
-                };
-                choices.retain(|choice| writes.contains(choice));
-                match choices.into_iter().next() {
-                    Some(codec) => codec,
-                    None => return Vec::new(),
+                holds
+            })
+            .collect();
+        a.gives = b.gives;
+        // B's place is taken by A: whatever took from B takes from A.
+        let renumber = |source: &mut Source| {
+            if let Some(stage) = source.stage {
+                if stage as usize == b_at {
+                    source.stage = Some(a_at as u32);
+                } else if stage as usize > b_at {
+                    source.stage = Some(stage - 1);
                 }
-            };
-            if !track.by_format && track.codec.as_ref() != Some(&codec) {
-                let what = if track.medium == medium::PICTURE {
-                    change::PICTURE
-                } else {
-                    change::SOUND
-                };
-                changes.push(Change {
-                    what: what.to_string(),
-                    from: track.codec.clone(),
-                    to: Some(codec.clone()),
-                });
-            }
-            coded.push((track.medium.clone(), codec.clone()));
-            out_tracks.push(Some(codec));
-        }
-        if essence != self.input_format.essence() {
-            changes.insert(
-                0,
-                Change {
-                    what: change::FORMAT.to_string(),
-                    from: Some(self.input_format.essence().to_string()),
-                    to: Some(essence.clone()),
-                },
-            );
-        }
-        for (name, value, _) in self.unmet {
-            changes.push(Change {
-                what: name.clone(),
-                from: measured(name, &self.input.properties).map(|have| have.to_string()),
-                to: Some(value.to_string()),
-            });
-        }
-        let picture_coded = coded
-            .iter()
-            .find(|(of, _)| of == medium::PICTURE)
-            .map(|(_, codec)| codec.clone());
-        let deinterlaced =
-            picture_coded.is_some() && self.input.properties.get(property::INTERLACED) == Some(1);
-        if deinterlaced {
-            changes.push(Change {
-                what: change::DEINTERLACE.to_string(),
-                from: None,
-                to: None,
-            });
-        }
-        if changes.is_empty() {
-            return Vec::new();
-        }
-        let listed: Vec<String> = out_tracks
-            .iter()
-            .filter_map(|codec| codec.clone())
-            .filter(|codec| crate::formats::medium_of(codec).is_some())
-            .collect();
-        let complete = out_tracks.iter().all(Option::is_some) && listed.len() == out_tracks.len();
-        let output = Media {
-            format: Format::with_codecs(&essence, if complete { &listed } else { &[] }).to_string(),
-            properties: shaped(
-                &self.input.properties,
-                self.unmet,
-                deinterlaced,
-                Format::parse(&self.input.format).is_ok_and(|input| input.top() == "video"),
-            ),
-        };
-        let lossless = coded.is_empty();
-        let route = if lossless {
-            route::CONTAINER
-        } else {
-            route::CONVERTED
-        };
-        let limits: Limits = self
-            .unmet
-            .iter()
-            .map(|(name, value, _)| (name.clone(), *value))
-            .collect();
-        let stream = matches!(self.input_format.top(), "video" | "audio").then(|| StreamSpec {
-            input: StreamInfo {
-                width: self.input.properties.get(property::WIDTH).map(clamp),
-                height: self.input.properties.get(property::HEIGHT).map(clamp),
-                rate_kbps: self.input.properties.get(property::RATE_KBPS).map(clamp),
-                frame_rate: self.input.properties.get(property::FRAME_RATE).map(clamp),
-                interlaced: self
-                    .input
-                    .properties
-                    .get(property::INTERLACED)
-                    .map(|v| v == 1),
-                has_picture: Some(self.tracks.iter().any(|t| t.medium == medium::PICTURE)),
-            },
-            deinterlace: deinterlaced.then_some(true),
-            downmix: (limits.get(limits::MAX_CHANNELS) == Some(2))
-                .then(|| downmix::STEREO.to_string()),
-            ..StreamSpec::default()
-        });
-        let way = |device: Option<&crate::Device>| {
-            let hardware = device.is_some_and(|device| device.kind == device_kind::HARDWARE);
-            Way {
-                route: route.to_string(),
-                accepted: true,
-                output: output.clone(),
-                changes: changes.clone(),
-                engine: None,
-                ability: None,
-                device: device.map(|device| device.id.clone()),
-                hardware,
-                lossless,
-                cost: ability.cost.cpu,
-                spec: Some(Spec {
-                    from: self.input.format.clone(),
-                    to: output.format.clone(),
-                    limits: limits.clone(),
-                    range: None,
-                    device: device.map(|device| device.id.clone()),
-                    options: Map::new(),
-                    stream: stream.clone(),
-                }),
             }
         };
-        if lossless || ability.devices.is_empty() {
-            return alloc::vec![way(None)];
+        stages.remove(b_at);
+        for stage in stages.iter_mut() {
+            stage.inputs.iter_mut().for_each(renumber);
         }
-        let runs = |device: &&crate::Device| match device.kind.as_str() {
-            device_kind::HARDWARE => picture_coded
-                .as_ref()
-                .is_some_and(|codec| device.encodes.contains(codec)),
-            _ => true,
-        };
-        let usable: Vec<&crate::Device> = ability.devices.iter().filter(runs).collect();
-        if usable.is_empty() {
-            return alloc::vec![way(None)];
-        }
-        usable.into_iter().map(|device| way(Some(device))).collect()
+        outputs.iter_mut().for_each(renumber);
     }
-}
-
-/// A property as the 32 bits a stream's facts are kept in.
-fn clamp(value: u64) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
-/// The first way of `ways` that is not the original and that the client takes, for a host that has decided to convert.
-pub fn first_conversion(ways: &[Way]) -> Option<&Way> {
-    ways.iter()
-        .find(|way| way.accepted && way.route != route::ORIGINAL)
-}
-
-/// Says a way in a line, for a log or a person: `converted: format video/x-matroska -> video/mp2t, max_height 1080 -> 720`.
-pub fn describe(way: &Way) -> String {
-    let changes: Vec<String> = way
-        .changes
-        .iter()
-        .map(|change| match (&change.from, &change.to) {
-            (Some(from), Some(to)) => format!("{} {from} -> {to}", change.what),
-            (None, Some(to)) => format!("{} -> {to}", change.what),
-            _ => change.what.clone(),
-        })
-        .collect();
-    if changes.is_empty() {
-        return way.route.clone();
-    }
-    format!("{}: {}", way.route, changes.join(", "))
 }
 
 #[cfg(test)]

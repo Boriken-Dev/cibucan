@@ -5,81 +5,60 @@
 [![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](https://github.com/Boriken-Dev/cibucan/blob/main/LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/Boriken-Dev/cibucan/test.yml)](https://github.com/Boriken-Dev/cibucan/actions/workflows/test.yml)
 
-The converter contract, as a [Guatiao](https://github.com/Boriken-Dev/guatiao) kind any engine implements. It names
-no engine and no single medium: a video engine, a picture resizer, a document renderer or a capture rewriter each
-says what it can do on this machine now, and converts bytes in a session. A client says what it can play, the
-engines say what they can do, and the planner answers every way the client can have an item, best first.
+Flows, not media. A [Guatiao](https://github.com/Boriken-Dev/guatiao) kind any engine implements as **steps** that
+take flows of one form and give flows of another; a pure **planner** of the cheapest chain of steps from what there is
+to what is wanted; and a **runner** that moves fixed-size **units** between them on threads, by reference, from
+pools made once. The core never asks what a form means: any format a provider can name converts at the same speed.
 
 ## Features
 
-- **The kind `cibucan_converter`**: `abilities()` (what this engine can do here, now, with the devices that proved
-  themselves), `open(spec)` (one conversion as a session: bytes in, bytes out, end of input, a poll with a timeout,
-  close) and `notices()` (the licences of what it uses).
-- **Formats are MIME types with parameters**, as text (`video/mp2t; codecs="avc1,mp4a.40.2"`, `image/png`); patterns
-  (`image/*`) stand for a whole top-level type.
-- **Open limits**: named whole numbers, the well-known ones constants (`max_width`, `max_height`, `max_edge`,
-  `max_rate_kbps`, `max_frame_rate`, `max_channels`, `max_sample_rate`, `quality`). A limit nobody knows is refused
-  by its name, never ignored. A `Range` on the item's own axis (`time`, `units`, `bytes`) says which part is wanted.
-- **The planner**: pure, and only the differences. `original`, `container` or `converted`, each with what comes out
-  and what changes, named one by one. The original is always in the answer.
-- **Hardware as abilities**: each ability lists the devices it would run on, software or hardware, what each decodes
-  and encodes and how many conversions it runs at once.
-- **A device that fails part of the way** can be replaced without ending the output: a session asks for its input
-  again from a time (`readiness::AGAIN`), for a host that can give it.
-- `testing` (feature): the contract suite any engine runs, a mock engine of streams and one of pictures.
+- **Forms, descriptions and limits are open names.** A form (`acme.scan`, or `bytes` for a file's own bytes) is what a
+  flow's units are; a description is a Guatiao map said once when a flow opens and again when it changes; a limit
+  compares one described property with a value (`at_most`, `at_least`, `exactly`, `one_of`). The core compares names
+  and applies limits, nothing else.
+- **Units are fixed-size records**: up to four parts (a pointer or a handle, length, capacity, stride each), a place
+  on the flow's axis, flags, and the owner they are given back to. Move-only, given back exactly once from any thread.
+  Memory, a range of a file, or a device's surface whose readiness is asked without sleeping.
+- **Batches cross a slot as one call**: a run is offered and pulled whole arrays of units; a caller may lend the
+  memory it wants filled.
+- **Pools**: a running flow allocates nothing.
+- **The planner**: cheapest first, several inputs and outputs, edges that obey a wanted limit asked to hold it,
+  neighbours of one step joined into one stage, leaving a device counted, programs only when the host allows them,
+  and reasons when there is no way. Bounded.
+- **The runner**: a thread per run, feed and drain; bounded queues for back-pressure, or drop-oldest for a live
+  flow; waits on a condition a run's signal wakes, never a timer; every unit given back however it ends.
+- `testing` (feature): a pass-through step, a queue to build test runs on, a mock device whose surfaces are ready
+  late, feeds and drains that count, and the contract suite every step passes.
 
-## Installation
-
-```toml
-[dependencies]
-cibucan = { git = "https://github.com/Boriken-Dev/cibucan" }
-```
-
-## Quick start
+## Usage
 
 ```rust
-use cibucan::limits::{self, property};
-use cibucan::models::{Abilities, Media};
-use cibucan::plan::{Accept, Request, plan, route};
-use cibucan::Limits;
+use cibucan::model::{Described, Edge, Edges, Input, Limit, Output};
+use cibucan::plan::{Request, Want, plan};
 
-let request = Request {
-    input: Media {
-        format: "video/x-matroska; codecs=\"avc1,mp4a.40.2\"".to_string(),
-        properties: Limits::new().with(property::HEIGHT, 1080),
-    },
-    accepts: vec![Accept {
-        format: "video/mp2t; codecs=\"avc1,mp4a.40.2\"".to_string(),
-        limits: Limits::new().with(limits::MAX_HEIGHT, 1080),
+let step = Edges {
+    step: "acme".into(),
+    edges: vec![Edge {
+        name: "scan".into(),
+        takes: vec![Input::of("bytes")],
+        gives: vec![Output::of("acme.scan").setting("pages", 3u64)],
+        ..Edge::default()
     }],
-    limits: Limits::new(),
-    engines: Vec::<Abilities>::new(),
+    why: None,
 };
-let ways = plan(&request).expect("a plan");
-// With no engine at hand the original is all there is, marked as not taken by the client.
-assert_eq!(ways[0].route, route::ORIGINAL);
-assert!(!ways[0].accepted);
+let found = plan(&Request {
+    have: vec![Described::new("bytes")],
+    want: vec![Want::of("acme.scan").holding(Limit::at_least("pages", 1))],
+    steps: vec![step],
+    ..Request::default()
+})
+.expect("a way");
+assert_eq!(found.stages[0].edges, ["scan"]);
 ```
 
-## API overview
-
-| item | what |
-| --- | --- |
-| `Converter`, `Session`, `readiness` | the kinds and what `poll` answers |
-| `models` | `Abilities`, `Ability`, `Device`, `Cost`, `Spec`, `StreamSpec`, `Media`, `SessionInfo`, `Notice` |
-| `formats` | `Format` (a MIME type read), well-known formats and codec names |
-| `limits` | `Limits`, `Range`, the well-known limit names and the properties they measure |
-| `plan` | `plan(&Request) -> Vec<Way>` |
-| `error` | the refusals an engine answers with |
-| `testing` | `suite::converter`, `mocks::{MockStreams, MockPictures}`, `drive` |
-
-The shipped `AGENTS.md` beside this file is the full reference.
-
-## Development
-
-```bash
-cargo test -p cibucan --all-features
-```
+A step implements [`Step`]: `edges()` says what it can do here now, `open(open, signal)` starts a run. A step in Rust
+implements [`Flow`] over typed batches and hands it out with [`into_run`]; a caller drives a run through
+[`RunHandle`], or a whole plan through [`Chain::of_plan`].
 
 ## License
 

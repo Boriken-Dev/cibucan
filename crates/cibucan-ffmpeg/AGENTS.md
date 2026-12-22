@@ -1,18 +1,21 @@
 # cibucan-ffmpeg — API header
 
-A `cibucan_converter` engine on FFmpeg. Provider id `cibucan_ffmpeg`, name `FFmpeg`, config `FfmpegConfig`;
-`plugin/` is its cdylib. Feature `library` (default): conversions on FFmpeg's libraries through `ffmpeg-next` 8, the
-module `library` and the bin `cibucan-ffmpeg-worker`. Without it, the `ffmpeg` command alone. The bin
+A `cibucan_converter` engine on FFmpeg. Provider `FfmpegStep` (the kit's `ByteStep` over `FfmpegConverter`), id
+`cibucan_ffmpeg`, name `FFmpeg`, config `FfmpegConfig`; `plugin/` is its cdylib. Feature `library` (default):
+conversions on FFmpeg's libraries through `ffmpeg-next` 8, the module `library` and the bin `cibucan-ffmpeg-worker`.
+Without it, the `ffmpeg` command alone, when allowed. The `ffmpeg` program runs only when the host says so:
+`mode = "command"`, or `command = true` beside the libraries' modes. Otherwise mode `none` answers no ability. The bin
 `cibucan-ffmpeg-standin` is what the tests run in place of `ffmpeg`. `unsafe` is denied everywhere but
 `src/raw.rs` (forbidden without the feature).
 
 ## Provider
 
 ```rust
-pub struct FfmpegConverter;                       // impl Converter
+pub struct FfmpegStep(ByteStep<FfmpegConverter>); // Provider of Step; new(config), converter(), TryFrom<FfmpegConfig>
+pub struct FfmpegConverter;                       // impl ByteConverter; needs() names the program when allowed
 impl FfmpegConverter {
     pub fn new(config: FfmpegConfig) -> Self;     // runs nothing; never fails
-    pub fn mode(&self) -> &'static str;           // "worker" | "library" | "command"
+    pub fn mode(&self) -> &'static str;           // "worker" | "library" | "command" | "none"
     pub fn running(&self) -> u32;
     pub fn devices(&self) -> Vec<String>;         // ids of the devices that proved themselves
 }
@@ -21,7 +24,7 @@ pub struct FfmpegConfig {
     ffmpeg: String = "ffmpeg", preset: String = "veryfast", audio_kbps: u32 = 160,
     sound_tracks: String = "first" /* | "all" */, max_sessions: Option<u32>,
     hardware: String = "automatic" /* | "off" | a device id */, devices: Vec<DeviceBound>,
-    mode: Option<String> /* worker | library | command */, worker: Option<String>,
+    mode: Option<String> /* worker | library | command */, worker: Option<String>, command: bool = false,
 }
 pub struct DeviceBound { device: String, at_once: Option<u32> }
 pub const SOFTWARE: &str = "software";
@@ -57,6 +60,7 @@ pub const SOFTWARE: &str = "software";
   times are kept (`-copyts`), in a transport stream or fragmented MP4 only (`Refusal::Clock` otherwise).
 - `max_rate_kbps` is the whole output's: the picture gets it less `audio_kbps` (at least 200), with a buffer twice
   that. Changing it means a new session.
-- Sound mixed down, held to fewer channels or a lower rate, and a constant `quality`, are always the command's.
+- Sound mixed down, held to fewer channels or a lower rate, and a constant `quality`, are always the command's,
+  and refused when the command is not allowed.
 - Tests on a real FFmpeg: `CIBUCAN_TEST_FFMPEG=/usr/bin/ffmpeg cargo test -p cibucan-ffmpeg --test
   real_ffmpeg -- --ignored` (needs `ffprobe` beside it).

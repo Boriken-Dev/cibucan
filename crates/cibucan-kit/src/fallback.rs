@@ -19,9 +19,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use cibucan::guatiao::library::{Object, ProviderError};
-use cibucan::limits::axis;
-use cibucan::{Range, Session, SessionInfo, error, readiness};
+use cibucan_media::guatiao::library::{Object, ProviderError};
+use cibucan_media::limits::axis;
+use cibucan_media::{Range, Session, SessionInfo, error, readiness};
 
 use crate::segment::EARLY_MS;
 use crate::track::{Tracked, Tracker};

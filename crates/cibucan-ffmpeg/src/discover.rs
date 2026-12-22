@@ -148,8 +148,8 @@ pub fn license_of(version: &str) -> &'static str {
 
 /// What is said of FFmpeg to whoever uses the host: its version and
 /// the licence this build of it is under.
-pub fn notice(version: Option<String>, license: String) -> cibucan::Notice {
-    cibucan::Notice {
+pub fn notice(version: Option<String>, license: String) -> cibucan_media::Notice {
+    cibucan_media::Notice {
         component: "FFmpeg".to_string(),
         version,
         text: format!(

@@ -7,13 +7,13 @@ use alloc::sync::Arc;
 use core::time::Duration;
 use std::sync::Mutex;
 
-use cibucan::guatiao::library::{Object, ProviderError};
-use cibucan::models::Media;
-use cibucan::testing::drive;
-use cibucan::testing::mocks::Copying;
-use cibucan::{Session, SessionInfo, error, readiness};
 use cibucan_kit::mpegts::TsTracker;
 use cibucan_kit::{Fallback, Tracker};
+use cibucan_media::guatiao::library::{Object, ProviderError};
+use cibucan_media::models::Media;
+use cibucan_media::testing::drive;
+use cibucan_media::testing::mocks::Copying;
+use cibucan_media::{Session, SessionInfo, error, readiness};
 
 const TS: &str = "video/mp2t";
 

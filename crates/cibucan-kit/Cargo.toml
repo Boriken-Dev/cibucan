@@ -11,10 +11,12 @@ exclude = [".*", "*.local.*"]
 
 [dependencies]
 cibucan = { workspace = true }
+cibucan-media = { workspace = true }
 matroska-demuxer = { workspace = true }
 
 [dev-dependencies]
 cibucan = { workspace = true, features = ["testing"] }
+cibucan-media = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

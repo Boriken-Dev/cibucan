@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use cibucan::formats::codec;
+use cibucan_media::formats::codec;
 
 use crate::mpegts::sync::{SYNC_BYTE, find_sync};
 
@@ -57,7 +57,7 @@ pub struct TsTracker {
     /// sound when it has none.
     paced: Option<(u16, Paced)>,
     /// What the first program's map table says its picture and its
-    /// sound are, in the names of `cibucan::formats::codec`.
+    /// sound are, in the names of `cibucan_media::formats::codec`.
     carried: (Option<&'static str>, Option<&'static str>),
     /// Where the bytes last answered can be cut, and the time there.
     cuts: Vec<(usize, Option<u64>)>,

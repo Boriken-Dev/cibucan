@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod bytes;
 pub mod fallback;
 mod feed;
 pub mod fmp4;
@@ -15,6 +16,7 @@ pub mod segment;
 pub mod slice;
 pub mod track;
 
+pub use bytes::ByteStep;
 pub use fallback::Fallback;
 pub use piped::PipedSession;
 pub use process::{ProcessSession, beside};

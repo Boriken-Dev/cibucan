@@ -7,9 +7,9 @@ use core::time::Duration;
 use std::io::{ErrorKind, Read};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 
-use cibucan::guatiao::library::ProviderError;
-use cibucan::{Session, readiness};
-use cibucan::{SessionInfo, error};
+use cibucan_media::guatiao::library::ProviderError;
+use cibucan_media::{Session, readiness};
+use cibucan_media::{SessionInfo, error};
 
 /// The most bytes one read of the underlying reader asks for.
 const READ_BYTES: usize = 64 * 1024;

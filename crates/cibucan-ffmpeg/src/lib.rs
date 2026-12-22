@@ -28,15 +28,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 
-use cibucan::formats::{Format, codec, known, tag_of};
-use cibucan::guatiao::library::{Object, ProviderError};
-use cibucan::guatiao::{FromValue, Provider, Schema, ToValue};
-use cibucan::limits::{self, Limits, property};
-use cibucan::{
-    Abilities, Ability, Converter, Cost, Device, DeviceFailure, Media, Notice, Session,
+use cibucan::Step;
+use cibucan_kit::{ByteStep, Fallback, ProcessSession};
+use cibucan_media::formats::{Format, codec, known, tag_of};
+use cibucan_media::guatiao::library::{Object, ProviderError};
+use cibucan_media::guatiao::{FromValue, Provider, Schema, ToValue};
+use cibucan_media::limits::{self, Limits, property};
+use cibucan_media::{
+    Abilities, Ability, ByteConverter, Cost, Device, DeviceFailure, Media, Notice, Session,
     SessionInfo, Spec, ability_for, check_limits, device_kind, error, seek,
 };
-use cibucan_kit::{Fallback, ProcessSession};
 
 use crate::media::{ProcessSpec, StreamInfo, TranscoderCapabilities, container};
 
@@ -45,7 +46,7 @@ pub const SOFTWARE: &str = "software";
 
 /// How many conversions one device may run at once, by its id.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
-#[map(crate = ::cibucan::guatiao)]
+#[map(crate = ::cibucan_media::guatiao)]
 pub struct DeviceBound {
     /// The device's id: `cuda:0`, `vaapi:/dev/dri/renderD128`. One that is not found is tried as well.
     pub device: String,
@@ -55,7 +56,7 @@ pub struct DeviceBound {
 
 /// How the FFmpeg provider is set up. Every field is optional.
 #[derive(Debug, Clone, ToValue, FromValue, Schema)]
-#[map(crate = ::cibucan::guatiao)]
+#[map(crate = ::cibucan_media::guatiao)]
 pub struct FfmpegConfig {
     /// The `ffmpeg` program: a path, or a name looked up on `PATH`.
     #[map(default = String::from("ffmpeg"))]
@@ -85,6 +86,10 @@ pub struct FfmpegConfig {
     pub mode: Option<String>,
     /// The worker's program. Not said, the one installed beside the running program.
     pub worker: Option<String>,
+    /// Whether the `ffmpeg` program may run what the libraries cannot make here (anything on a device, a filter
+    /// they lack). Never taken by itself: off unless the host turns it on, or asks for `mode = "command"`.
+    #[map(default)]
+    pub command: bool,
 }
 
 impl Default for FfmpegConfig {
@@ -100,6 +105,7 @@ impl Default for FfmpegConfig {
             devices: Vec::new(),
             mode: None,
             worker: None,
+            command: false,
         }
     }
 }
@@ -116,8 +122,10 @@ enum Way {
     Worker(PathBuf),
     /// On a thread of this process.
     Library,
-    /// Not on the libraries: by the `ffmpeg` program.
+    /// Not on the libraries: by the `ffmpeg` program, which the host asked for.
     Command,
+    /// Nowhere: the libraries are not reachable here, and the host did not ask for the program.
+    Nothing,
 }
 
 impl Way {
@@ -157,7 +165,14 @@ impl Way {
             None if config.worker.is_some() && HAS_LIBRARY => {
                 worker().map(Way::Worker).ok_or_else(missing)
             }
-            None => Ok(worker().map_or(Way::Command, Way::Worker)),
+            None => Ok(worker().map_or(
+                if IN_PROCESS {
+                    Way::Library
+                } else {
+                    Way::Nothing
+                },
+                Way::Worker,
+            )),
         }
     }
 }
@@ -187,15 +202,8 @@ struct Found {
     devices: Vec<Proven>,
 }
 
-/// The FFmpeg provider of the converter kind.
-#[derive(Debug, Provider)]
-#[provider(
-    Converter,
-    crate = ::cibucan::guatiao,
-    config = FfmpegConfig,
-    id = "cibucan_ffmpeg",
-    name = "FFmpeg"
-)]
+/// The FFmpeg engine as a byte converter: what [`FfmpegStep`] offers hosts as a step.
+#[derive(Debug)]
 pub struct FfmpegConverter {
     inner: Arc<Inner>,
 }
@@ -215,12 +223,16 @@ struct Inner {
     /// Devices that failed, each with why: never offered again by this provider.
     failures: Mutex<Vec<DeviceFailure>>,
     way: Way,
+    /// Whether the host allows the `ffmpeg` program for what the libraries cannot make.
+    command: bool,
 }
 
 impl FfmpegConverter {
-    /// A provider with this configuration. Nothing is run until asked; a mode that cannot be had is the command.
+    /// A converter with this configuration. Nothing is run until asked; a mode that cannot be had is none, and
+    /// converts nothing.
     pub fn new(config: FfmpegConfig) -> FfmpegConverter {
-        let way = Way::of(&config).unwrap_or(Way::Command);
+        let way = Way::of(&config).unwrap_or(Way::Nothing);
+        let command = config.command;
         #[cfg(feature = "library")]
         if way == Way::Library {
             // This process's standard error is a host's log.
@@ -238,6 +250,7 @@ impl FfmpegConverter {
         FfmpegConverter {
             inner: Arc::new(Inner {
                 way,
+                command,
                 ffmpeg: Ffmpeg::new(&config.ffmpeg),
                 settings: Settings {
                     preset: config.preset,
@@ -257,12 +270,13 @@ impl FfmpegConverter {
         }
     }
 
-    /// How what the libraries convert is run: `worker`, `library`, or `command`.
+    /// How what the libraries convert is run: `worker`, `library`, `command`, or `none` when nothing can run here.
     pub fn mode(&self) -> &'static str {
         match self.inner.way {
             Way::Worker(_) => "worker",
             Way::Library => "library",
             Way::Command => "command",
+            Way::Nothing => "none",
         }
     }
 
@@ -341,6 +355,11 @@ impl Drop for Running {
     }
 }
 
+/// Why nothing converts: no libraries here, and the program not asked for.
+const NOTHING: &str = "FFmpeg's libraries are not reachable here (no worker beside the program, no build on them in \
+                       this process), and the `ffmpeg` program runs only when the host asks: `mode = \"command\"` or \
+                       `command = true`";
+
 /// The picture codecs a device can be proved to encode, in the order they are tried.
 const PICTURE_CODECS: [&str; 4] = [codec::H264, codec::HEVC, codec::AV1, codec::MPEG2];
 /// The sound codecs this provider encodes.
@@ -370,17 +389,30 @@ impl Inner {
         Ok(found)
     }
 
-    /// What the program has, or with no program what the libraries have where conversions run on them.
+    /// Whether the `ffmpeg` program may run: the host asked for it.
+    fn command_allowed(&self) -> bool {
+        self.way == Way::Command || self.command
+    }
+
+    /// What the libraries have where conversions run on them; with the program allowed, what it has, or the
+    /// libraries' when there is no program.
     fn capabilities(&self) -> Result<TranscoderCapabilities, String> {
-        let of_the_command = self.ffmpeg.capabilities();
-        #[cfg(feature = "library")]
-        if of_the_command.is_err()
-            && self.way != Way::Command
-            && let Ok(of_the_libraries) = library::capabilities()
-        {
-            return Ok(of_the_libraries);
+        if self.command_allowed() {
+            let of_the_command = self.ffmpeg.capabilities();
+            #[cfg(feature = "library")]
+            if of_the_command.is_err()
+                && self.way != Way::Command
+                && let Ok(of_the_libraries) = library::capabilities()
+            {
+                return Ok(of_the_libraries);
+            }
+            return of_the_command.map_err(|failed| failed.to_string());
         }
-        of_the_command.map_err(|failed| failed.to_string())
+        #[cfg(feature = "library")]
+        if self.way != Way::Nothing {
+            return library::capabilities();
+        }
+        Err(NOTHING.to_string())
     }
 
     /// The devices there may be, by what the build was made with and what this machine has.
@@ -440,6 +472,10 @@ impl Inner {
     /// with why.
     fn prove(&self, capabilities: &TranscoderCapabilities) -> Vec<Proven> {
         let mut proven = Vec::new();
+        // A device is proved, and used, by the program alone.
+        if !self.command_allowed() {
+            return proven;
+        }
         for device in self.candidates(capabilities) {
             let mut encodes = Vec::new();
             for codec in PICTURE_CODECS {
@@ -687,6 +723,12 @@ impl Inner {
         };
         #[cfg(not(feature = "library"))]
         let on_the_libraries = None::<()>;
+        if on_the_libraries.is_none() && !self.command_allowed() {
+            return Err(error::unsupported(
+                "FFmpeg's libraries cannot make this here; the `ffmpeg` program runs only when the host allows it \
+                 (`command = true`)",
+            ));
+        }
         if on_the_libraries.is_none() {
             for encoder in encoders(&process, &settings).map_err(unsupported)? {
                 if !self.has_encoder(found, encoder) {
@@ -798,7 +840,19 @@ fn in_process(
     )
 }
 
-impl Converter for FfmpegConverter {
+impl ByteConverter for FfmpegConverter {
+    fn needs(&self) -> Vec<cibucan::Need> {
+        if !self.inner.command_allowed() {
+            return Vec::new();
+        }
+        vec![cibucan::Need {
+            kind: cibucan::model::need::PROGRAM.to_string(),
+            name: self.inner.ffmpeg.program().to_string(),
+            amount: None,
+            met: true,
+        }]
+    }
+
     fn abilities(&self) -> Result<Abilities, ProviderError> {
         // Found first: proving the devices is what fills the failures.
         let found = self.inner.found();
@@ -884,3 +938,48 @@ impl Converter for FfmpegConverter {
 
 #[cfg(test)]
 mod tests;
+
+/// The FFmpeg engine as a step of the core's kind: its byte sessions through the kit's adapter.
+#[derive(Debug, Provider)]
+#[provider(Step, crate = ::cibucan::guatiao, config = FfmpegConfig, id = "cibucan_ffmpeg", name = "FFmpeg")]
+pub struct FfmpegStep(ByteStep<FfmpegConverter>);
+
+impl FfmpegStep {
+    /// The step of a converter with this configuration.
+    pub fn new(config: FfmpegConfig) -> FfmpegStep {
+        FfmpegStep(ByteStep::new(FfmpegConverter::new(config)))
+    }
+
+    /// The converter under it.
+    pub fn converter(&self) -> &FfmpegConverter {
+        self.0.converter()
+    }
+}
+
+impl TryFrom<FfmpegConfig> for FfmpegStep {
+    type Error = ProviderError;
+
+    fn try_from(config: FfmpegConfig) -> Result<FfmpegStep, ProviderError> {
+        Ok(FfmpegStep(ByteStep::new(FfmpegConverter::try_from(
+            config,
+        )?)))
+    }
+}
+
+impl Step for FfmpegStep {
+    fn edges(&self) -> Result<cibucan::Edges, ProviderError> {
+        self.0.edges()
+    }
+
+    fn open(
+        &self,
+        open: cibucan::Open,
+        signal: Object<dyn cibucan::Signal>,
+    ) -> Result<Object<dyn cibucan::Run>, ProviderError> {
+        self.0.open(open, signal)
+    }
+
+    fn notices(&self) -> Result<Vec<Notice>, ProviderError> {
+        self.0.notices()
+    }
+}

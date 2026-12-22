@@ -1,0 +1,34 @@
+[package]
+name = "cibucan-media"
+description = "Pictures, sound and video over cibucan: formats as MIME types, codecs, well-known limits, the forms and descriptions of frames and samples with typed views over a unit, byte sessions as a contract an engine implements, and the planner of every way a client can have an item"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[features]
+default = []
+# The contract suite every engine runs, and two mock engines: one of streams, one of pictures. Never needed by an engine
+# at run time.
+testing = []
+
+[dependencies]
+cibucan = { workspace = true }
+guatiao = { workspace = true, features = ["provider"] }
+
+[dev-dependencies]
+guatiao-serde = { workspace = true }
+
+[[test]]
+name = "suite"
+required-features = ["testing"]
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

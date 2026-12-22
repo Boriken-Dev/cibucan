@@ -5,11 +5,11 @@
 use core::time::Duration;
 use std::path::PathBuf;
 
-use cibucan::limits::{Limits, MAX_HEIGHT};
-use cibucan::testing::drive;
-use cibucan::testing::suite::{Case, converter};
-use cibucan::{Converter, Spec, StreamSpec};
 use cibucan_ffmpeg::{DeviceBound, FfmpegConfig, FfmpegConverter};
+use cibucan_media::limits::{Limits, MAX_HEIGHT};
+use cibucan_media::testing::drive;
+use cibucan_media::testing::suite::{Case, converter};
+use cibucan_media::{ByteConverter, Spec, StreamSpec};
 
 /// A directory of its own for `name`, with the stand-in as `ffmpeg` in it and `config` beside it.
 fn standin(name: &str, config: &str) -> PathBuf {

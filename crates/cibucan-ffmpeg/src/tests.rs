@@ -74,7 +74,7 @@ fn how_a_conversion_is_run_is_one_of_three_and_what_is_not_there_is_said() {
                 "{refused}"
             );
         }
-        assert_eq!(asked(None, Some("/nonexistent/worker")), Ok("command"));
+        assert_eq!(asked(None, Some("/nonexistent/worker")), Ok("none"));
     }
     if IN_PROCESS {
         assert_eq!(asked(Some("library"), None), Ok("library"));
@@ -100,7 +100,7 @@ fn with_no_ffmpeg_there_is_no_ability_and_why_is_said() {
     let refused = converter.open(spec).expect_err("there is no such program");
     assert_eq!(
         refused.status,
-        cibucan::guatiao::Status::GUATIAO_ERR_NOT_FOUND
+        cibucan_media::guatiao::Status::GUATIAO_ERR_NOT_FOUND
     );
     assert_eq!(converter.running(), 0);
     assert_eq!(converter.notices().expect("an answer"), Vec::new());

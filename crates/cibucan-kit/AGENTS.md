@@ -1,6 +1,15 @@
 # cibucan-kit — API header
 
-What a converter engine and its host share. Depends on `cibucan` and `matroska-demuxer`; `unsafe` is forbidden.
+What a converter engine and its host share. Depends on `cibucan`, `cibucan-media` and `matroska-demuxer`; `unsafe` is
+forbidden.
+
+## A byte engine as a step
+
+`ByteStep::new(converter)` offers a `ByteConverter` as the core's `Step`: `edges()` is one edge per ability
+(`cibucan_media::edges::edges_of`, with the converter's `needs()`), and `open` turns the opened edge back into a `Spec`,
+opens the session and runs it as a flow. A pump thread moves bytes between the flow's units (pooled, `UNIT_BYTES`
+each, `ROOM` held) and the session, waiting at most `WAIT_MS` in the session's `poll`; it is joined when the run is
+dropped. The session's output description comes from `info()`. `converter()` gives the engine back.
 
 ## Sessions
 

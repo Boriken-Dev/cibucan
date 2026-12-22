@@ -1,12 +1,12 @@
 //! A conversion as this provider works on it: containers and codecs by FFmpeg's names, and every field one
 //! thing the output is to be. [`ProcessSpec::of`] reads it from the contract's [`Spec`].
 
-use cibucan::formats::{Format, codec, known, medium_of};
-use cibucan::limits::{
+use cibucan_media::formats::{Format, codec, known, medium_of};
+use cibucan_media::limits::{
     MAX_CHANNELS, MAX_EDGE, MAX_FRAME_RATE, MAX_HEIGHT, MAX_RATE_KBPS, MAX_SAMPLE_RATE, MAX_WIDTH,
     QUALITY,
 };
-use cibucan::{Spec, downmix, formats::medium};
+use cibucan_media::{Spec, downmix, formats::medium};
 
 /// Containers, by FFmpeg's muxer names.
 pub mod container {
@@ -26,12 +26,12 @@ pub mod container {
 
 /// Picture codecs, by FFmpeg's names.
 pub mod video {
-    pub use cibucan::formats::codec::{AV1, H264, HEVC, MPEG2};
+    pub use cibucan_media::formats::codec::{AV1, H264, HEVC, MPEG2};
 }
 
 /// Sound codecs, by FFmpeg's names.
 pub mod audio {
-    pub use cibucan::formats::codec::{AAC, AC3, AC4, EAC3, MP2, MP3, OPUS};
+    pub use cibucan_media::formats::codec::{AAC, AC3, AC4, EAC3, MP2, MP3, OPUS};
 }
 
 /// What is known of the input. `None` is unknown, never absent.
@@ -127,7 +127,7 @@ pub struct TranscoderCapabilities {
     /// Its decoders.
     pub decoders: Vec<Codec>,
     /// What is said of it to whoever uses the host.
-    pub notices: Option<Vec<cibucan::Notice>>,
+    pub notices: Option<Vec<cibucan_media::Notice>>,
 }
 
 /// A graphics device's render node, and the methods a build could reach it by.
@@ -252,8 +252,8 @@ impl ProcessSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cibucan::StreamSpec;
-    use cibucan::limits::Limits;
+    use cibucan_media::StreamSpec;
+    use cibucan_media::limits::Limits;
 
     fn asked(from: &str, to: &str, limits: Limits, stream: StreamSpec) -> ProcessSpec {
         let spec = Spec {
@@ -269,9 +269,9 @@ mod tests {
     #[test]
     fn a_broadcast_held_to_720_lines_is_encoded_and_deinterlaced_and_its_sound_mixed_down() {
         let stream = StreamSpec {
-            input: cibucan::StreamInfo {
+            input: cibucan_media::StreamInfo {
                 interlaced: Some(true),
-                ..cibucan::StreamInfo::default()
+                ..cibucan_media::StreamInfo::default()
             },
             downmix: Some(downmix::STEREO.to_string()),
             sound_track: Some(1),

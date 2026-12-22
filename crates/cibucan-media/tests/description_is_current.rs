@@ -1,15 +1,15 @@
-//! The committed description, `include/cibucan.kinds.json`, is what this build describes: the document Guatiao's
+//! The committed description, `include/cibucan-media.kinds.json`, is what this build describes: the document Guatiao's
 //! generators read to write the kinds for other languages, so an engine needs no Rust. Regenerate it with
 //!
 //! ```text
-//! CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --test description_is_current
+//! CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan-media --test description_is_current
 //! ```
 
 use std::path::PathBuf;
 
-use cibucan::KINDS;
-use cibucan::guatiao::library::kind::{kind_document, undescribed_kinds};
-use cibucan::guatiao::{Alloc, Value};
+use cibucan_media::KINDS;
+use cibucan_media::guatiao::library::kind::{kind_document, undescribed_kinds};
+use cibucan_media::guatiao::{Alloc, Value};
 use guatiao_serde::Presentation;
 use guatiao_serde::text::json;
 
@@ -23,7 +23,7 @@ fn rendered() -> String {
 }
 
 fn path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include/cibucan.kinds.json")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include/cibucan-media.kinds.json")
 }
 
 #[test]
@@ -41,13 +41,13 @@ fn the_committed_description_is_what_this_build_describes() {
     assert!(
         committed == fresh,
         "the committed description is not what this build describes. Regenerate it:\n  \
-         CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --test description_is_current"
+         CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan-media --test description_is_current"
     );
 }
 
 #[test]
 fn every_kind_is_described_once() {
-    let names = ["cibucan_converter", "cibucan_session"];
+    let names = ["cibucan_media_session"];
     let document = kind_document(KINDS);
     assert_eq!(
         undescribed_kinds(&document, names).expect("a kind document"),

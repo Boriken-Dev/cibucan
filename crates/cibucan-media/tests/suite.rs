@@ -4,14 +4,14 @@
 
 use core::time::Duration;
 
-use cibucan::guatiao::library::{Object, ProviderError};
-use cibucan::limits::{self, property};
-use cibucan::models::{Abilities, Media, SessionInfo, Spec};
-use cibucan::plan::{Accept, Request, plan, route};
-use cibucan::testing::drive;
-use cibucan::testing::mocks::{self, MockPictures, MockStreams, Picture};
-use cibucan::testing::suite::{self, Case};
-use cibucan::{Converter, Limits, Session};
+use cibucan_media::guatiao::library::{Object, ProviderError};
+use cibucan_media::limits::{self, property};
+use cibucan_media::models::{Abilities, Media, SessionInfo, Spec};
+use cibucan_media::plan::{Accept, Request, plan, route};
+use cibucan_media::testing::drive;
+use cibucan_media::testing::mocks::{self, MockPictures, MockStreams, Picture};
+use cibucan_media::testing::suite::{self, Case};
+use cibucan_media::{ByteConverter, Limits, Session};
 
 const WITHIN: Duration = Duration::from_secs(10);
 
@@ -90,7 +90,7 @@ struct Planted {
     fault: &'static str,
 }
 
-impl Converter for Planted {
+impl ByteConverter for Planted {
     fn abilities(&self) -> Result<Abilities, ProviderError> {
         let mut abilities = MockStreams.abilities()?;
         if self.fault == "silent" {

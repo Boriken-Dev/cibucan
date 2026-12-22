@@ -17,8 +17,11 @@ this one, behind the same kind.
 - **Three ways to run a conversion**: `worker`, FFmpeg's libraries in a program of their own started for each
   conversion, so a decoder that crashes on a damaged stream ends that conversion alone; `library`, a thread of the
   host (Unix); `command`, one `ffmpeg` process. Not said, it is the worker where its program is found, else the
-  command. Anything on a device, and anything the libraries do not make here (a sound mixed down or resampled, a
-  constant quality), is the command's in every mode.
+  libraries in the host, else nothing. **The `ffmpeg` program runs only when the host asks** (`mode = "command"`, or
+  `command = true` beside another mode); then anything on a device, and anything the libraries do not make here (a
+  sound mixed down or resampled, a constant quality), is the command's. Without it such a conversion is refused.
+- **A step of the core**: `FfmpegStep` offers the engine as the core's `cibucan_converter` through the kit's
+  `ByteStep`, an edge per ability, with a `program` need when the command is allowed.
 - **Abilities**: a transport stream, fragmented MP4 and Matroska, repackaged losslessly or converted, and sound
   alone as MP3 or ADTS; pictures to H.264, H.265, AV1 or MPEG-2 and sound to AAC, AC-3, E-AC-3, MP2, MP3 or Opus, as
   far as the build has the encoders. Every well-known limit is held: `max_width`, `max_height`, `max_edge`,
@@ -64,7 +67,7 @@ plugin) there is the `ffmpeg` command alone.
 ## Quick start
 
 ```rust
-use cibucan::Converter;
+use cibucan_media::ByteConverter;
 use cibucan_ffmpeg::{FfmpegConfig, FfmpegConverter};
 
 let engine = FfmpegConverter::new(FfmpegConfig {
@@ -82,7 +85,7 @@ assert!(abilities.why.unwrap().contains("/nonexistent/ffmpeg"));
 
 | Item | Purpose |
 | --- | --- |
-| `FfmpegConverter`, `FfmpegConfig`, `DeviceBound` | the provider, its configuration, a device's bound |
+| `FfmpegStep`, `FfmpegConverter`, `FfmpegConfig`, `DeviceBound` | the provider, the engine, its configuration, a device's bound |
 | `media::ProcessSpec::of` | a contract `Spec` as this engine works on it, by FFmpeg's names |
 | `arguments`, `encoders`, `output_info` | the command line for a conversion, the encoders it needs, what comes out |
 | `Hardware`, `Api` | a device by id, and what each API says on a command line, with its proof |
@@ -94,7 +97,8 @@ assert!(abilities.why.unwrap().contains("/nonexistent/ffmpeg"));
 | field | default | |
 | --- | --- | --- |
 | `ffmpeg` | `ffmpeg` | the program, a path or a name on `PATH` |
-| `mode` | worker if found, else command | `worker`, `library` or `command` |
+| `mode` | worker if found, else the libraries, else none | `worker`, `library` or `command` |
+| `command` | `false` | whether the `ffmpeg` program may run beside the libraries' mode |
 | `worker` | beside the running program | the worker's program |
 | `hardware` | `automatic` | `automatic`, `off`, or one device's id (`cuda:0`, `vaapi:/dev/dri/renderD128`, `qsv:/dev/dri/renderD128`, `videotoolbox`, `mf`, `mediacodec`) |
 | `devices` | none | `{ device, at_once }`: how many conversions a device runs at once |

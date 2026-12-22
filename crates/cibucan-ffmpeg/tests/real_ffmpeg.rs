@@ -14,13 +14,13 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use cibucan::guatiao::library::Object;
-use cibucan::limits::{Limits, MAX_HEIGHT, MAX_RATE_KBPS};
-use cibucan::testing::drive;
-use cibucan::testing::suite::{Case, converter};
-use cibucan::{Converter, Session, Spec, StreamSpec, downmix, readiness};
 use cibucan_ffmpeg::{FfmpegConfig, FfmpegConverter};
 use cibucan_kit::segment::{Cutter, FRAME_MS};
+use cibucan_media::guatiao::library::Object;
+use cibucan_media::limits::{Limits, MAX_HEIGHT, MAX_RATE_KBPS};
+use cibucan_media::testing::drive;
+use cibucan_media::testing::suite::{Case, converter};
+use cibucan_media::{ByteConverter, Session, Spec, StreamSpec, downmix, readiness};
 
 const TS: &str = "video/mp2t";
 
