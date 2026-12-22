@@ -1,0 +1,45 @@
+# cibucan-kit — API header
+
+What a converter engine and its host share. Depends on `cibucan` and `matroska-demuxer`; `unsafe` is forbidden.
+
+## Sessions
+
+- `ProcessSession::spawn(Command, SessionInfo) -> Result<ProcessSession, ProviderError>`: a child as a `Session`,
+  input fed by a thread from a bounded queue, output read by another, so an output nobody reads stops the child;
+  `holding(value)` keeps a value alive as long as the session; `id()`. `end_input` closes its standard input; `close`
+  and drop kill it.
+- `PipedSession::spawn(name, info, work)`: `work(PipeReader, PipeWriter) -> Result<(), String>` on a thread.
+- `ReaderSession::spawn(..)`, `Quiet`: output from a reader.
+- `beside(name) -> Option<PathBuf>`: a program installed beside the running one.
+
+## Fallback
+
+`Fallback::open(candidates: Vec<String>, format, input_again: bool, open: Box<Open>, failed: Box<Failed>)`, with
+`Open = dyn FnMut(&str, Option<u64>) -> Result<Object<dyn Session>, ProviderError> + Send` and
+`Failed = dyn FnMut(&str, &str) + Send`. Opens the first candidate that opens (a `busy` refusal is passed over
+silently) and hands output on in whole pieces between places a decoder can begin at. A failure before any output
+replays what was written (up to `REPLAY_BYTES`) to the next; after, with `input_again`, it asks for the input again
+(`readiness::AGAIN`) from the first piece not handed on and drops the replacement's output before that time; else it
+ends with why. `current()` is the candidate converting.
+
+## Streams followed and cut
+
+- `mpegts::TsTracker::{new, push, cuts, carried}`, `mpegts::sync::{find_sync, Sync, SYNC_BYTE, PACKET_SIZES}`.
+- `mp4::{Mp4Tracker, Fragment, starts_mp4}`; `fmp4::{tracks, opening_of, fragment_of, Track, Carries}`.
+- `Tracker::for_format(format) -> Option<Tracker>` (TS or MP4), `push(bytes) -> Tracked { data, preamble, cuts }`,
+  `Cut { at, time_ms, independent }`.
+- `segment`: the two-second grid. `GRID_MS = 2000`, `EARLY_MS = 50`, `FRAME_MS = 40`; `stretch(t) = (t + 50) / 2000`;
+  `due(began, here)`, `on_the_clock(t)`, `segments_of(duration_ms) -> Vec<(time, length)>`.
+  `Cutter::for_format(format)`, `push(bytes) -> Vec<Segment>`, `finish() -> Option<Segment>`, `preamble()`;
+  `Segment { number, time_ms, duration_ms, whole, bytes }`.
+
+## Slice
+
+`slice::open(file: impl Read + Seek, at_ms) -> Result<Slice<R>, SliceError>`; `Slice::begins_at_ms()` and `Read`.
+
+- Matroska (`slice::matroska`): the EBML header, the Segment with an unknown size, Info and Tracks, then everything
+  from the cluster at or before `at_ms` (by the cues, preferring the picture track's; without cues by a search on the
+  clusters' times, preferring one that begins with a keyframe) to the end. Timestamps are the file's own.
+- MP4 is refused (`SliceError::Mp4`): a plain MP4's sample tables would have to be rewritten; give it to an engine
+  whole and let it seek.
+- `SliceError::{Io, NotMatroska, Mp4, NoCluster}`.

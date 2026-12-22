@@ -1,0 +1,67 @@
+# cibucan-kit
+
+[![Version](https://img.shields.io/badge/version-planned-lightgrey.svg)](https://github.com/Boriken-Dev/cibucan/blob/main/CHANGELOG.md#unreleased)
+[![Rust version](https://img.shields.io/badge/rust-1.100%2B-blue.svg)](https://github.com/Boriken-Dev/cibucan/blob/main/Cargo.toml)
+[![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](https://github.com/Boriken-Dev/cibucan/blob/main/LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/Boriken-Dev/cibucan/test.yml)](https://github.com/Boriken-Dev/cibucan/actions/workflows/test.yml)
+
+What a converter engine of [`cibucan`](https://github.com/Boriken-Dev/cibucan) and the host that runs it
+share, so that neither writes it twice.
+
+## Features
+
+- **Sessions over what does the work**: `ProcessSession` (a child process: what is written goes to its standard
+  input, its standard output is read back, dropping it kills and reaps it), `PipedSession` (work on a thread between
+  two pipes) and `ReaderSession` (anything that reads). Each is bounded by its reader: output nobody reads stops the
+  work.
+- **`Fallback`**: a conversion that goes on when what runs it fails, on the next device and then the processor, from
+  the same place a decoder can begin at.
+- **Following an output** (`track`, `mpegts`, `mp4`, `fmp4`): whole packets or fragments out, the tables or opening
+  boxes a joiner needs first, the places it can be cut and their times; a fragmented MP4 taken apart by track.
+- **`segment`**: an output cut on the two-second clock of the item, so outputs begun at different times or sizes are
+  cut at the same pictures, and a whole item's segments can be listed before anything is converted.
+- **`slice`**: a Matroska file read as a valid stream from a time, with the time it begins at. MP4 is refused.
+
+## Installation
+
+```toml
+[dependencies]
+cibucan-kit = { git = "https://github.com/Boriken-Dev/cibucan" }
+```
+
+## Quick start
+
+```rust
+use cibucan_kit::segment::{self, Cutter};
+
+// A whole item of 95 seconds is 48 segments, the last one second long, whatever converts it.
+let listed = segment::segments_of(95_000);
+assert_eq!(listed.len(), 48);
+assert_eq!(listed[47], (94_000, 1_000));
+// A converted transport stream is cut on that clock as it arrives.
+let mut cutter = Cutter::for_format("video/mp2t").expect("a transport stream is cut");
+assert!(cutter.push(&[]).is_empty());
+```
+
+## API overview
+
+| item | what |
+| --- | --- |
+| `ProcessSession`, `PipedSession`, `ReaderSession`, `beside` | sessions over a process, a thread, a reader; a program installed beside this one |
+| `Fallback` | a session that goes on on the next candidate |
+| `Tracker`, `Tracked`, `Cut` | an output followed by its format |
+| `segment::{Cutter, Segment, segments_of, stretch, GRID_MS}` | the two-second clock |
+| `slice::{open, matroska, Slice, SliceError}` | a file from a time on |
+| `mpegts`, `mp4`, `fmp4` | the formats themselves |
+
+The shipped `AGENTS.md` beside this file is the full reference.
+
+## Development
+
+```bash
+cargo test -p cibucan-kit
+```
+
+## License
+
+MPL-2.0.
