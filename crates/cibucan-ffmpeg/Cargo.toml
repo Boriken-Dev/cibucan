@@ -1,0 +1,53 @@
+[package]
+name = "cibucan-ffmpeg"
+description = "A converter engine on FFmpeg: on its libraries in a worker program or in process, or by the ffmpeg command, with hardware decoding and encoding where a device proves itself"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[features]
+default = ["library"]
+# Conversions on FFmpeg's own libraries, which then have to be there to build against and to load. Without it there
+# is the `ffmpeg` command alone.
+library = ["dep:ffmpeg-next"]
+
+# One conversion on the libraries as a program, started for each: standard input converted to standard output.
+[[bin]]
+name = "cibucan-ffmpeg-worker"
+path = "src/bin/worker.rs"
+required-features = ["library"]
+
+# What the tests run in place of the `ffmpeg` program: it answers what a build is asked and copies a stream through,
+# as a file beside it says.
+[[bin]]
+name = "cibucan-ffmpeg-standin"
+path = "src/bin/standin.rs"
+test = false
+
+[dependencies]
+cibucan = { workspace = true }
+cibucan-kit = { workspace = true }
+ffmpeg-next = { workspace = true, optional = true }
+
+[dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+
+[[test]]
+name = "real_ffmpeg"
+
+# The workspace forbids `unsafe`; here one module of the libraries' needs it, so it is denied and allowed there.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+std_instead_of_core = "warn"
+std_instead_of_alloc = "warn"
+
+[package.metadata.docs.rs]
+all-features = true

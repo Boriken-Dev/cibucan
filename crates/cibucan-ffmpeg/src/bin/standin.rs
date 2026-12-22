@@ -1,0 +1,146 @@
+//! What the tests run in place of the `ffmpeg` program. It answers what a build is asked (`-version`, `-hwaccels`,
+//! `-encoders`, `-decoders`), proves or fails a device, and copies a stream from standard input to standard output.
+//!
+//! What it says it has is in `standin.cfg` beside it as it was run, one `name=value` a line: `hwaccels`, `encoders` and `fails`
+//! (devices whose proof fails, by API) as lists split by commas, and `breaks_after`, the bytes a conversion on a
+//! device copies before the device fails. Each run's arguments are added to `standin.log` beside it, one run a line,
+//! split by tabs.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+/// The codec each encoder a stand-in may list codes, where its name does not say.
+const CODECS: [(&str, &str); 6] = [
+    ("libx264", "h264"),
+    ("libx265", "hevc"),
+    ("libsvtav1", "av1"),
+    ("libmp3lame", "mp3"),
+    ("libopus", "opus"),
+    ("h264_mf", "h264"),
+];
+
+/// A file beside the stand-in as it was run: by its first argument, which is the link a test made to it, where the
+/// running program's own path would be the program linked to.
+fn beside(name: &str) -> Option<PathBuf> {
+    let run_as = PathBuf::from(std::env::args_os().next()?);
+    Some(run_as.parent()?.join(name))
+}
+
+fn config() -> HashMap<String, String> {
+    let text = beside("standin.cfg")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect()
+}
+
+fn list(config: &HashMap<String, String>, name: &str) -> Vec<String> {
+    let value = config.get(name).map(String::as_str).unwrap_or_default();
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn listing(config: &HashMap<String, String>, name: &str, heading: &str) -> String {
+    let mut said = format!("{heading}:\n V..... = Video\n A..... = Audio\n ------\n");
+    for encoder in list(config, name) {
+        let audio =
+            ["aac", "ac3", "eac3", "mp2", "libmp3lame", "libopus"].contains(&encoder.as_str());
+        let kind = if audio { 'A' } else { 'V' };
+        let note = CODECS
+            .iter()
+            .find(|(named, _)| *named == encoder)
+            .map(|(_, codec)| format!(" (codec {codec})"))
+            .unwrap_or_default();
+        said.push_str(&format!(" {kind}..... {encoder:<20} a stand-in{note}\n"));
+    }
+    said
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let config = config();
+    if let Some(log) = beside("standin.log")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+    {
+        // A log the tests read; nothing is lost but what it says when it cannot be written.
+        let _ = writeln!(file, "{}", args.join("\t"));
+    }
+    let has = |word: &str| args.iter().any(|arg| arg == word);
+    let mut out = std::io::stdout().lock();
+    let said = if has("-version") {
+        Some("ffmpeg version 7.1-standin Copyright (c) the FFmpeg developers\nconfiguration: --enable-gpl\n".to_string())
+    } else if has("-hwaccels") {
+        Some(format!(
+            "Hardware acceleration methods:\n{}\n\n",
+            list(&config, "hwaccels").join("\n")
+        ))
+    } else if has("-encoders") {
+        Some(listing(&config, "encoders", "Encoders"))
+    } else if has("-decoders") {
+        Some(listing(&config, "decoders", "Decoders"))
+    } else {
+        None
+    };
+    if let Some(said) = said {
+        return match out.write_all(said.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+    let device = args
+        .iter()
+        .position(|arg| arg == "-init_hw_device")
+        .and_then(|at| args.get(at + 1))
+        .and_then(|init| init.split_once('='))
+        .map(|(api, _)| api.to_string());
+    if args.windows(2).any(|pair| pair == ["-f", "null"]) {
+        // A proof: it fails on a device said to.
+        if let Some(api) = &device
+            && list(&config, "fails").contains(api)
+        {
+            eprintln!("Device creation failed: -12.");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    let breaks_after = device
+        .as_ref()
+        .and_then(|_| config.get("breaks_after"))
+        .and_then(|bytes| bytes.parse::<usize>().ok());
+    let mut input = std::io::stdin().lock();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut copied = 0usize;
+    loop {
+        let got = match input.read(&mut buffer) {
+            Ok(0) => return ExitCode::SUCCESS,
+            Ok(got) => got,
+            Err(_) => return ExitCode::FAILURE,
+        };
+        let room = breaks_after.map_or(got, |after| got.min(after.saturating_sub(copied)));
+        if out
+            .write_all(&buffer[..room])
+            .and_then(|()| out.flush())
+            .is_err()
+        {
+            return ExitCode::FAILURE;
+        }
+        copied += room;
+        if breaks_after.is_some_and(|after| copied >= after) {
+            eprintln!("the device ran out of memory");
+            return ExitCode::FAILURE;
+        }
+    }
+}
