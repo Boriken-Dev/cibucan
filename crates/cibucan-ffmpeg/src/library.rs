@@ -234,8 +234,9 @@ pub struct Encoding {
     pub codec: String,
     /// Whether the picture is deinterlaced first.
     pub deinterlace: bool,
-    /// The widest and the tallest the picture may be, in pixels.
+    /// The widest the picture may be, in pixels.
     pub max_width: Option<u32>,
+    /// The tallest the picture may be, in pixels.
     pub max_height: Option<u32>,
     /// The most pictures a second, in thousandths.
     pub max_fps_milli: Option<u32>,
@@ -268,9 +269,13 @@ pub enum Picture {
 pub enum Sound {
     /// Handed on as it is.
     AsItIs,
-    /// Decoded and encoded as this codec, as the contract names it, at
-    /// this many kilobits per second.
-    Encoded { codec: String, kbps: u32 },
+    /// Decoded and encoded again.
+    Encoded {
+        /// The codec, as the contract names it.
+        codec: String,
+        /// The bitrate, in kilobits per second.
+        kbps: u32,
+    },
 }
 
 /// One conversion the libraries make.
@@ -278,7 +283,9 @@ pub enum Sound {
 pub struct Conversion {
     /// The container written, as the contract names it.
     pub container: String,
+    /// What is done about the picture.
     pub picture: Picture,
+    /// What is done about the sound.
     pub sound: Sound,
     /// Whether every sound track of the input is written, and not the
     /// first alone.
@@ -2813,7 +2820,8 @@ mod tests {
         );
         let on_a_device = Settings {
             hardware: Some(Hardware {
-                device: "/dev/dri/renderD128".to_string(),
+                api: crate::hardware::Api::Vaapi,
+                device: Some("/dev/dri/renderD128".to_string()),
             }),
             ..Settings::default()
         };
