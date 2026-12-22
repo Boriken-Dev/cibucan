@@ -1,0 +1,19 @@
+[package]
+name = "cibucan-text"
+description = "A text engine for cibucan that is no medium: bytes to lines, lines split by key into as many flows as there turn out to be, lines back to bytes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[dependencies]
+cibucan = { workspace = true }
+
+[dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

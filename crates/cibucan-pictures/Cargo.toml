@@ -1,0 +1,21 @@
+[package]
+name = "cibucan-pictures"
+description = "A pictures engine for cibucan: JPEG, PNG, WebP, GIF and BMP read, JPEG, PNG and WebP written, held to a size, a picture one unit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[dependencies]
+cibucan = { workspace = true }
+cibucan-media = { workspace = true }
+image = { workspace = true }
+
+[dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

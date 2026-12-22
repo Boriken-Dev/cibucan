@@ -18,6 +18,8 @@ cibucan = { path = "crates/cibucan" }
 cibucan-media = { path = "crates/cibucan-media" }
 cibucan-kit = { path = "crates/cibucan-kit" }
 cibucan-ffmpeg = { path = "crates/cibucan-ffmpeg", default-features = false }
+cibucan-pictures = { path = "crates/cibucan-pictures" }
+cibucan-text = { path = "crates/cibucan-text" }
 
 # The plugin ABI, pinned by commit. `guatiao` declares `links`, so a build holds one revision of it: the hosts this
 # serves pin the same one.
@@ -29,6 +31,8 @@ matroska-demuxer = { version = "0.8", default-features = false }
 # FFmpeg's libraries, for the engine that converts on them. The bindings are generated from the headers where this is
 # built, which takes the libraries' development files and libclang.
 ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "filter"] }
+# Still pictures read and written in Rust (MIT or Apache-2.0), only the formats the pictures engine names.
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
