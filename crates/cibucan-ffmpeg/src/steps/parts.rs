@@ -18,8 +18,8 @@ use cibucan::model::{Ask, Limit};
 use cibucan::unit::{Pool, Unit, unit_of_vec};
 use cibucan_media::formats::medium;
 use cibucan_media::forms::{
-    PacketDescription, PictureDescription, SoundDescription, TimeBase, Visible, detail, layout,
-    property, request,
+    PacketDescription, PictureDescription, SoundDescription, TimeBase, Visible, detail, framing,
+    layout, property, request,
 };
 use ffmpeg::util::error::EAGAIN;
 use ffmpeg::{Dictionary, Packet, Rational, codec, decoder, encoder, filter, format, frame, media};
@@ -139,6 +139,16 @@ pub(crate) trait Part: Send {
         let _ = output;
         0
     }
+
+    /// Whether it knows [`GIVE_HELD`](cibucan::model::request::GIVE_HELD).
+    fn gives_held(&self) -> bool {
+        false
+    }
+
+    /// Whether it is still giving what it was asked to give: the part after it is asked only once it is not.
+    fn giving(&self) -> bool {
+        false
+    }
 }
 
 /// The size a picture of `picture` is made at: what is shown, when its surfaces are larger.
@@ -213,6 +223,12 @@ pub(crate) fn layout_of(pixel: format::Pixel) -> String {
         format::Pixel::NV12 => layout::NV12.to_string(),
         format::Pixel::RGBA => layout::RGBA8.to_string(),
         format::Pixel::BGRA => layout::BGRA8.to_string(),
+        format::Pixel::YUV422P => layout::YUV422P.to_string(),
+        format::Pixel::YUV444P => layout::YUV444P.to_string(),
+        format::Pixel::P010LE => layout::P010.to_string(),
+        format::Pixel::YUV420P10LE => layout::YUV420P10.to_string(),
+        format::Pixel::YUV422P10LE => layout::YUV422P10.to_string(),
+        format::Pixel::YUV444P10LE => layout::YUV444P10.to_string(),
         format::Pixel::RGB24 => layout::RGB8.to_string(),
         format::Pixel::GRAY8 => layout::LUMA8.to_string(),
         other => other.descriptor().map_or_else(
@@ -229,6 +245,12 @@ pub(crate) fn pixel_of(name: &str) -> Option<format::Pixel> {
         layout::NV12 => format::Pixel::NV12,
         layout::RGBA8 => format::Pixel::RGBA,
         layout::BGRA8 => format::Pixel::BGRA,
+        layout::YUV422P => format::Pixel::YUV422P,
+        layout::YUV444P => format::Pixel::YUV444P,
+        layout::P010 => format::Pixel::P010LE,
+        layout::YUV420P10 => format::Pixel::YUV420P10LE,
+        layout::YUV422P10 => format::Pixel::YUV422P10LE,
+        layout::YUV444P10 => format::Pixel::YUV444P10LE,
         layout::RGB8 => format::Pixel::RGB24,
         layout::LUMA8 => format::Pixel::GRAY8,
         other => other.parse::<format::Pixel>().ok()?,
@@ -602,7 +624,7 @@ fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
     } else {
         raw::setup_of(&parameters)
     };
-    PacketDescription {
+    let mut packets = PacketDescription {
         codec: parameters.id().name().to_string(),
         medium: match parameters.medium() {
             media::Type::Video => medium::PICTURE.to_string(),
@@ -622,8 +644,28 @@ fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
         bit_rate: (shape.bit_rate > 0).then_some(shape.bit_rate),
         language: stream.metadata().get("language").map(str::to_string),
         alone: raw::intra_only(parameters.id()).then_some(true),
+        ..PacketDescription::default()
+    };
+    framed(&mut packets, false);
+    if picture {
+        Colour::of_parameters(&parameters).into_packets(&mut packets);
     }
-    .to_map()
+    packets.to_map()
+}
+
+/// Says how `packets` of H.264 or HEVC are framed: what their setup decides; else, from an encoder of the
+/// libraries (`encoded`), start codes, which is what every one of them writes.
+fn framed(packets: &mut PacketDescription, encoded: bool) {
+    let found = framing::of_setup(&packets.codec, packets.setup.as_ref().map(AsRef::as_ref));
+    let (framing, length_size) = match found {
+        Some(found) => found,
+        None if encoded && matches!(packets.codec.as_str(), "h264" | "hevc") => {
+            (framing::ANNEX_B, None)
+        }
+        None => return,
+    };
+    packets.framing = Some(framing.to_string());
+    packets.length_size = length_size;
 }
 
 impl Part for Split {
@@ -759,6 +801,8 @@ pub(crate) struct Decode {
     description: Option<Map>,
     /// Packets were lost before this place: what comes is dropped until a packet it can begin at.
     lost: bool,
+    /// Asked to give what it holds: its end was sent, and it takes packets again once it gave every picture.
+    giving: bool,
     asks: Vec<Ask>,
     timing: Timing,
     copying: Timing,
@@ -782,6 +826,7 @@ impl Decode {
             finished: false,
             description: None,
             lost: false,
+            giving: false,
             asks: Vec::new(),
             timing: Timing::new("decode"),
             copying: Timing::new("copy"),
@@ -892,6 +937,16 @@ impl Decode {
             match received {
                 Ok(()) => {}
                 Err(error) if again(&error) => return Ok(()),
+                Err(ffmpeg::Error::Eof) if self.giving => {
+                    // Everything held was given: the decoder is made ready for packets again.
+                    self.giving = false;
+                    match self.decoder.as_mut() {
+                        Some(Decoder::Picture(decoder)) => decoder.flush(),
+                        Some(Decoder::Sound(decoder)) => decoder.flush(),
+                        None => {}
+                    }
+                    return Ok(());
+                }
                 Err(ffmpeg::Error::Eof) => {
                     self.finished = true;
                     return Ok(());
@@ -975,7 +1030,7 @@ impl Part for Decode {
 
     fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
         self.drain()?;
-        if self.out.len() >= ROOM {
+        if self.out.len() >= ROOM || self.giving {
             return Ok(Some(unit));
         }
         let begins = unit.flags() & cibucan::unit::flags::BEGINS != 0;
@@ -1042,6 +1097,33 @@ impl Part for Decode {
 
     fn asking(&mut self) -> Vec<Ask> {
         core::mem::take(&mut self.asks)
+    }
+
+    fn ask(&mut self, _output: u32, name: &str, _value: &Value) -> Result<(), ProviderError> {
+        if name != cibucan::model::request::GIVE_HELD {
+            return Err(cibucan::error::unsupported(
+                "a request this decoder does not know",
+            ));
+        }
+        if self.eof || self.giving {
+            return Ok(());
+        }
+        let sent = match self.decoder.as_mut() {
+            Some(Decoder::Picture(decoder)) => decoder.send_eof(),
+            Some(Decoder::Sound(decoder)) => decoder.send_eof(),
+            None => return Ok(()),
+        };
+        sent.map_err(|why| failed("the decoder's end", why))?;
+        self.giving = true;
+        self.drain()
+    }
+
+    fn gives_held(&self) -> bool {
+        true
+    }
+
+    fn giving(&self) -> bool {
+        self.giving || !self.out.is_empty()
     }
 
     fn timings(&self) -> Vec<Timing> {
@@ -1817,21 +1899,22 @@ impl Encode {
         let parameters = codec::Parameters::from(&opened);
         let setup = raw::setup_of(&parameters);
         self.setup_later = self.asked.global_header && setup.is_empty();
-        self.description = Some(
-            PacketDescription {
-                codec: codec.id().name().to_string(),
-                medium: medium::PICTURE.to_string(),
-                time_base: time_base_of(self.time_base),
-                setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
-                width: Some(frame.width()),
-                height: Some(frame.height()),
-                frame_rate: Some(rate),
-                bit_rate: Some(bit_rate),
-                alone: raw::intra_only(codec.id()).then_some(true),
-                ..PacketDescription::default()
-            }
-            .to_map(),
-        );
+        let mut packets = PacketDescription {
+            codec: codec.id().name().to_string(),
+            medium: medium::PICTURE.to_string(),
+            time_base: time_base_of(self.time_base),
+            setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
+            width: Some(frame.width()),
+            height: Some(frame.height()),
+            frame_rate: Some(rate),
+            bit_rate: Some(bit_rate),
+            alone: raw::intra_only(codec.id()).then_some(true),
+            ..PacketDescription::default()
+        };
+        framed(&mut packets, true);
+        // What the pictures state is what the stream says of itself.
+        Colour::of_frame(frame).into_packets(&mut packets);
+        self.description = Some(packets.to_map());
         self.encoder = Some(Encoder::Picture(opened));
         Ok(())
     }
@@ -1908,6 +1991,28 @@ impl Encode {
     /// Ends the encoder open now, keeping what it still held, and opens it anew on `frame` at the bit rate held:
     /// the change of description is told after the last unit of the old one.
     fn reopen(&mut self, frame: &frame::Video, bit_rate: u64) -> Result<(), ProviderError> {
+        self.finish_encoder()?;
+        self.asked.bit_rate = Some(bit_rate);
+        self.open_picture(frame)
+    }
+
+    /// Ends the encoder of pictures open now, keeping every packet it still held: it is opened anew at the next
+    /// picture, which begins anew, and the description it then says is told after the last packet of this one.
+    fn finish_encoder(&mut self) -> Result<(), ProviderError> {
+        if let Some(graph) = self.convert.as_mut() {
+            if let Some(mut source) = graph.get("in") {
+                let _ = source.source().flush();
+            }
+            if let (Some(mut sink), Some(Encoder::Picture(encoder))) =
+                (graph.get("out"), self.encoder.as_mut())
+            {
+                while sink.sink().frame(&mut self.converted_picture).is_ok() {
+                    encoder
+                        .send_frame(&self.converted_picture)
+                        .map_err(|why| failed("encoding", why))?;
+                }
+            }
+        }
         if let Some(Encoder::Picture(encoder)) = self.encoder.as_mut() {
             encoder
                 .send_eof()
@@ -1929,13 +2034,12 @@ impl Encode {
         }
         self.encoder = None;
         self.convert = None;
-        self.asked.bit_rate = Some(bit_rate);
         if let Some(at) = self.change_at.take() {
             // A change not yet told is told now: the one after it replaces it.
             self.changes += u64::from(self.taken >= at);
         }
         self.change_at = Some(self.made);
-        self.open_picture(frame)
+        Ok(())
     }
 
     /// Sends what the conversion has, or `frame` itself, to the encoder. Answers whether it was taken.
@@ -2079,6 +2183,7 @@ impl Encode {
         }
         if !setup.is_empty() {
             described.setup = Some(Bytes::from(setup));
+            framed(&mut described, true);
             self.description = Some(described.to_map());
         }
     }
@@ -2251,13 +2356,30 @@ impl Part for Encode {
     }
 
     fn ask(&mut self, _output: u32, name: &str, _value: &Value) -> Result<(), ProviderError> {
-        if name != request::KEY_FRAME || !self.picture {
+        if !self.picture {
             return Err(cibucan::error::unsupported(
-                "a request this encoder does not know",
+                "a sound encoder knows no request: it gives what it holds at its end",
             ));
         }
-        self.key_next = true;
-        Ok(())
+        match name {
+            request::KEY_FRAME => {
+                self.key_next = true;
+                Ok(())
+            }
+            cibucan::model::request::GIVE_HELD if self.eof || self.encoder.is_none() => Ok(()),
+            cibucan::model::request::GIVE_HELD => self.finish_encoder(),
+            _ => Err(cibucan::error::unsupported(
+                "a request this encoder does not know",
+            )),
+        }
+    }
+
+    fn gives_held(&self) -> bool {
+        self.picture
+    }
+
+    fn giving(&self) -> bool {
+        !self.out.is_empty()
     }
 
     fn timings(&self) -> Vec<Timing> {

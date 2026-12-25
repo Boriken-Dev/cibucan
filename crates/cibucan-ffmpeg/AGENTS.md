@@ -78,6 +78,13 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
     nothing until a unit that `BEGINS`.
   - Decoded pictures and sound are said to stand alone; packets only for a codec whose pictures are all coded by
     themselves.
+  - `give_held` (the core's request): `decode` sends its end, gives every frame and is flushed to take packets
+    again; `encode` of pictures ends its encoder, gives every packet, and opens anew at the next picture (a key
+    frame, the description told again in its place). A pipeline asks each part in turn, once what the parts before
+    it gave has reached it. Sound encoders and filters refuse it (unsupported).
+  - Packets of H.264 and HEVC say their framing: what the setup decides when split from a container (`avcC` and
+    lengths of 4 in MP4 and Matroska), start codes from the libraries' encoders; nothing when nothing decides it.
+    Their colour is what the stream's parameters or the encoded pictures state.
   - Colour: a decoder states the matrix, range, primaries and transfer its frames say, and nothing it does not; an
     encoder writes what the description states. `filter.picture` converting to RGB uses what is stated, else the
     options `matrix`, `range`, `primaries`, `transfer` of the host's. Option `b_frames` caps B pictures in a row.

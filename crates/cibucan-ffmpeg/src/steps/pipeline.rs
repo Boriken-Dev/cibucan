@@ -44,6 +44,8 @@ pub struct Pipeline {
     seen: Vec<u64>,
     /// What its parts ask of what feeds the run.
     asks: Vec<Ask>,
+    /// Asked to give what it holds: the next part to ask, once every part before it gave what it held.
+    giving: Option<usize>,
     failed: Option<ProviderError>,
     wake: Wake,
     taken: u64,
@@ -168,6 +170,7 @@ impl Pipeline {
             told: Vec::new(),
             seen: Vec::new(),
             asks: Vec::new(),
+            giving: None,
             failed: None,
             wake,
             taken: 0,
@@ -280,6 +283,26 @@ impl Pipeline {
                         moved_now = true;
                     }
                 }
+            }
+            // Asked to give what it holds: each part in turn, once what the parts before it gave has reached it.
+            while let Some(at) = self.giving {
+                if at >= self.parts.len() {
+                    self.giving = None;
+                    break;
+                }
+                let waiting = self.parts[..at].iter().any(|part| part.giving())
+                    || self
+                        .routes
+                        .iter()
+                        .any(|route| route.to.0 == at && route.held.is_some());
+                if waiting {
+                    break;
+                }
+                if self.parts[at].gives_held() {
+                    self.parts[at].ask(0, cibucan::model::request::GIVE_HELD, &Value::null())?;
+                    moved_now = true;
+                }
+                self.giving = Some(at + 1);
             }
             // What a part asks of what feeds it goes to the part before, and on, else out of the run.
             for at in 0..self.parts.len() {
@@ -460,6 +483,16 @@ impl Flow for Pipeline {
     }
 
     fn ask(&mut self, output: u32, name: &str, value: &Value) -> Result<(), ProviderError> {
+        if name == cibucan::model::request::GIVE_HELD {
+            if !self.parts.iter().any(|part| part.gives_held()) {
+                return Err(cibucan::error::unsupported(
+                    "no part of this run holds units back",
+                ));
+            }
+            self.giving = Some(0);
+            self.pump()?;
+            return Ok(());
+        }
         // The last part first, then each before it: the first that knows the request answers it.
         let last = self.last();
         if self.parts[last].ask(output, name, value).is_ok() {

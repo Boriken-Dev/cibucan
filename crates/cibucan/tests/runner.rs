@@ -580,6 +580,66 @@ fn what_a_step_holds_comes_out_after_its_input_ends_and_before_it_ends() {
     });
 }
 
+#[test]
+fn a_step_asked_to_give_what_it_holds_gives_it_without_ending() {
+    within(60, || {
+        let mut chain = Chain::new(Options::default());
+        let feed = GateFeed::new(5, 10);
+        let let_go = feed.opener();
+        let fed = chain.feed(Box::new(feed));
+        let a = Waker::new();
+        let hold = HoldStep {
+            form: "acme.thing".to_string(),
+            room: 16,
+        };
+        let run = hold
+            .open(
+                Open {
+                    edges: vec!["hold".to_string()],
+                    inputs: vec![Described::new("acme.thing")],
+                    ..Open::default()
+                },
+                a.signal(),
+            )
+            .expect("opens");
+        let first = chain.stage(run, vec![from_feed(fed)], a);
+        let record = Record::default();
+        chain.drain(from_stage(first), Box::new(record.clone()), 0);
+        let running = chain.start().expect("starts");
+        let units = |record: &Record| {
+            record
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| matches!(seen, Seen::Unit(..)))
+                .count()
+        };
+        // Its input has not ended: what it holds comes out only when asked, as often as it is asked.
+        spin(|| {
+            running
+                .ask(0, 0, cibucan::model::request::GIVE_HELD, &Value::null())
+                .expect("a request it knows");
+            units(&record) >= 5
+        });
+        let_go();
+        let ended = running.wait();
+        assert!(matches!(ended, Ended::Finished), "{ended:?}");
+        let seen = record.seen.lock().unwrap();
+        let places: Vec<i64> = seen
+            .iter()
+            .filter_map(|seen| match seen {
+                Seen::Unit(place, _) => Some(*place),
+                Seen::Described(_) => None,
+            })
+            .collect();
+        assert_eq!(places.len(), 10, "{seen:?}");
+        let mut first: Vec<i64> = places[..5].to_vec();
+        first.sort_unstable();
+        assert_eq!(first, [0, 1, 2, 3, 4], "the five held before the ask");
+    });
+}
+
 fn map_with(key: &str, value: impl Into<Value>) -> Map {
     let mut map = Map::new();
     map.set(key, value);

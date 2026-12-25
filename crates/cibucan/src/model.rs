@@ -59,6 +59,15 @@ pub mod property {
     pub const ALONE: &str = "alone";
 }
 
+/// The requests the core names ([`Run::ask`](crate::kinds::Run::ask)), for any flow. A run that does not know one
+/// answers unsupported.
+pub mod request {
+    /// Give every unit held now (units a run keeps back until those after them come, or until its input ends) as if
+    /// the input ended, without ending: the output does not end, and the run takes input again once it gave them. Its
+    /// value is null.
+    pub const GIVE_HELD: &str = "give_held";
+}
+
 /// Whether a flow described by `description` has units that stand alone ([`property::ALONE`]).
 pub fn stands_alone(description: &Map) -> bool {
     description

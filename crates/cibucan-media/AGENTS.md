@@ -82,7 +82,9 @@ before it is refused at load.
   `bytes` form carries `type` (a format's essence), `top` and `format`.
 - `PictureDescription { width, height, layout, frame_rate, interlaced, surface, time_base, detail, matrix, range,
   primaries, transfer, visible, device, readers, held }` (`to_map`, `of`); layouts `RGBA8`, `BGRA8`, `RGB8`,
-  `LUMA8`, `YUV420P`, `NV12`. Every optional field absent means "not stated", and nothing here or in an engine
+  `LUMA8`, `YUV420P`, `YUV422P`, `YUV444P`, `NV12`, and in 16-bit little-endian words `P010` (10 bits high, as
+  `NV12`) and `YUV420P10`, `YUV422P10`, `YUV444P10` (10 bits low); each layout's planes, the fewest bytes of a row and
+  the rows, are `PictureLayout::plane(at)`, a part's `stride` being at least the row. Every optional field absent means "not stated", and nothing here or in an engine
   guesses it. A picture on a device names its `surface` (`d3d11`, see `surface`): its unit holds no plane the
   processor reads.
   - `matrix`, `range`, `primaries`, `transfer`: open names, with constants in `colour::{matrix, range, primaries,
@@ -102,12 +104,17 @@ before it is refused at load.
 - `PictureDetail { kind, interlaced, top_first, repeat, reserved, duration }`, 16 bytes, `of(bytes)` and
   `write(bytes)`; named `detail::PICTURE` (`media.picture.v1`) in a flow's description.
 - `PacketDescription { codec, medium, time_base, setup, track, width, height, layout, frame_rate, sample_rate,
-  channels, bit_rate, language, alone }` (`to_map`, `of`): one coded track of a container; `setup` is the codec's
-  extradata.
+  channels, bit_rate, language, alone, framing, length_size, matrix, range, primaries, transfer }` (`to_map`, `of`):
+  one coded track of a container; `setup` is the codec's extradata. `framing` (H.264, HEVC): `framing::ANNEX_B`
+  (start codes) or `framing::LENGTH` (each unit after its length of `length_size` bytes, setup in `avcC` or `hvcC`
+  form); `framing::of_setup(codec, setup)` tells it where the setup decides it. The colour fields as a picture's.
 - `PictureLayout::of(&Map)` checks a description once per flow; then `view(&Unit) -> Result<Option<PictureView>>`
   checks only that the unit's parts are long enough. `PictureView::{width, height, plane(at), row(at, y)}`.
-- `SoundDescription { sample_rate, channels, bytes, planar, format, time_base }`, `SoundLayout::of(&Map)`,
-  `frames(&Unit)`; `format` names the sample (`f32`, `s16`) when bytes alone do not.
+- `SoundDescription { sample_rate, channels, bytes, planar, format, time_base }` (`to_map`, `of`),
+  `SoundLayout::of(&Map)`, `frames(&Unit)`; `format` names the sample (`f32`, `s16`) when bytes alone do not.
+- **Settled**: `PacketDescription`'s and `SoundDescription`'s names, as written into a flow's map, are settled: a host
+  of another language may copy them as text. A field may be added, optional and absent meaning "not stated"; none is
+  renamed, removed or given another meaning. `PictureDescription` is settled the same way.
 
 ## Surfaces and fences (`surface`)
 

@@ -1,8 +1,8 @@
 # cibucan — API header
 
 The core: flows, not media. A Guatiao kind any engine implements as steps over open forms, fixed-size units passed by
-reference from pools, a pure planner of the cheapest chain, and one runner on threads among the ways to drive a run. It names no medium, no way of
-encoding one, no file type and no engine (`tests/flows.rs` holds a list of such words).
+reference from pools, a pure planner of the cheapest chain, and one runner on threads among the ways to drive a run.
+It names no medium, no way of encoding one, no file type and no engine (`tests/flows.rs` holds a list of such words).
 `unsafe` is in `src/raw.rs` alone. Feature `testing`: a pass-through step, a test queue, a mock device, counting
 feeds and drains, the contract suite.
 
@@ -59,7 +59,9 @@ a timer. `testing::suite` checks every rule below on any step in one call.
   absent means it does not. Live, only such a flow loses its oldest unit to a full queue; any other makes its
   producer wait.
 - **Requests to a run**: `hold` changes a limit while it runs, for an output's `Obeys` with `changes`; `ask` is a
-  request by an open name (media's are in `cibucan-media`). Unknown or unchangeable: unsupported.
+  request by an open name (media's are in `cibucan-media`). Unknown or unchangeable: unsupported. The core names
+  one: `request::GIVE_HELD`, give every unit held now as if the input ended, without ending; the run takes input
+  again once it gave them.
 - **Requests from a run**: it says `ASKS` (readiness and `moved`) and wakes its signal; `asking` gives each `Ask
   { input, name, value }` once. What drives it hands the request to what feeds that input; one that answers
   unsupported hands it on; at the head the feed gets it.
@@ -79,6 +81,7 @@ a timer. `testing::suite` checks every rule below on any step in one call.
   `Obeys { property, compare: Vec<String>, changes }` (`changes`: it may be held anew while the run runs).
 - `Ask { input, name, value }` (`new(input, name)`): a request of a run's, to what feeds `input`.
 - `property::ALONE`: a flow's property, true when each of its units stands alone; `stands_alone(&Map)`.
+- `request::GIVE_HELD = "give_held"`: a request any run may know.
 - `Need { kind, name, amount, met = true }`, `need::{PROGRAM, LIBRARY, DEVICE, MEMORY, DISK}`;
   `Cost { per_unit, setup, latency_ms }`, `total()`; `seek::{NONE, BY_INPUT, BY_POSITION}`.
 - `Edges { step, edges, why }`; `Open { edges: Vec<String>, inputs: Vec<Described>, holds: Vec<Vec<Limit>>, from,
@@ -145,8 +148,9 @@ Drain { take(output, Unit) -> Result<(), Gone>; described(output, &Map); end }`;
 signal}`.
 
 `testing` (feature): `suite(&dyn Step, &Open, &dyn Fn() -> Vec<Unit>)`, the rules every step keeps, for any engine;
-`PassStep` (a change after n units, alone, asking `MARK`; `TURN` changes while it runs), `HoldStep` (holds until its
-input ends), `Queue`, `PoolFeed`, `CountingDrain`, `MockDevice` (late, shared and shown surfaces).
+`within(seconds, body)`, a test's body failing with words rather than hanging; `PassStep` (a change after n units,
+alone, asking `MARK`; `TURN` changes while it runs), `HoldStep` (holds until its input ends or it is asked
+`GIVE_HELD`), `Queue`, `PoolFeed`, `CountingDrain`, `MockDevice` (late, shared and shown surfaces).
 
 ## Errors
 
@@ -165,6 +169,8 @@ input ends), `Queue`, `PoolFeed`, `CountingDrain`, `MockDevice` (late, shared an
 - `order` is a field of its own, not a flag saying `start` is the order, so a reader never branches on it.
 - `hold` and `ask` are two slots, not one taking a union: each takes exactly its arguments, a `Limit` model or a name
   and a value, so a C caller builds no tagged record and a reader of the table sees what each means.
+- Giving what is held is a request by name through `ask` (`GIVE_HELD`), not a slot of its own: it carries nothing a
+  slot would type, and a run that does not know it answers unsupported like any request, so older runs stay valid.
 - A change of description is a slot of its own (`described`) rather than a unit with a flag and a map beside it: the
   units stay fixed records, and a caller of another language makes one call with one map.
 - Showing is an entry of the owner table (`present`), not a slot of `Run`: whoever holds a unit, in any language and

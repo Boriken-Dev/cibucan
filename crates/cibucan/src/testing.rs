@@ -446,6 +446,8 @@ pub struct HoldFlow {
     held: Vec<Unit>,
     room: usize,
     ended: bool,
+    /// Asked to give what it holds without ending ([`GIVE_HELD`](crate::model::request::GIVE_HELD)).
+    giving: bool,
     sorted: bool,
     description: Map,
     signal: Object<dyn Signal>,
@@ -454,7 +456,9 @@ pub struct HoldFlow {
 impl Flow for HoldFlow {
     fn poll(&mut self) -> u32 {
         let mut bits = 0;
-        if self.ended {
+        if self.giving {
+            bits |= readiness::OUTPUT;
+        } else if self.ended {
             bits |= readiness::OUTPUT;
             if self.held.is_empty() {
                 bits |= readiness::ENDED;
@@ -468,14 +472,14 @@ impl Flow for HoldFlow {
     fn offer(&mut self, _input: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
         let mut count = 0;
         for at in 0..units.capacity() {
-            if self.held.len() >= self.room {
+            if self.held.len() >= self.room || self.giving {
                 break;
             }
             let Some(unit) = units.take(at) else { break };
             self.held.push(unit);
             count += 1;
         }
-        let full = if self.held.len() >= self.room {
+        let full = if self.held.len() >= self.room || self.giving {
             moved::FULL
         } else {
             0
@@ -484,7 +488,7 @@ impl Flow for HoldFlow {
     }
 
     fn pull(&mut self, _output: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
-        if !self.ended {
+        if !self.ended && !self.giving {
             return Ok(0);
         }
         if !self.sorted {
@@ -508,7 +512,13 @@ impl Flow for HoldFlow {
         if count > 0 {
             self.signal.wake();
         }
-        let ended = if self.held.is_empty() {
+        if self.giving && self.held.is_empty() {
+            // Given: it takes input again.
+            self.giving = false;
+            self.sorted = false;
+            self.signal.wake();
+        }
+        let ended = if self.ended && self.held.is_empty() {
             moved::ENDED
         } else {
             0
@@ -519,6 +529,22 @@ impl Flow for HoldFlow {
     fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
         self.ended = true;
         self.signal.wake();
+        Ok(())
+    }
+
+    fn ask(
+        &mut self,
+        _output: u32,
+        name: &str,
+        _value: &guatiao::Value,
+    ) -> Result<(), ProviderError> {
+        if name != crate::model::request::GIVE_HELD {
+            return Err(crate::error::unsupported("a request it does not know"));
+        }
+        if !self.ended && !self.held.is_empty() {
+            self.giving = true;
+            self.signal.wake();
+        }
         Ok(())
     }
 
@@ -577,6 +603,7 @@ impl Step for HoldStep {
             held: Vec::with_capacity(self.room),
             room: self.room.max(1),
             ended: false,
+            giving: false,
             sorted: false,
             description: open
                 .inputs
@@ -836,7 +863,9 @@ pub fn within(seconds: u64, body: impl FnOnce() + Send + 'static) {
 
 /// The rules every step keeps, checked on one of its edges: what any engine is accepted by, wherever its crate lives,
 /// in one call. `open` opens the edge; `input` makes the units it is offered, fresh each time the suite asks. Every
-/// unit offered is [counted](crate::unit::counted), so a unit kept or given back twice is caught.
+/// unit offered is [counted](crate::unit::counted), so a unit kept or given back twice is caught. Half-way through
+/// its input it is asked to [give what it holds](crate::model::request::GIVE_HELD): done or unsupported, and no
+/// output ends before its input does.
 ///
 /// It checks that the step says what it does (an edge by each name opened, or why there is none); that a run answers
 /// at once; that, driven on the caller's own thread one unit at a time, it gives everything it holds after its input
@@ -1068,6 +1097,9 @@ fn drive(
     units: Vec<Unit>,
     woken: &Woken,
 ) -> Result<Vec<Unit>, String> {
+    // Half-way it is asked to give what it holds; known or not, nothing ends before the input does.
+    let give_at = units.len() / 2;
+    let mut asked = false;
     let mut kept = Vec::new();
     let mut one = Slots::new(1);
     let mut ended: Vec<bool> = Vec::new();
@@ -1101,7 +1133,18 @@ fn drive(
         }
         Ok(moved)
     };
-    for unit in units {
+    for (at, unit) in units.into_iter().enumerate() {
+        if at == give_at && at > 0 {
+            match run.ask(0, crate::model::request::GIVE_HELD, &guatiao::Value::null()) {
+                Ok(()) => asked = true,
+                Err(error) if crate::error::is_unsupported(&error) => {}
+                Err(error) => {
+                    return Err(alloc::format!(
+                        "asked to give what it holds: done or unsupported, not {error:?}"
+                    ));
+                }
+            }
+        }
         let _ = one.put(unit);
         while !one.is_empty() {
             let seen = woken.seen();
@@ -1109,6 +1152,11 @@ fn drive(
                 .offer(0, &mut one)
                 .map_err(|error| alloc::format!("offer: {error:?}"))?;
             let moved = pull(run, &mut kept, &mut ended)?;
+            if asked && ended.iter().any(|over| *over) {
+                return Err(
+                    "asked to give what it holds, an output ended before its input did".to_string(),
+                );
+            }
             if answer.count == 0 && !moved && !woken.wait(seen) {
                 return Err("it took nothing, gave nothing, and never woke its caller".to_string());
             }

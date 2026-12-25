@@ -4,8 +4,8 @@
 
 use alloc::string::{String, ToString};
 
-use cibucan_media::PictureDescription;
 use cibucan_media::forms::colour::{matrix, primaries, range, transfer};
+use cibucan_media::{PacketDescription, PictureDescription};
 use ffmpeg::color::{Primaries, Range, Space, TransferCharacteristic};
 use ffmpeg::frame;
 use ffmpeg_next as ffmpeg;
@@ -108,16 +108,40 @@ pub(crate) struct Colour {
 impl Colour {
     /// What `frame` says.
     pub(crate) fn of_frame(frame: &frame::Video) -> Colour {
+        Colour::of_values(
+            frame.color_space(),
+            frame.color_range(),
+            frame.color_primaries(),
+            frame.color_transfer_characteristic(),
+        )
+    }
+
+    /// What a stream's parameters say.
+    pub(crate) fn of_parameters(parameters: &ffmpeg::codec::Parameters) -> Colour {
+        let (space, range, primaries, transfer) = crate::raw::parameters_colour(parameters);
+        Colour::of_values(space, range, primaries, transfer)
+    }
+
+    fn of_values(
+        space: Space,
+        range: Range,
+        primaries: Primaries,
+        transfer: TransferCharacteristic,
+    ) -> Colour {
         Colour {
-            matrix: named(frame.color_space(), &SPACES, Space::name),
-            range: named(frame.color_range(), &RANGES, Range::name),
-            primaries: named(frame.color_primaries(), &PRIMARIES, Primaries::name),
-            transfer: named(
-                frame.color_transfer_characteristic(),
-                &TRANSFERS,
-                TransferCharacteristic::name,
-            ),
+            matrix: named(space, &SPACES, Space::name),
+            range: named(range, &RANGES, Range::name),
+            primaries: named(primaries, &PRIMARIES, Primaries::name),
+            transfer: named(transfer, &TRANSFERS, TransferCharacteristic::name),
         }
+    }
+
+    /// Writes itself into `packets`.
+    pub(crate) fn into_packets(self, packets: &mut PacketDescription) {
+        packets.matrix = self.matrix;
+        packets.range = self.range;
+        packets.primaries = self.primaries;
+        packets.transfer = self.transfer;
     }
 
     /// What `picture` says.

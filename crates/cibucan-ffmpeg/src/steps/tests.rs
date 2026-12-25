@@ -10,7 +10,7 @@ use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
 use cibucan::unit::{Slots, Unit, unit_of_vec};
 use cibucan::{BYTES, Source, into_run};
 use cibucan_media::forms::{
-    PICTURE, PacketDescription, PictureDescription, colour, property, request,
+    PICTURE, PacketDescription, PictureDescription, colour, framing, property, request,
 };
 
 use super::colour::Colour;
@@ -242,6 +242,17 @@ fn a_made_sample_splits_back_into_its_two_tracks() {
             assert_eq!(found.len(), 2, "{container}: {found:?}");
             assert_eq!(found[0].0.codec, "h264");
             assert_eq!(found[0].0.width, Some(320));
+            // MP4 and Matroska carry `avcC` and lengths of 4 bytes; a transport stream, start codes, or says nothing.
+            let framing = (found[0].0.framing.as_deref(), found[0].0.length_size);
+            if container == "video/mp2t" {
+                assert!(
+                    matches!(framing, (None | Some(framing::ANNEX_B), None)),
+                    "{framing:?}"
+                );
+            } else {
+                assert_eq!(framing, (Some(framing::LENGTH), Some(4)), "{container}");
+            }
+            assert_eq!(found[1].0.framing, None, "not a codec framed so");
             assert!(found[0].1 >= 48, "{container}: {} pictures", found[0].1);
             assert_eq!(found[1].0.codec, "aac");
             assert!(found[1].1 > 0);
@@ -714,6 +725,118 @@ fn a_filter_to_rgb_uses_the_stated_colour_else_the_hosts() {
             limited,
             "what is stated wins"
         );
+    });
+}
+
+/// An H.264 encoder of the libraries says its packets come after start codes, and the colour it was given.
+#[test]
+fn an_h264_encoder_says_its_framing_and_colour() {
+    cibucan::testing::within(600, || {
+        let name = h264_encoder();
+        let mut picture =
+            PictureDescription::of(&super::test_description(320, 240)).expect("pictures");
+        picture.matrix = Some(colour::matrix::BT709.to_string());
+        let mut encode = Encode::new(&name, true, asked(0, false));
+        encode.described(0, &picture.to_map()).expect("described");
+        let units: Vec<Unit> = (0..4)
+            .filter_map(|at| super::test_picture(320, 240, at))
+            .collect();
+        let _ = put_all(&mut encode, units, &mut |_, _| {});
+        let packets =
+            PacketDescription::of(&encode.describe(0).expect("described")).expect("packets");
+        assert_eq!(packets.codec, "h264", "{name}");
+        assert_eq!(packets.framing.as_deref(), Some(framing::ANNEX_B), "{name}");
+        assert_eq!(packets.length_size, None);
+        assert_eq!(packets.matrix.as_deref(), Some(colour::matrix::BT709));
+        assert_eq!(packets.transfer, None, "not stated, not guessed");
+    });
+}
+
+/// Takes what `part` gives until it gives nothing: what it gave, and whether it said it ended.
+fn take_all(part: &mut dyn Part) -> (Vec<Unit>, bool) {
+    let mut given = Vec::new();
+    while let Some(unit) = part.take(0).expect("taken") {
+        given.push(unit);
+    }
+    (given, part.ended(0))
+}
+
+/// Asked to give what they hold, an encoder of pictures with B pictures and a decoder of them give every unit their
+/// input held so far without ending, and take more after.
+#[test]
+fn an_encoder_and_a_decoder_give_what_they_hold_when_asked_without_ending() {
+    cibucan::testing::within(600, || {
+        let give = cibucan::model::request::GIVE_HELD;
+        let mut encode = Encode::new("mpeg2video", true, asked(2, false));
+        encode
+            .described(0, &super::test_description(64, 48))
+            .expect("described");
+        let mut packets = Vec::new();
+        let mut units = pictures(24).into_iter();
+        for unit in units.by_ref().take(12) {
+            assert!(encode.put(0, unit).expect("put").is_none());
+            packets.extend(take_all(&mut encode).0);
+        }
+        assert!(
+            packets.len() < 12,
+            "B pictures wait for the picture after them"
+        );
+        encode.ask(0, give, &Value::null()).expect("it knows it");
+        let (given, ended) = take_all(&mut encode);
+        packets.extend(given);
+        assert!(!ended, "asked to give, not to end");
+        assert_eq!(packets.len(), 12, "every picture put so far is coded");
+        let packets = {
+            let mut rest = put_all(&mut encode, units.collect(), &mut |_, _| {});
+            packets.append(&mut rest);
+            packets
+        };
+        assert_eq!(packets.len(), 24);
+        assert_eq!(key_frames(&packets), [0, 12], "it begins anew after giving");
+        assert_eq!(encode.changes(0), 1, "and says so in its place");
+
+        let described = encode.describe(0).expect("packets described");
+        let mut decode = super::parts::Decode::new(None);
+        decode.described(0, &described).expect("described");
+        let mut pictures = Vec::new();
+        let mut packets = packets.into_iter();
+        for unit in packets.by_ref().take(12) {
+            assert!(decode.put(0, unit).expect("put").is_none());
+            pictures.extend(take_all(&mut decode).0);
+        }
+        assert!(
+            pictures.len() < 12,
+            "a decoder holds pictures for those after them"
+        );
+        decode.ask(0, give, &Value::null()).expect("it knows it");
+        let mut ended = false;
+        for _ in 0..1000 {
+            let (given, over) = take_all(&mut decode);
+            pictures.extend(given);
+            ended |= over;
+            if pictures.len() >= 12 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(!ended, "asked to give, not to end");
+        let starts: Vec<i64> = pictures.iter().map(Unit::start).collect();
+        assert_eq!(
+            starts,
+            (0..12).collect::<Vec<_>>(),
+            "every picture of the packets put"
+        );
+        let rest = put_all(&mut decode, packets.collect(), &mut |_, _| {});
+        let starts: Vec<i64> = rest.iter().map(Unit::start).collect();
+        assert_eq!(
+            starts,
+            (12..24).collect::<Vec<_>>(),
+            "and the rest after, from its key"
+        );
+        let unknown = decode
+            .ask(0, "acme.unknown", &Value::null())
+            .expect_err("unknown");
+        assert!(cibucan::error::is_unsupported(&unknown));
     });
 }
 

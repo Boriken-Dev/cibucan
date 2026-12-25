@@ -1422,6 +1422,27 @@ pub(crate) fn encode_colour(encoder: &mut ffmpeg::encoder::video::Video, frame: 
     }
 }
 
+/// What `parameters` say of their pictures' colour, unspecified as the libraries say it.
+pub(crate) fn parameters_colour(
+    parameters: &codec::Parameters,
+) -> (
+    ffmpeg::color::Space,
+    ffmpeg::color::Range,
+    ffmpeg::color::Primaries,
+    ffmpeg::color::TransferCharacteristic,
+) {
+    // SAFETY: the parameters are alive for the borrow; plain fields are read.
+    unsafe {
+        let raw = parameters.as_ptr();
+        (
+            (*raw).color_space.into(),
+            (*raw).color_range.into(),
+            (*raw).color_primaries.into(),
+            (*raw).color_trc.into(),
+        )
+    }
+}
+
 /// Whether every packet of codec `id` stands alone: the libraries mark it as coded each by itself (PCM, a
 /// picture codec of still pictures).
 pub(crate) fn intra_only(id: codec::Id) -> bool {

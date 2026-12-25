@@ -60,6 +60,18 @@ pub mod layout {
     pub const YUV420P: &str = "yuv420p";
     /// Light, then blue and red difference interleaved at half width and half height: two planes.
     pub const NV12: &str = "nv12";
+    /// Light, then blue and red difference at half width and full height: three planes (4:2:2).
+    pub const YUV422P: &str = "yuv422p";
+    /// Light, blue and red difference, each at full size: three planes (4:4:4).
+    pub const YUV444P: &str = "yuv444p";
+    /// As [`NV12`], each sample 10 bits in the high bits of a little-endian 16-bit word: two planes.
+    pub const P010: &str = "p010";
+    /// As [`YUV420P`], each sample 10 bits in the low bits of a little-endian 16-bit word: three planes.
+    pub const YUV420P10: &str = "yuv420p10";
+    /// As [`YUV422P`], 10 bits in the low bits of a little-endian 16-bit word.
+    pub const YUV422P10: &str = "yuv422p10";
+    /// As [`YUV444P`], 10 bits in the low bits of a little-endian 16-bit word.
+    pub const YUV444P10: &str = "yuv444p10";
 }
 
 /// How a picture's colours are to be read: absent means "not stated", and nothing here ever guesses. Each is an open
@@ -273,6 +285,49 @@ pub struct PacketDescription {
     /// itself), so a live chain may drop one: the core's [`ALONE`](cibucan::model::property::ALONE). Absent: they
     /// do not, and a live chain makes their producer wait rather than lose what later packets need.
     pub alone: Option<bool>,
+    /// How H.264 and HEVC packets are framed: [`framing`] (start codes, or each unit after its length). Absent: not
+    /// stated. [`framing::of_setup`] tells it from `setup` where that decides it.
+    pub framing: Option<String>,
+    /// For packets framed by length, the bytes of each length: 1, 2 or 4.
+    pub length_size: Option<u32>,
+    /// The matrix the coded pictures say: [`colour::matrix`]. Absent: not stated.
+    pub matrix: Option<String>,
+    /// Their range: [`colour::range`].
+    pub range: Option<String>,
+    /// Their primaries: [`colour::primaries`].
+    pub primaries: Option<String>,
+    /// Their transfer: [`colour::transfer`].
+    pub transfer: Option<String>,
+}
+
+/// How the packets of H.264 and HEVC are framed ([`PacketDescription::framing`]).
+pub mod framing {
+    /// Each unit of the codec after a start code (`00 00 01`), its setup carried in the stream: ITU-T H.264 Annex B,
+    /// what a transport stream carries.
+    pub const ANNEX_B: &str = "annexb";
+    /// Each unit after its length in [`length_size`](super::PacketDescription::length_size) bytes, big-endian, its
+    /// setup in `avcC` or `hvcC` form: what MP4 and Matroska carry.
+    pub const LENGTH: &str = "length";
+
+    /// The framing `setup` decides for `codec` (`h264` or `hevc`), and the bytes of a length: a setup in `avcC` or
+    /// `hvcC` form means length-prefixed packets, one beginning with a start code means Annex B. `None` when
+    /// nothing decides it (no setup, another codec): not stated, never guessed.
+    pub fn of_setup(codec: &str, setup: Option<&[u8]>) -> Option<(&'static str, Option<u32>)> {
+        let setup = setup?;
+        if setup.starts_with(&[0, 0, 1]) || setup.starts_with(&[0, 0, 0, 1]) {
+            return matches!(codec, "h264" | "hevc").then_some((ANNEX_B, None));
+        }
+        // The length's size, less one, is in the low two bits of byte 4 of `avcC` and of byte 21 of `hvcC`.
+        let at = match codec {
+            "h264" => 4,
+            "hevc" => 21,
+            _ => return None,
+        };
+        match (setup.first(), setup.get(at)) {
+            (Some(1), Some(size)) => Some((LENGTH, Some(u32::from(size & 3) + 1))),
+            _ => None,
+        }
+    }
 }
 
 impl PacketDescription {
@@ -393,52 +448,49 @@ impl core::fmt::Display for NotAPicture {
 
 impl core::error::Error for NotAPicture {}
 
+/// A plane of `bytes` a sample, one sample every `across` pixels and every `down` rows.
+const fn plane(across: u32, down: u32, bytes: u32) -> Plane {
+    Plane {
+        across,
+        down,
+        bytes,
+    }
+}
+
+/// Three planes: light, then two colour differences at `across` and `down`, each sample `bytes`.
+const fn planar(across: u32, down: u32, bytes: u32) -> [Plane; 3] {
+    [
+        plane(1, 1, bytes),
+        plane(across, down, bytes),
+        plane(across, down, bytes),
+    ]
+}
+
+/// Each layout's planes: what a row's fewest bytes and the rows of each are, for a picture's width and height.
 fn planes_of(layout: &str) -> Option<&'static [Plane]> {
+    const RGBA: [Plane; 1] = [plane(1, 1, 4)];
+    const RGB: [Plane; 1] = [plane(1, 1, 3)];
+    const LUMA: [Plane; 1] = [plane(1, 1, 1)];
+    const P420: [Plane; 3] = planar(2, 2, 1);
+    const P422: [Plane; 3] = planar(2, 1, 1);
+    const P444: [Plane; 3] = planar(1, 1, 1);
+    const P420_10: [Plane; 3] = planar(2, 2, 2);
+    const P422_10: [Plane; 3] = planar(2, 1, 2);
+    const P444_10: [Plane; 3] = planar(1, 1, 2);
+    const SEMI: [Plane; 2] = [plane(1, 1, 1), plane(2, 2, 2)];
+    const SEMI_10: [Plane; 2] = [plane(1, 1, 2), plane(2, 2, 4)];
     Some(match layout {
-        layout::RGBA8 | layout::BGRA8 => &[Plane {
-            across: 1,
-            down: 1,
-            bytes: 4,
-        }],
-        layout::RGB8 => &[Plane {
-            across: 1,
-            down: 1,
-            bytes: 3,
-        }],
-        layout::LUMA8 => &[Plane {
-            across: 1,
-            down: 1,
-            bytes: 1,
-        }],
-        layout::YUV420P => &[
-            Plane {
-                across: 1,
-                down: 1,
-                bytes: 1,
-            },
-            Plane {
-                across: 2,
-                down: 2,
-                bytes: 1,
-            },
-            Plane {
-                across: 2,
-                down: 2,
-                bytes: 1,
-            },
-        ],
-        layout::NV12 => &[
-            Plane {
-                across: 1,
-                down: 1,
-                bytes: 1,
-            },
-            Plane {
-                across: 2,
-                down: 2,
-                bytes: 2,
-            },
-        ],
+        layout::RGBA8 | layout::BGRA8 => &RGBA,
+        layout::RGB8 => &RGB,
+        layout::LUMA8 => &LUMA,
+        layout::YUV420P => &P420,
+        layout::YUV422P => &P422,
+        layout::YUV444P => &P444,
+        layout::YUV420P10 => &P420_10,
+        layout::YUV422P10 => &P422_10,
+        layout::YUV444P10 => &P444_10,
+        layout::NV12 => &SEMI,
+        layout::P010 => &SEMI_10,
         _ => return None,
     })
 }
@@ -652,6 +704,129 @@ mod tests {
         let unit = unit_of_vec((0..16).collect());
         let view = layout.view(&unit).expect("fits").expect("memory");
         assert_eq!(view.row(0, 1), Some(&[8u8, 9, 10, 11, 12, 13, 14, 15][..]));
+    }
+
+    /// Each layout's planes: the fewest bytes of a row and the rows, for a 64 by 48 picture.
+    #[test]
+    fn every_layout_says_its_planes_sizes() {
+        let cases: [(&str, &[(u64, u64)]); 11] = [
+            (layout::RGBA8, &[(256, 48)]),
+            (layout::BGRA8, &[(256, 48)]),
+            (layout::RGB8, &[(192, 48)]),
+            (layout::LUMA8, &[(64, 48)]),
+            (layout::YUV420P, &[(64, 48), (32, 24), (32, 24)]),
+            (layout::YUV422P, &[(64, 48), (32, 48), (32, 48)]),
+            (layout::YUV444P, &[(64, 48), (64, 48), (64, 48)]),
+            (layout::NV12, &[(64, 48), (64, 24)]),
+            (layout::P010, &[(128, 48), (128, 24)]),
+            (layout::YUV420P10, &[(128, 48), (64, 24), (64, 24)]),
+            (layout::YUV444P10, &[(128, 48), (128, 48), (128, 48)]),
+        ];
+        for (name, planes) in cases {
+            let picture = PictureDescription {
+                width: 64,
+                height: 48,
+                layout: name.to_string(),
+                ..PictureDescription::default()
+            };
+            let layout = PictureLayout::of(&picture.to_map()).expect(name);
+            assert_eq!(layout.plane_count(), planes.len(), "{name}");
+            for (at, plane) in planes.iter().enumerate() {
+                assert_eq!(layout.plane(at), Some(*plane), "{name} plane {at}");
+            }
+        }
+        // A 4:2:2 picture of odd width rounds its colour planes up; a stride wider than the row is read through.
+        let picture = PictureDescription {
+            width: 5,
+            height: 2,
+            layout: layout::YUV422P10.to_string(),
+            ..PictureDescription::default()
+        };
+        let layout = PictureLayout::of(&picture.to_map()).expect("a layout");
+        assert_eq!(layout.plane(1), Some((6, 2)));
+        let mut unit = unit_of_vec(alloc::vec![0; 64]);
+        unit.set_len(0, 32);
+        unit.set_stride(0, 16);
+        assert!(
+            matches!(layout.view(&unit), Err(NotAPicture::Parts)),
+            "three planes"
+        );
+    }
+
+    /// What a picture does not state stays absent, both ways; its map says each picture stands alone.
+    #[test]
+    fn a_picture_states_only_what_it_was_told_and_stands_alone() {
+        let picture = PictureDescription {
+            width: 1920,
+            height: 1088,
+            layout: layout::NV12.to_string(),
+            range: Some(colour::range::LIMITED.to_string()),
+            visible: Some(Visible {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            ..PictureDescription::default()
+        };
+        let map = picture.to_map();
+        assert!(cibucan::model::stands_alone(&map));
+        assert!(map.get("matrix").is_none(), "nothing is guessed");
+        let back = PictureDescription::of(&map).expect("read back");
+        assert_eq!(back, picture);
+        assert_eq!(back.matrix, None);
+        let sound = SoundDescription {
+            sample_rate: 48_000,
+            channels: 2,
+            bytes: 4,
+            ..SoundDescription::default()
+        };
+        assert!(cibucan::model::stands_alone(&sound.to_map()));
+        assert_eq!(SoundDescription::of(&sound.to_map()), Some(sound));
+        let packets = PacketDescription {
+            codec: "avc1".to_string(),
+            ..PacketDescription::default()
+        };
+        assert!(
+            !cibucan::model::stands_alone(&packets.to_map()),
+            "absent: not alone"
+        );
+    }
+
+    #[test]
+    fn the_framing_of_h264_and_hevc_is_told_from_their_setup_or_not_at_all() {
+        let avcc = [1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, 0];
+        assert_eq!(
+            framing::of_setup("h264", Some(&avcc)),
+            Some((framing::LENGTH, Some(4)))
+        );
+        let mut hvcc = [0u8; 23];
+        hvcc[0] = 1;
+        hvcc[21] = 0xf1;
+        assert_eq!(
+            framing::of_setup("hevc", Some(&hvcc)),
+            Some((framing::LENGTH, Some(2)))
+        );
+        assert_eq!(
+            framing::of_setup("h264", Some(&[0, 0, 0, 1, 0x67, 0x64])),
+            Some((framing::ANNEX_B, None))
+        );
+        assert_eq!(
+            framing::of_setup("hevc", Some(&[0, 0, 1, 0x40])),
+            Some((framing::ANNEX_B, None))
+        );
+        assert_eq!(
+            framing::of_setup("h264", None),
+            None,
+            "no setup: not stated"
+        );
+        assert_eq!(
+            framing::of_setup("h264", Some(&[1, 0x64])),
+            None,
+            "too short to say"
+        );
+        assert_eq!(framing::of_setup("aac", Some(&[0x12, 0x10])), None);
+        assert_eq!(framing::of_setup("av1", Some(&[0, 0, 1])), None);
     }
 
     #[test]
