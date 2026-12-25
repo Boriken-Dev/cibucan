@@ -57,34 +57,36 @@ fn run(
 
 #[test]
 fn a_png_is_read_held_to_a_size_and_written_as_a_jpeg_in_one_stage() {
-    let step = PicturesStep::default();
-    let wanted = Want::of(BYTES)
-        .holding(Limit::exactly(cibucan::model::bytes::TYPE, "image/jpeg"))
-        .holding(Limit::at_most("width", 40));
-    let found = plan(&Request {
-        have: vec![png_flow()],
-        want: vec![wanted],
-        steps: vec![step.edges().expect("edges")],
-        ..Request::default()
-    })
-    .expect("a way");
-    assert_eq!(found.stages.len(), 1, "joined: {:?}", found.stages);
-    let stage = &found.stages[0];
-    assert!(stage.joined);
-    assert_eq!(stage.edges, vec!["decode", "scale", "encode_jpeg"]);
+    cibucan::testing::within(120, || {
+        let step = PicturesStep::default();
+        let wanted = Want::of(BYTES)
+            .holding(Limit::exactly(cibucan::model::bytes::TYPE, "image/jpeg"))
+            .holding(Limit::at_most("width", 40));
+        let found = plan(&Request {
+            have: vec![png_flow()],
+            want: vec![wanted],
+            steps: vec![step.edges().expect("edges")],
+            ..Request::default()
+        })
+        .expect("a way");
+        assert_eq!(found.stages.len(), 1, "joined: {:?}", found.stages);
+        let stage = &found.stages[0];
+        assert!(stage.joined);
+        assert_eq!(stage.edges, vec!["decode", "scale", "encode_jpeg"]);
 
-    // The limits the planner asked of the stage reach the edge that obeys them.
-    let (described, bytes) = run(
-        &step,
-        &["decode", "scale", "encode_jpeg"],
-        png_flow(),
-        stage.holds[0].clone(),
-        png(100, 50),
-    );
-    assert_eq!(&bytes[..2], &[0xFF, 0xD8], "a JPEG");
-    let written = image::load_from_memory(&bytes).expect("reads back");
-    assert_eq!((written.width(), written.height()), (40, 20));
-    assert!(Limit::exactly(cibucan::model::bytes::TYPE, "image/jpeg").holds(&described));
+        // The limits the planner asked of the stage reach the edge that obeys them.
+        let (described, bytes) = run(
+            &step,
+            &["decode", "scale", "encode_jpeg"],
+            png_flow(),
+            stage.holds[0].clone(),
+            png(100, 50),
+        );
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "a JPEG");
+        let written = image::load_from_memory(&bytes).expect("reads back");
+        assert_eq!((written.width(), written.height()), (40, 20));
+        assert!(Limit::exactly(cibucan::model::bytes::TYPE, "image/jpeg").holds(&described));
+    });
 }
 
 #[test]
@@ -136,11 +138,13 @@ fn a_picture_larger_than_allowed_is_refused_before_its_pixels_are_made() {
 
 #[test]
 fn it_passes_the_contract_suite() {
-    let step = PicturesStep::default();
-    let open = Open {
-        edges: vec!["decode".to_string()],
-        inputs: vec![png_flow()],
-        ..Open::default()
-    };
-    cibucan::testing::suite(&step, &open, &|| vec![unit_of_vec(png(2, 2))]).expect("passes");
+    cibucan::testing::within(120, || {
+        let step = PicturesStep::default();
+        let open = Open {
+            edges: vec!["decode".to_string()],
+            inputs: vec![png_flow()],
+            ..Open::default()
+        };
+        cibucan::testing::suite(&step, &open, &|| vec![unit_of_vec(png(2, 2))]).expect("passes");
+    });
 }

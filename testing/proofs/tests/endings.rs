@@ -75,6 +75,25 @@ impl Feed for Surfaces {
     }
 }
 
+/// A feed that stops after `left` units and gives nothing more until its chain is cancelled: a chain that cannot
+/// finish before it is, whatever a live chain drops.
+struct Stalls {
+    feed: Box<dyn Feed>,
+    left: usize,
+}
+
+impl Feed for Stalls {
+    fn feed(&mut self, out: &mut Slots, waker: &Waker) -> Result<bool, ProviderError> {
+        if self.left == 0 {
+            return Ok(true);
+        }
+        let before = out.filled();
+        let more = self.feed.feed(out, waker)?;
+        self.left = self.left.saturating_sub(out.filled() - before);
+        Ok(more)
+    }
+}
+
 enum How {
     Finished,
     Cancelled,
@@ -99,13 +118,14 @@ fn ends(how: &How, surfaces: bool, options: Options, stages: usize, alone: bool)
     let (fed, out): (u32, Box<dyn Fn() -> i64>) = if surfaces {
         let owner = device.surfaces(64);
         let counted = Arc::clone(&device);
+        let feed = Box::new(Surfaces {
+            device: Arc::clone(&device),
+            owner,
+            sent: 0,
+            count: units,
+        });
         let fed = chain.described_feed(
-            Box::new(Surfaces {
-                device: Arc::clone(&device),
-                owner,
-                sent: 0,
-                count: units,
-            }),
+            stalls(how, options.live && alone, feed),
             description.clone(),
         );
         (fed, Box::new(move || counted.out.load(Ordering::Acquire)))
@@ -113,7 +133,10 @@ fn ends(how: &How, surfaces: bool, options: Options, stages: usize, alone: bool)
         let feed = PoolFeed::new(16, 64, units);
         let out = feed.out();
         (
-            chain.described_feed(Box::new(feed), description.clone()),
+            chain.described_feed(
+                stalls(how, options.live && alone, Box::new(feed)),
+                description.clone(),
+            ),
             Box::new(move || out() as i64),
         )
     };
@@ -139,14 +162,24 @@ fn ends(how: &How, surfaces: bool, options: Options, stages: usize, alone: bool)
         };
     }
     let drain = CountingDrain {
-        stop_after: matches!(how, How::ReaderGone).then_some(50),
+        // A live chain of units that stand alone may hand the drain a single one: it gives up at the first.
+        stop_after: matches!(how, How::ReaderGone).then_some(if options.live && alone {
+            0
+        } else {
+            50
+        }),
         ..CountingDrain::default()
     };
     chain.drain(source, Box::new(drain.clone()), 0);
     let running = chain.start().expect("starts");
     let drops = running.drops();
     if matches!(how, How::Cancelled) {
-        while drain.units.load(Ordering::Acquire) < 10 {
+        let deadline = std::time::Instant::now() + core::time::Duration::from_secs(60);
+        while drain.units.load(Ordering::Acquire) < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nothing reached the drain"
+            );
             std::thread::yield_now();
         }
         running.cancel();
@@ -169,81 +202,94 @@ fn ends(how: &How, surfaces: bool, options: Options, stages: usize, alone: bool)
     (out(), ended)
 }
 
+/// Cancelled, or its reader gone when a live chain may drop nearly everything: the feed stalls, so the chain cannot
+/// finish first.
+fn stalls(how: &How, drops: bool, feed: Box<dyn Feed>) -> Box<dyn Feed> {
+    if matches!(how, How::Cancelled) || (drops && matches!(how, How::ReaderGone)) {
+        Box::new(Stalls { feed, left: 50 })
+    } else {
+        feed
+    }
+}
+
 #[test]
 fn every_way_of_ending_gives_back_every_buffer_and_surface() {
-    let shapes = [
-        (
-            Options {
-                depth: 4,
-                batch: 4,
-                live: false,
-            },
-            2,
-            false,
-        ),
-        (
-            Options {
-                depth: 1,
-                batch: 1,
-                live: false,
-            },
-            3,
-            false,
-        ),
-        (
-            Options {
-                depth: 1,
-                batch: 1,
-                live: true,
-            },
-            3,
-            false,
-        ),
-        (
-            Options {
-                depth: 1,
-                batch: 1,
-                live: true,
-            },
-            3,
-            true,
-        ),
-        (
-            Options {
-                depth: 2,
-                batch: 3,
-                live: true,
-            },
-            3,
-            true,
-        ),
-    ];
-    for (options, stages, alone) in shapes {
-        for surfaces in [false, true] {
-            let what = format!("{options:?}, {stages} stages, alone {alone}, surfaces {surfaces}");
-            let (out, ended) = ends(&How::Finished, surfaces, options, stages, alone);
-            assert!(matches!(ended, Ended::Finished), "{ended:?}");
-            assert_eq!(out, 0, "finished, {what}");
+    cibucan::testing::within(120, || {
+        let shapes = [
+            (
+                Options {
+                    depth: 4,
+                    batch: 4,
+                    live: false,
+                },
+                2,
+                false,
+            ),
+            (
+                Options {
+                    depth: 1,
+                    batch: 1,
+                    live: false,
+                },
+                3,
+                false,
+            ),
+            (
+                Options {
+                    depth: 1,
+                    batch: 1,
+                    live: true,
+                },
+                3,
+                false,
+            ),
+            (
+                Options {
+                    depth: 1,
+                    batch: 1,
+                    live: true,
+                },
+                3,
+                true,
+            ),
+            (
+                Options {
+                    depth: 2,
+                    batch: 3,
+                    live: true,
+                },
+                3,
+                true,
+            ),
+        ];
+        for (options, stages, alone) in shapes {
+            for surfaces in [false, true] {
+                let what =
+                    format!("{options:?}, {stages} stages, alone {alone}, surfaces {surfaces}");
+                let (out, ended) = ends(&How::Finished, surfaces, options, stages, alone);
+                assert!(matches!(ended, Ended::Finished), "{ended:?}");
+                assert_eq!(out, 0, "finished, {what}");
 
-            let (out, ended) = ends(&How::Cancelled, surfaces, options, stages, alone);
-            assert!(matches!(ended, Ended::Cancelled), "{ended:?}");
-            assert_eq!(out, 0, "cancelled, {what}");
+                let (out, ended) = ends(&How::Cancelled, surfaces, options, stages, alone);
+                assert!(matches!(ended, Ended::Cancelled), "{ended:?}");
+                assert_eq!(out, 0, "cancelled, {what}");
 
-            let (out, ended) = ends(&How::Failed, surfaces, options, stages, alone);
-            match ended {
-                Ended::Failed { stage, again, .. } => {
-                    assert_eq!(stage, Some(1));
-                    assert!(again, "a device gone may be tried again");
+                let (out, ended) = ends(&How::Failed, surfaces, options, stages, alone);
+                match ended {
+                    Ended::Failed { stage, again, .. } => {
+                        assert_eq!(stage, Some(1));
+                        assert!(again, "a device gone may be tried again");
+                    }
+                    other => panic!("{other:?}"),
                 }
-                other => panic!("{other:?}"),
-            }
-            assert_eq!(out, 0, "failed, {what}");
+                assert_eq!(out, 0, "failed, {what}");
 
-            let (out, ended) = ends(&How::ReaderGone, surfaces, options, stages, alone);
-            assert!(matches!(ended, Ended::ReaderGone), "{ended:?}");
-            assert_eq!(out, 0, "reader gone, {what}");
+                let (out, ended) = ends(&How::ReaderGone, surfaces, options, stages, alone);
+                assert!(matches!(ended, Ended::ReaderGone), "{ended:?}");
+                assert_eq!(out, 0, "reader gone, {what}");
+            }
         }
-    }
+    });
 }
 
 /// Feeds 2,000 units through a pass-through to three drains (a tee), the second of which is slow and the third gone
@@ -306,80 +352,86 @@ fn tee(surfaces: bool, gone: bool) -> (i64, Ended, [u64; 3]) {
 
 #[test]
 fn a_tee_hands_every_taker_every_unit_and_gives_every_share_back() {
-    for surfaces in [false, true] {
-        let (out, ended, taken) = tee(surfaces, false);
-        assert!(matches!(ended, Ended::Finished), "{ended:?}");
-        assert_eq!(taken, [2_000; 3], "surfaces {surfaces}");
-        assert_eq!(out, 0, "finished, surfaces {surfaces}");
+    cibucan::testing::within(120, || {
+        for surfaces in [false, true] {
+            let (out, ended, taken) = tee(surfaces, false);
+            assert!(matches!(ended, Ended::Finished), "{ended:?}");
+            assert_eq!(taken, [2_000; 3], "surfaces {surfaces}");
+            assert_eq!(out, 0, "finished, surfaces {surfaces}");
 
-        let (out, ended, _) = tee(surfaces, true);
-        assert!(matches!(ended, Ended::ReaderGone), "{ended:?}");
-        assert_eq!(out, 0, "one reader gone, surfaces {surfaces}");
-    }
+            let (out, ended, _) = tee(surfaces, true);
+            assert!(matches!(ended, Ended::ReaderGone), "{ended:?}");
+            assert_eq!(out, 0, "one reader gone, surfaces {surfaces}");
+        }
+    });
 }
 
 #[test]
 fn a_tee_of_surfaces_that_cannot_be_shared_fails_and_gives_everything_back() {
-    let device = MockDevice::new(0);
-    let owner = device.surfaces(64);
-    let mut chain = Chain::new(Options::default());
-    let fed = chain.feed(Box::new(Surfaces {
-        device: Arc::clone(&device),
-        owner,
-        sent: 0,
-        count: 100,
-    }));
-    for _ in 0..2 {
-        chain.drain(
-            Source {
-                stage: None,
-                at: fed,
-            },
-            Box::new(CountingDrain::default()),
-            0,
+    cibucan::testing::within(120, || {
+        let device = MockDevice::new(0);
+        let owner = device.surfaces(64);
+        let mut chain = Chain::new(Options::default());
+        let fed = chain.feed(Box::new(Surfaces {
+            device: Arc::clone(&device),
+            owner,
+            sent: 0,
+            count: 100,
+        }));
+        for _ in 0..2 {
+            chain.drain(
+                Source {
+                    stage: None,
+                    at: fed,
+                },
+                Box::new(CountingDrain::default()),
+                0,
+            );
+        }
+        let ended = chain.start().expect("starts").wait();
+        assert!(
+            matches!(ended, Ended::Failed { stage: None, .. }),
+            "{ended:?}"
         );
-    }
-    let ended = chain.start().expect("starts").wait();
-    assert!(
-        matches!(ended, Ended::Failed { stage: None, .. }),
-        "{ended:?}"
-    );
-    assert_eq!(device.out.load(Ordering::Acquire), 0);
+        assert_eq!(device.out.load(Ordering::Acquire), 0);
+    });
 }
 
 #[test]
 fn a_live_chain_drops_the_oldest_and_marks_the_gap() {
-    // A reader that never reads keeps the queue full; a live chain still moves, dropping, and gives everything back.
-    let feed = PoolFeed::new(16, 64, 500);
-    let out = feed.out();
-    let mut chain = Chain::new(Options {
-        depth: 2,
-        batch: 2,
-        live: true,
+    cibucan::testing::within(120, || {
+        // A reader that never reads keeps the queue full; a live chain still moves, dropping, and gives everything back.
+        let feed = PoolFeed::new(16, 64, 500);
+        let out = feed.out();
+        let mut chain = Chain::new(Options {
+            depth: 2,
+            batch: 2,
+            live: true,
+        });
+        let mut alone = Map::new();
+        alone.set(cibucan::model::property::ALONE, true);
+        let fed = chain.described_feed(Box::new(feed), alone.clone());
+        let a = Waker::new();
+        let first = chain.stage(
+            into_run(PassFlow::new(alone, 4, a.signal())),
+            vec![Source {
+                stage: None,
+                at: fed,
+            }],
+            a,
+        );
+        let drain = CountingDrain::default();
+        chain.drain(
+            Source {
+                stage: Some(first),
+                at: 0,
+            },
+            Box::new(drain.clone()),
+            0,
+        );
+        let ended = chain.start().expect("starts").wait();
+        assert!(matches!(ended, Ended::Finished), "{ended:?}");
+        assert!(drain.units.load(Ordering::Acquire) <= 500);
+        assert_eq!(out(), 0);
     });
-    let mut alone = Map::new();
-    alone.set(cibucan::model::property::ALONE, true);
-    let fed = chain.described_feed(Box::new(feed), alone.clone());
-    let a = Waker::new();
-    let first = chain.stage(
-        into_run(PassFlow::new(alone, 4, a.signal())),
-        vec![Source {
-            stage: None,
-            at: fed,
-        }],
-        a,
-    );
-    let drain = CountingDrain::default();
-    chain.drain(
-        Source {
-            stage: Some(first),
-            at: 0,
-        },
-        Box::new(drain.clone()),
-        0,
-    );
-    let ended = chain.start().expect("starts").wait();
-    assert!(matches!(ended, Ended::Finished), "{ended:?}");
-    assert!(drain.units.load(Ordering::Acquire) <= 500);
-    assert_eq!(out(), 0);
 }

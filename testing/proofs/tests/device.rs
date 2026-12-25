@@ -13,7 +13,7 @@ use cibucan::plan::{Request, Want, plan};
 use cibucan::run::{Chain, Ended, Options, Waker};
 use cibucan::testing::{CountingDrain, MOCK_SURFACE, MockDevice, MockSurfaces, PoolFeed, Queue};
 use cibucan::unit::Batch;
-use cibucan::{Flow, Run, Signal, Step, into_run, readiness};
+use cibucan::{Flow, Run, Signal, Step, Target, into_run, readiness};
 
 /// A device step: `upload` turns units of memory into surfaces, `download` waits for a surface to be ready and
 /// gives a unit of memory. Joined, both run in one stage and the surface never leaves.
@@ -198,34 +198,36 @@ fn request(device: &Device, processor: f32, leaving: f32) -> Request {
 
 #[test]
 fn joined_steps_keep_surfaces_on_the_device_and_leaving_it_costs() {
-    let device = MockDevice::new(3);
-    let joined = Device {
-        owner: device.surfaces(64),
-        device: Arc::clone(&device),
-        joins: Some("mock".to_string()),
-    };
-    // Joined: one stage, nothing leaves the device between upload and download, 2 against the processor's 2.5.
-    let found = plan(&request(&joined, 2.5, 1.0)).expect("a way");
-    assert_eq!(found.stages.len(), 1);
-    assert!(found.stages[0].joined);
-    assert_eq!(
-        found.stages[0].edges,
-        vec!["upload".to_string(), "download".to_string()]
-    );
+    cibucan::testing::within(120, || {
+        let device = MockDevice::new(3);
+        let joined = Device {
+            owner: device.surfaces(64),
+            device: Arc::clone(&device),
+            joins: Some("mock".to_string()),
+        };
+        // Joined: one stage, nothing leaves the device between upload and download, 2 against the processor's 2.5.
+        let found = plan(&request(&joined, 2.5, 1.0)).expect("a way");
+        assert_eq!(found.stages.len(), 1);
+        assert!(found.stages[0].joined);
+        assert_eq!(
+            found.stages[0].edges,
+            vec!["upload".to_string(), "download".to_string()]
+        );
 
-    let apart = Device {
-        owner: device.surfaces(64),
-        device: Arc::clone(&device),
-        joins: None,
-    };
-    // Not joined, the surface leaves the step for another stage, which costs 1: 3 against 2.5, the processor wins.
-    let found = plan(&request(&apart, 2.5, 1.0)).expect("a way");
-    assert_eq!(found.stages.len(), 1);
-    assert_eq!(found.stages[0].edges, vec!["convert".to_string()]);
-    // Cheaper to leave than to convert on the processor: two stages, not joined.
-    let found = plan(&request(&apart, 5.0, 1.0)).expect("a way");
-    assert_eq!(found.stages.len(), 2);
-    assert!(!found.stages.iter().any(|stage| stage.joined));
+        let apart = Device {
+            owner: device.surfaces(64),
+            device: Arc::clone(&device),
+            joins: None,
+        };
+        // Not joined, the surface leaves the step for another stage, which costs 1: 3 against 2.5, the processor wins.
+        let found = plan(&request(&apart, 2.5, 1.0)).expect("a way");
+        assert_eq!(found.stages.len(), 1);
+        assert_eq!(found.stages[0].edges, vec!["convert".to_string()]);
+        // Cheaper to leave than to convert on the processor: two stages, not joined.
+        let found = plan(&request(&apart, 5.0, 1.0)).expect("a way");
+        assert_eq!(found.stages.len(), 2);
+        assert!(!found.stages.iter().any(|stage| stage.joined));
+    });
 }
 
 fn run(device_step: &Device, device: &Arc<MockDevice>, units: u64) -> Ended {
@@ -257,21 +259,188 @@ fn run(device_step: &Device, device: &Arc<MockDevice>, units: u64) -> Ended {
 
 #[test]
 fn surfaces_ready_late_are_waited_for_by_asking_never_by_sleeping() {
-    let device = MockDevice::new(3);
-    for joins in [Some("mock".to_string()), None] {
-        let step = Device {
-            owner: device.surfaces(64),
-            device: Arc::clone(&device),
-            joins,
-        };
-        let ended = run(&step, &device, 200);
-        assert!(matches!(ended, Ended::Finished), "{ended:?}");
+    cibucan::testing::within(120, || {
+        let device = MockDevice::new(3);
+        for joins in [Some("mock".to_string()), None] {
+            let step = Device {
+                owner: device.surfaces(64),
+                device: Arc::clone(&device),
+                joins,
+            };
+            let ended = run(&step, &device, 200);
+            assert!(matches!(ended, Ended::Finished), "{ended:?}");
+        }
+        assert_eq!(device.made.load(Ordering::Acquire), 400);
+        assert!(
+            device.early.load(Ordering::Acquire) >= 400 * 3,
+            "every surface was asked before it was ready"
+        );
+        let _ = readiness::OUTPUT;
+        let _ = Waker::new();
+    });
+}
+
+/// A window of the application's: it knows when the last holder let it go.
+struct Window(Arc<core::sync::atomic::AtomicBool>);
+
+impl Target for Window {
+    fn kind(&self) -> String {
+        "mock.window".to_string()
     }
-    assert_eq!(device.made.load(Ordering::Acquire), 400);
-    assert!(
-        device.early.load(Ordering::Acquire) >= 400 * 3,
-        "every surface was asked before it was ready"
-    );
-    let _ = readiness::OUTPUT;
-    let _ = Waker::new();
+
+    fn handle(&self) -> u64 {
+        7
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// A step whose units are shown on the target its run was opened with, held for the run.
+struct Shows;
+
+struct ShowsFlow {
+    queue: Queue,
+    _target: Object<dyn Target>,
+}
+
+impl Flow for ShowsFlow {
+    fn poll(&mut self) -> u32 {
+        self.queue.poll()
+    }
+
+    fn offer(&mut self, _input: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
+        Ok(self.queue.offer(units, |unit| unit))
+    }
+
+    fn pull(&mut self, _output: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
+        Ok(self.queue.pull(units))
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        self.queue.end();
+        Ok(())
+    }
+
+    fn outputs(&mut self) -> u32 {
+        1
+    }
+
+    fn describe(&mut self, _output: u32) -> Result<Map, ProviderError> {
+        Ok(Map::new())
+    }
+
+    fn cancel(&mut self) {
+        self.queue.clear();
+    }
+}
+
+impl Step for Shows {
+    fn edges(&self) -> Result<Edges, ProviderError> {
+        Ok(Edges {
+            step: "shows".to_string(),
+            edges: vec![edge(
+                "show",
+                Input::of("frame"),
+                on(Output::of("frame")),
+                None,
+            )],
+            why: None,
+        })
+    }
+
+    fn open(
+        &self,
+        _open: Open,
+        _signal: Object<dyn Signal>,
+    ) -> Result<Object<dyn Run>, ProviderError> {
+        Err(cibucan::error::unsupported("this step shows on a target"))
+    }
+
+    fn open_to(
+        &self,
+        _open: Open,
+        signal: Object<dyn Signal>,
+        target: Object<dyn Target>,
+    ) -> Result<Object<dyn Run>, ProviderError> {
+        if target.kind() != "mock.window" {
+            return Err(cibucan::error::unsupported("not a window of the mock's"));
+        }
+        Ok(into_run(ShowsFlow {
+            queue: Queue::new(8, signal),
+            _target: target,
+        }))
+    }
+}
+
+#[test]
+fn a_surface_shown_or_given_back_from_any_thread_goes_back_once_and_a_run_holds_its_target() {
+    cibucan::testing::within(120, || {
+        let device = MockDevice::new(0);
+        device.shows.store(true, Ordering::Release);
+        let owner = device.surfaces(16);
+        let counted = Arc::new(core::sync::atomic::AtomicI64::new(0));
+        let mut threads = Vec::new();
+        for at in 0..16u64 {
+            let surface = device.surface(&owner, at);
+            // Half go through a receiver that does not know the surface's kind: it wraps and hands them on.
+            let surface = if at % 2 == 0 {
+                cibucan::unit::counted(surface, &counted)
+            } else {
+                surface
+            };
+            threads.push(std::thread::spawn(move || {
+                if at < 8 {
+                    assert!(surface.present().is_ok(), "shown");
+                } else {
+                    drop(surface);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("a thread of its own");
+        }
+        assert_eq!(device.out.load(Ordering::Acquire), 0);
+        assert_eq!(device.shown.load(Ordering::Acquire), 8);
+        assert_eq!(counted.load(Ordering::Acquire), 0);
+
+        // A device that shows nothing hands the unit back, to be given back as any other.
+        device.shows.store(false, Ordering::Release);
+        let surface = device.surface(&owner, 0);
+        let back = surface.present().expect_err("handed back");
+        std::thread::spawn(move || drop(back))
+            .join()
+            .expect("given back");
+        assert_eq!(device.out.load(Ordering::Acquire), 0);
+        assert_eq!(device.shown.load(Ordering::Acquire), 8);
+
+        // The target is held for the run, and let go with it; a step that shows nothing refuses one.
+        let gone = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let open = Open {
+            edges: vec!["show".to_string()],
+            inputs: vec![Described::new("frame")],
+            ..Open::default()
+        };
+        let run = Shows
+            .open_to(
+                open.clone(),
+                cibucan::flow::no_signal(),
+                Window(Arc::clone(&gone)).into_object(),
+            )
+            .expect("opens on a window");
+        assert!(!gone.load(Ordering::Acquire), "held while the run is");
+        drop(run);
+        assert!(gone.load(Ordering::Acquire), "let go with the run");
+        let refused = cibucan::testing::PassStep::new("frame")
+            .open_to(
+                open,
+                cibucan::flow::no_signal(),
+                Window(Arc::default()).into_object(),
+            )
+            .expect_err("refused");
+        assert!(cibucan::error::is_unsupported(&refused));
+    });
 }

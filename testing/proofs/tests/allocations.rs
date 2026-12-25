@@ -171,15 +171,17 @@ fn on_threads(units: u64) -> u64 {
 
 #[test]
 fn a_chain_on_threads_allocates_the_same_for_a_hundred_units_as_for_twenty_thousand() {
-    let _alone = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Setting up a chain allocates (threads, queues, slots): that much, and not one more for each unit.
-    let _ = on_threads(100);
-    let few = on_threads(100);
-    let many = on_threads(20_000);
-    assert!(
-        many <= few + 8,
-        "{few} allocations for 100 units against {many} for 20000: allocation per unit"
-    );
+    cibucan::testing::within(300, || {
+        let _alone = ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Setting up a chain allocates (threads, queues, slots): that much, and not one more for each unit.
+        let _ = on_threads(100);
+        let few = on_threads(100);
+        let many = on_threads(20_000);
+        assert!(
+            many <= few + 8,
+            "{few} allocations for 100 units against {many} for 20000: allocation per unit"
+        );
+    });
 }

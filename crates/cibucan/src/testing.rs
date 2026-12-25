@@ -807,6 +807,31 @@ impl MockDevice {
     }
 }
 
+/// Runs a test's `body` on a thread of its own, failing with words when it has not finished within `seconds`: a
+/// test that joins a chain fails rather than hangs.
+///
+/// # Panics
+///
+/// When `body` panics (its panic, carried on), or when it has not finished in time.
+pub fn within(seconds: u64, body: impl FnOnce() + Send + 'static) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        body();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(core::time::Duration::from_secs(seconds)) {
+        Ok(()) => thread.join().expect("the test's body"),
+        Err(RecvTimeoutError::Disconnected) => match thread.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => panic!("the test's body ended without saying so"),
+        },
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("hung: not finished within {seconds} s")
+        }
+    }
+}
+
 /// The rules every step keeps, checked on one of its edges: what any engine is accepted by, wherever its crate lives,
 /// in one call. `open` opens the edge; `input` makes the units it is offered, fresh each time the suite asks. Every
 /// unit offered is [counted](crate::unit::counted), so a unit kept or given back twice is caught.

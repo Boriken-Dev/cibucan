@@ -1,14 +1,17 @@
 //! The runner: a description in its place between units, a stage that cannot take one, what live may drop, requests
 //! to a running stage and from one, and a step that holds its units until its input ends.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+extern crate alloc;
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use cibucan::guatiao::library::ProviderError;
 use cibucan::guatiao::{Map, Value};
 use cibucan::model::{Limit, property};
 use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
-use cibucan::testing::{HoldStep, MARK, PassStep, PoolFeed, TURN};
+use cibucan::testing::{HoldStep, MARK, PassStep, PoolFeed, TURN, within};
 use cibucan::unit::{Pool, Slots, Unit, flags};
 use cibucan::{Described, Open, RunHandle, Source, Step};
 
@@ -121,7 +124,7 @@ fn check_order(seen: &[Seen], after: i64, count: i64) {
 
 #[test]
 fn a_change_of_description_passes_through_the_chain_in_its_place() {
-    within(|| {
+    within(60, || {
         for (depth, batch) in [(1, 1), (8, 8), (3, 2)] {
             let mut chain = Chain::new(Options {
                 depth,
@@ -154,7 +157,7 @@ fn a_change_of_description_passes_through_the_chain_in_its_place() {
 
 #[test]
 fn units_made_before_a_change_stay_readable_until_given_back_after_the_run_ended() {
-    within(|| {
+    within(60, || {
         let mut chain = Chain::new(Options::default());
         let feed = PoolFeed::new(64, 4, 50);
         let out = feed.out();
@@ -168,7 +171,7 @@ fn units_made_before_a_change_stay_readable_until_given_back_after_the_run_ended
         chain.drain(from_stage(first), Box::new(record.clone()), 0);
         let ended = chain.start().expect("starts").wait();
         assert!(matches!(ended, Ended::Finished), "{ended:?}");
-        let kept = std::mem::take(&mut *record.kept.lock().unwrap());
+        let kept = core::mem::take(&mut *record.kept.lock().unwrap());
         assert_eq!(kept.len(), 50);
         assert_eq!(out(), 50, "every unit is still held by the drain");
         for unit in &kept {
@@ -182,7 +185,7 @@ fn units_made_before_a_change_stay_readable_until_given_back_after_the_run_ended
 
 #[test]
 fn a_stage_that_cannot_take_a_change_ends_the_chain_naming_itself() {
-    within(|| {
+    within(60, || {
         let mut chain = Chain::new(Options::default());
         let feed = PoolFeed::new(32, 4, 20);
         let out = feed.out();
@@ -275,7 +278,7 @@ fn live(alone: bool, count: u64) -> (u64, u64, bool) {
 
 #[test]
 fn live_drops_only_units_that_stand_alone_and_counts_them_per_link() {
-    within(|| {
+    within(60, || {
         let (taken, dropped, gap) = live(true, 2_000);
         assert!(dropped > 0);
         assert_eq!(taken + dropped, 2_000, "each unit is taken or dropped once");
@@ -366,7 +369,7 @@ impl Feed for GateFeed {
 
 #[test]
 fn a_host_reaches_a_running_stage_with_a_changed_limit_or_a_request() {
-    within(|| {
+    within(60, || {
         let mut chain = Chain::new(Options::default());
         let feed = GateFeed::new(10, 30);
         let let_go = feed.opener();
@@ -410,7 +413,7 @@ fn a_host_reaches_a_running_stage_with_a_changed_limit_or_a_request() {
 
 #[test]
 fn a_request_from_a_step_goes_to_the_stage_before_or_on_to_the_feed() {
-    within(|| {
+    within(60, || {
         // The stage before knows it.
         let mut chain = Chain::new(Options::default());
         let feed = GateFeed::new(10, 30);
@@ -524,7 +527,7 @@ impl Step for Deaf {
 
 #[test]
 fn what_a_step_holds_comes_out_after_its_input_ends_and_before_it_ends() {
-    within(|| {
+    within(60, || {
         let hold = HoldStep {
             form: "acme.thing".to_string(),
             room: 8,
@@ -585,26 +588,10 @@ fn map_with(key: &str, value: impl Into<Value>) -> Map {
 
 /// Waits until `done` answers true, failing the test after a minute rather than hanging it.
 fn spin(done: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(60);
     while !done() {
         assert!(std::time::Instant::now() < deadline, "waited a minute");
         std::thread::yield_now();
-    }
-}
-
-/// Runs a test's body, failing it after a minute rather than hanging.
-fn within(body: impl FnOnce() + Send + 'static) {
-    let (done, finished) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        body();
-        let _ = done.send(());
-    });
-    match finished.recv_timeout(std::time::Duration::from_secs(60)) {
-        Ok(()) => thread.join().expect("the test's body"),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            std::panic::resume_unwind(thread.join().expect_err("it panicked"))
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("hung for a minute"),
     }
 }
 
@@ -628,7 +615,7 @@ fn open_edge(edge: &str) -> Open {
 
 #[test]
 fn the_cores_own_steps_pass_the_suite() {
-    within(|| {
+    within(60, || {
         let input = || things(6);
         let mut alone = PassStep::new("acme.thing");
         alone.alone = true;
@@ -729,7 +716,7 @@ impl Step for HastyStep {
 
 #[test]
 fn the_suite_refuses_a_step_that_ends_before_giving_what_it_holds() {
-    within(|| {
+    within(60, || {
         let failed = cibucan::testing::suite(&HastyStep, &open_edge("hold"), &|| things(3))
             .expect_err("refused");
         assert!(failed.contains("gave nothing"), "{failed}");

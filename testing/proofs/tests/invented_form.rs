@@ -39,66 +39,70 @@ impl Drain for Kept {
 
 #[test]
 fn a_form_only_two_plugins_know_is_planned_through_and_run() {
-    let registry = load(&["cibucan_test_flonk_maker", "cibucan_test_flonk_reader"]);
-    let steps: Vec<Arc<dyn Step>> = vec![
-        step(&registry, "test_flonk_reader"),
-        step(&registry, "test_flonk_maker"),
-    ];
-    let have = vec![Described::new(BYTES).with(cibucan::model::bytes::TYPE, "plain")];
-    let request = Request {
-        have: have.clone(),
-        want: vec![
-            Want::of(BYTES).holding(Limit::exactly(cibucan::model::bytes::TYPE, "unflonked")),
-        ],
-        steps: steps
-            .iter()
-            .map(|step| step.edges().expect("edges"))
-            .collect(),
-        ..Request::default()
-    };
-    let found = plan(&request).expect("a way through the invented form");
-    assert_eq!(found.stages.len(), 2);
-    assert_eq!(found.stages[0].edges, vec!["make".to_string()]);
-    assert_eq!(found.stages[0].gives[0].form, "flonk.wibble");
-    assert_eq!(found.stages[1].edges, vec!["read".to_string()]);
+    cibucan::testing::within(120, || {
+        let registry = load(&["cibucan_test_flonk_maker", "cibucan_test_flonk_reader"]);
+        let steps: Vec<Arc<dyn Step>> = vec![
+            step(&registry, "test_flonk_reader"),
+            step(&registry, "test_flonk_maker"),
+        ];
+        let have = vec![Described::new(BYTES).with(cibucan::model::bytes::TYPE, "plain")];
+        let request = Request {
+            have: have.clone(),
+            want: vec![
+                Want::of(BYTES).holding(Limit::exactly(cibucan::model::bytes::TYPE, "unflonked")),
+            ],
+            steps: steps
+                .iter()
+                .map(|step| step.edges().expect("edges"))
+                .collect(),
+            ..Request::default()
+        };
+        let found = plan(&request).expect("a way through the invented form");
+        assert_eq!(found.stages.len(), 2);
+        assert_eq!(found.stages[0].edges, vec!["make".to_string()]);
+        assert_eq!(found.stages[0].gives[0].form, "flonk.wibble");
+        assert_eq!(found.stages[1].edges, vec!["read".to_string()]);
 
-    let borrowed: Vec<&dyn Step> = steps.iter().map(|step| &**step).collect();
-    let mut chain = Chain::of_plan(
-        &found,
-        &have,
-        &borrowed,
-        vec![Box::new(Words(vec![b"hello ", b"flonk ", b"wibble"]))],
-        Options::default(),
-    )
-    .expect("opens");
-    let kept = Kept::default();
-    chain.drain(found.outputs[0], Box::new(kept.clone()), 0);
-    let ended = chain.start().expect("starts").wait();
-    assert!(matches!(ended, Ended::Finished), "{ended:?}");
-    assert_eq!(&*kept.0.lock().expect("kept"), b"hello flonk wibble");
-    drop(borrowed);
-    drop(steps);
-    drop(registry);
+        let borrowed: Vec<&dyn Step> = steps.iter().map(|step| &**step).collect();
+        let mut chain = Chain::of_plan(
+            &found,
+            &have,
+            &borrowed,
+            vec![Box::new(Words(vec![b"hello ", b"flonk ", b"wibble"]))],
+            Options::default(),
+        )
+        .expect("opens");
+        let kept = Kept::default();
+        chain.drain(found.outputs[0], Box::new(kept.clone()), 0);
+        let ended = chain.start().expect("starts").wait();
+        assert!(matches!(ended, Ended::Finished), "{ended:?}");
+        assert_eq!(&*kept.0.lock().expect("kept"), b"hello flonk wibble");
+        drop(borrowed);
+        drop(steps);
+        drop(registry);
+    });
 }
 
 #[test]
 fn without_the_reader_there_is_no_way_and_the_planner_says_why() {
-    let registry = load(&["cibucan_test_flonk_maker"]);
-    let maker = step(&registry, "test_flonk_maker");
-    let refused = plan(&Request {
-        have: vec![Described::new(BYTES).with(cibucan::model::bytes::TYPE, "plain")],
-        want: vec![
-            Want::of(BYTES).holding(Limit::exactly(cibucan::model::bytes::TYPE, "unflonked")),
-        ],
-        steps: vec![maker.edges().expect("edges")],
-        ..Request::default()
-    })
-    .expect_err("no reader");
-    assert!(
-        refused
-            .reasons
-            .iter()
-            .any(|reason| reason.contains("never holding `type`")),
-        "{refused}"
-    );
+    cibucan::testing::within(120, || {
+        let registry = load(&["cibucan_test_flonk_maker"]);
+        let maker = step(&registry, "test_flonk_maker");
+        let refused = plan(&Request {
+            have: vec![Described::new(BYTES).with(cibucan::model::bytes::TYPE, "plain")],
+            want: vec![
+                Want::of(BYTES).holding(Limit::exactly(cibucan::model::bytes::TYPE, "unflonked")),
+            ],
+            steps: vec![maker.edges().expect("edges")],
+            ..Request::default()
+        })
+        .expect_err("no reader");
+        assert!(
+            refused
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("never holding `type`")),
+            "{refused}"
+        );
+    });
 }

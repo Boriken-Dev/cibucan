@@ -98,98 +98,104 @@ fn through(step: &FfmpegStep, edges: &[&str], holds: Vec<Limit>, input: &[u8]) -
 
 #[test]
 fn the_steps_are_offered_beside_the_byte_sessions_and_join_as_one() {
-    let step = step("library");
-    let edges = step.edges().expect("edges").edges;
-    for name in [
-        "split",
-        "decode",
-        "filter.picture",
-        "filter.sound",
-        "join2.video/mp4",
-    ] {
-        assert!(edges.iter().any(|edge| edge.name == name), "no `{name}`");
-    }
-    assert!(edges.iter().any(|edge| edge.name.starts_with("encode.")));
-    assert!(edges.iter().any(|edge| edge.name.starts_with("ability")));
-    let steps: Vec<_> = edges
-        .iter()
-        .filter(|edge| !edge.name.starts_with("ability"))
-        .collect();
-    assert!(
-        steps
+    cibucan::testing::within(600, || {
+        let step = step("library");
+        let edges = step.edges().expect("edges").edges;
+        for name in [
+            "split",
+            "decode",
+            "filter.picture",
+            "filter.sound",
+            "join2.video/mp4",
+        ] {
+            assert!(edges.iter().any(|edge| edge.name == name), "no `{name}`");
+        }
+        assert!(edges.iter().any(|edge| edge.name.starts_with("encode.")));
+        assert!(edges.iter().any(|edge| edge.name.starts_with("ability")));
+        let steps: Vec<_> = edges
             .iter()
-            .all(|edge| edge.joins.as_deref() == Some("ffmpeg"))
-    );
+            .filter(|edge| !edge.name.starts_with("ability"))
+            .collect();
+        assert!(
+            steps
+                .iter()
+                .all(|edge| edge.joins.as_deref() == Some("ffmpeg"))
+        );
+    });
 }
 
 #[test]
 fn a_whole_chain_runs_in_this_process_and_in_the_worker_alike() {
-    let library = step("library");
-    let input =
-        sample::make(library.library(), &Sample::new("video/mp2t", 640, 360)).expect("a sample");
-    let encoder = library
-        .library()
-        .found()
-        .expect("found")
-        .encoders
-        .iter()
-        .find(|proven| proven.picture && proven.codec == "h264" && !proven.hardware)
-        .map(|proven| format!("encode.{}", proven.name))
-        .expect("an encoder of H.264 on the processor");
-    let edges = [
-        "split",
-        "decode",
-        "filter.picture",
-        encoder.as_str(),
-        "join2.video/mp2t",
-    ];
-    let holds = vec![Limit::new("height", compare::AT_MOST, 240_u64)];
-    for mode in ["library", "worker"] {
-        let made = through(&step(mode), &edges, holds.clone(), &input);
-        assert!(
-            made.bytes.len() > 10_000,
-            "{mode}: {} bytes",
-            made.bytes.len()
-        );
-        // Decoded again here: every picture is there.
-        let decoded = through(&library, &["split", "decode"], Vec::new(), &made.bytes);
-        assert_eq!(decoded.units, 50, "{mode}");
-    }
+    cibucan::testing::within(600, || {
+        let library = step("library");
+        let input = sample::make(library.library(), &Sample::new("video/mp2t", 640, 360))
+            .expect("a sample");
+        let encoder = library
+            .library()
+            .found()
+            .expect("found")
+            .encoders
+            .iter()
+            .find(|proven| proven.picture && proven.codec == "h264" && !proven.hardware)
+            .map(|proven| format!("encode.{}", proven.name))
+            .expect("an encoder of H.264 on the processor");
+        let edges = [
+            "split",
+            "decode",
+            "filter.picture",
+            encoder.as_str(),
+            "join2.video/mp2t",
+        ];
+        let holds = vec![Limit::new("height", compare::AT_MOST, 240_u64)];
+        for mode in ["library", "worker"] {
+            let made = through(&step(mode), &edges, holds.clone(), &input);
+            assert!(
+                made.bytes.len() > 10_000,
+                "{mode}: {} bytes",
+                made.bytes.len()
+            );
+            // Decoded again here: every picture is there.
+            let decoded = through(&library, &["split", "decode"], Vec::new(), &made.bytes);
+            assert_eq!(decoded.units, 50, "{mode}");
+        }
+    });
 }
 
 #[test]
 fn a_worker_that_fails_says_why() {
-    let step = step("worker");
-    let waker = Waker::new();
-    let open = Open {
-        edges: vec!["split".to_string(), "join2.video/mp4".to_string()],
-        inputs: vec![Described::new(BYTES)],
-        ..Open::default()
-    };
-    let run = step.open(open, waker.signal()).expect("opened");
-    let mut chain = Chain::new(Options::default());
-    let fed = chain.feed(Box::new(Bytes(vec![unit_of_vec(
-        b"not a container at all".repeat(100),
-    )])));
-    let stage = chain.stage(
-        run,
-        vec![Source {
-            stage: None,
-            at: fed,
-        }],
-        waker,
-    );
-    let kept = Arc::new(Mutex::new(Kept::default()));
-    chain.drain(
-        Source {
-            stage: Some(stage),
-            at: 0,
-        },
-        Box::new(Keep(kept)),
-        0,
-    );
-    match chain.start().expect("started").wait() {
-        Ended::Failed { error, .. } => assert!(!error.message().is_empty()),
-        other => panic!("{other:?}"),
-    }
+    cibucan::testing::within(600, || {
+        let step = step("worker");
+        let waker = Waker::new();
+        let open = Open {
+            edges: vec!["split".to_string(), "join2.video/mp4".to_string()],
+            inputs: vec![Described::new(BYTES)],
+            ..Open::default()
+        };
+        let run = step.open(open, waker.signal()).expect("opened");
+        let mut chain = Chain::new(Options::default());
+        let fed = chain.feed(Box::new(Bytes(vec![unit_of_vec(
+            b"not a container at all".repeat(100),
+        )])));
+        let stage = chain.stage(
+            run,
+            vec![Source {
+                stage: None,
+                at: fed,
+            }],
+            waker,
+        );
+        let kept = Arc::new(Mutex::new(Kept::default()));
+        chain.drain(
+            Source {
+                stage: Some(stage),
+                at: 0,
+            },
+            Box::new(Keep(kept)),
+            0,
+        );
+        match chain.start().expect("started").wait() {
+            Ended::Failed { error, .. } => assert!(!error.message().is_empty()),
+            other => panic!("{other:?}"),
+        }
+    });
 }

@@ -274,6 +274,10 @@ impl Drops {
 }
 
 /// What a queue holds: a unit, or a description in its place between units, each with the output it came from.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a unit is the common item; boxing it would allocate per unit"
+)]
 enum Item {
     Unit(u32, Unit),
     /// The description, and whether its units stand alone, read once when it was put in.

@@ -509,51 +509,54 @@ mod tests {
 
     #[test]
     fn a_session_that_signals_is_never_waited_on_with_a_timeout() {
-        let input: Vec<u8> = (0..4_000_000u32).map(|at| (at * 7 % 251) as u8).collect();
-        let copy = |mut from: std::io::PipeReader, mut to: std::io::PipeWriter| {
-            std::io::copy(&mut from, &mut to)
-                .map(|_| ())
-                .map_err(|why| why.to_string())
-        };
-        let longest = Arc::new(AtomicU32::new(0));
-        let session = Timed {
-            inner: PipedSession::spawn("copy", SessionInfo::default(), copy).expect("a session"),
-            longest: Arc::clone(&longest),
-        };
-        let waker = Waker::new();
-        let flow = SessionFlow::start(
-            session.into_object(),
-            waker.signal(),
-            cibucan::guatiao::Map::new(),
-        )
-        .expect("a run");
-        let mut chain = Chain::new(Options::default());
-        let units = input
-            .chunks(100_000)
-            .rev()
-            .map(|chunk| unit_of_vec(chunk.to_vec()))
-            .collect();
-        let fed = chain.feed(Box::new(Fed(units)));
-        let stage = chain.stage(
-            into_run(flow),
-            alloc::vec![Source {
-                stage: None,
-                at: fed
-            }],
-            waker,
-        );
-        let kept = Arc::new(Mutex::new(Vec::new()));
-        chain.drain(
-            Source {
-                stage: Some(stage),
-                at: 0,
-            },
-            Box::new(Kept(Arc::clone(&kept))),
-            0,
-        );
-        let ended = chain.start().expect("started").wait();
-        assert!(matches!(ended, Ended::Finished), "{ended:?}");
-        assert_eq!(*kept.lock().unwrap(), input);
-        assert_eq!(longest.load(Ordering::SeqCst), 0);
+        cibucan::testing::within(120, || {
+            let input: Vec<u8> = (0..4_000_000u32).map(|at| (at * 7 % 251) as u8).collect();
+            let copy = |mut from: std::io::PipeReader, mut to: std::io::PipeWriter| {
+                std::io::copy(&mut from, &mut to)
+                    .map(|_| ())
+                    .map_err(|why| why.to_string())
+            };
+            let longest = Arc::new(AtomicU32::new(0));
+            let session = Timed {
+                inner: PipedSession::spawn("copy", SessionInfo::default(), copy)
+                    .expect("a session"),
+                longest: Arc::clone(&longest),
+            };
+            let waker = Waker::new();
+            let flow = SessionFlow::start(
+                session.into_object(),
+                waker.signal(),
+                cibucan::guatiao::Map::new(),
+            )
+            .expect("a run");
+            let mut chain = Chain::new(Options::default());
+            let units = input
+                .chunks(100_000)
+                .rev()
+                .map(|chunk| unit_of_vec(chunk.to_vec()))
+                .collect();
+            let fed = chain.feed(Box::new(Fed(units)));
+            let stage = chain.stage(
+                into_run(flow),
+                alloc::vec![Source {
+                    stage: None,
+                    at: fed
+                }],
+                waker,
+            );
+            let kept = Arc::new(Mutex::new(Vec::new()));
+            chain.drain(
+                Source {
+                    stage: Some(stage),
+                    at: 0,
+                },
+                Box::new(Kept(Arc::clone(&kept))),
+                0,
+            );
+            let ended = chain.start().expect("started").wait();
+            assert!(matches!(ended, Ended::Finished), "{ended:?}");
+            assert_eq!(*kept.lock().unwrap(), input);
+            assert_eq!(longest.load(Ordering::SeqCst), 0);
+        });
     }
 }
