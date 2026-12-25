@@ -51,8 +51,9 @@ All notable changes to this project are documented here. The format is based on
   `testing::within`, a test failing with words rather than hanging. An example of a run driven on the caller's own
   thread; the bench measures feed to drain through `Chain` and inline.
 - `cibucan-media`: pictures described well enough to show: `bgra8`, 4:2:2, 4:4:4 and 10-bit layouts; matrix, range,
-  primaries and transfer; the visible part; the device, readers and how many units may be held. `surface` names the
-  surface kinds (`d3d11`, `cvpixelbuffer`, `ahardwarebuffer`, `mediacodec_output`) and fences once.
+  primaries and transfer; the visible part; a pixel's shape and how to turn it; the device, readers and how many
+  units may be held; what an alpha means, and `opaque` for a device's private format. `surface` names the surface
+  kinds (`d3d11`, `cvpixelbuffer`, `ahardwarebuffer`, `mediacodec_output`) and fences once.
   `PacketDescription` says when packets stand alone, how H.264 and HEVC are framed, and their colour;
   `property::BIT_RATE`, `request::KEY_FRAME`; `TimeBase::{millis, place}`.
 - `cibucan-ffmpeg`: the live contract: colour both ways, a filter to RGB by what is stated or the host's options, a

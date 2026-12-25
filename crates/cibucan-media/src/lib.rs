@@ -23,7 +23,7 @@ pub mod testing;
 
 pub use formats::Format;
 pub use forms::{
-    PacketDescription, PictureDescription, PictureDetail, PictureLayout, PictureView,
+    PacketDescription, PictureDescription, PictureDetail, PictureLayout, PictureView, PixelAspect,
     SoundDescription, SoundLayout, TimeBase, Visible,
 };
 pub use kinds::{ByteConverter, Session, readiness};

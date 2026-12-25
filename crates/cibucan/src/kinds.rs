@@ -168,7 +168,8 @@ pub trait Run: Send {
 }
 
 /// A surface of the application's that a run shows units on ([`Step::open_to`]): a window, a view, a texture it
-/// draws. Held by reference; dropping the last holder lets the application's own go.
+/// draws. Held by reference; dropping the last holder lets the application's own go. A system may take it away while
+/// it is held: [`Unit::present`](crate::unit::Unit::present) then hands its unit back, and the run goes on.
 #[guatiao::kind(object, name = "cibucan_target")]
 pub trait Target: Send + Sync {
     /// Its kind, an open name the surface kind's owner declares beside the units it shows.

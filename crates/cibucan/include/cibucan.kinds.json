@@ -284,7 +284,7 @@
       "name": "cibucan_target",
       "floor_hash": 1993324860,
       "object": true,
-      "doc": "A surface of the application's that a run shows units on ([`Step::open_to`]): a window, a view, a texture it\ndraws. Held by reference; dropping the last holder lets the application's own go.",
+      "doc": "A surface of the application's that a run shows units on ([`Step::open_to`]): a window, a view, a texture it\ndraws. Held by reference; dropping the last holder lets the application's own go. A system may take it away while\nit is held: [`Unit::present`](crate::unit::Unit::present) then hands its unit back, and the run goes on.",
       "slots": [
         {
           "name": "kind",

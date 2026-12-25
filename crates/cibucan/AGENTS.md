@@ -180,6 +180,9 @@ alone, asking `MARK`; `TURN` changes while it runs), `HoldStep` (holds until its
 
 ## Gotchas
 
+- **The contract is settled**: `RawUnit`, `Part`, `OwnerTable` and the slots of `Step`, `Run`, `Signal` and `Target` keep
+  their layout, order and meaning. A kind grows by a slot last, with a default body and `#[guatiao(since = N)]`; a model by
+  an optional field; the owner's table by a field at its end, read only when `size` reaches it.
 - `Batch::from_bytes` trusts that filled slots are units: the kind's contract between both sides. A Rust caller
   passing bytes it did not get from `Slots` to a run's raw slot breaks that contract.
 - A `Unit` dropped is given back: to hand one to another language, `into_raw` it.

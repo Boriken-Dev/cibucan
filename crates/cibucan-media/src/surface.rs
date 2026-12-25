@@ -1,11 +1,16 @@
 //! The surface kinds of pictures on a device, named once: for each, the exact object a unit's part holds and what
 //! its `offset` means; who holds the reference while the unit is held and how a receiver takes its own to keep it
-//! longer; how the device is said in the flow's description, so two devices compare as text; which fence kinds go
+//! longer; how the device is said in the flow's description, and what two equal texts allow; which fence kinds go
 //! with it or that readiness is asked; how many units may be held at once; whether units can be shared.
 //!
 //! For every kind, a unit is given back by [`Unit`](cibucan::Unit)'s drop (its owner's `release`), **from any
 //! thread**, also by a receiver that does not know the kind's name: a receiver that cannot read a surface gives the
 //! unit back unread, and the producer is never harmed by it, also after its run stopped or was flushed.
+//!
+//! **A unit is given back only when its receiver's reads have finished**, those it queued on a device included: a
+//! fence says when a surface was written, nothing says when it was read, and the producer writes its next picture into
+//! a surface given back. Reads queued on the same `d3d11` immediate context come before what the producer queues
+//! later; Metal, Vulkan and OpenGL promise no such order, so a receiver there waits for its own work first.
 //!
 //! A kind's units name it in their flow's description ([`PictureDescription::surface`](crate::PictureDescription))
 //! and in each unit's `surface` field (1: the description names one kind). A shared
@@ -53,9 +58,13 @@ pub const D3D11: Kind = Kind {
               its pool; a receiver that keeps the picture longer than the unit copies the slice into a texture of its \
               own, or calls `AddRef` on the texture and keeps the unit too: the slice is reused once the unit is \
               given back",
-    device: "`luid:` and the adapter's LUID as 16 hex digits, high part first ([`luid`]); the device is \
-             multithread protected (`ID3D11Multithread::SetMultithreadProtected(TRUE)`), so a receiver may use its \
-             immediate context from another thread",
+    device: "`luid:` and the adapter's LUID as 16 hex digits, high part first ([`luid`]). Equal text is the same \
+             adapter, not the same `ID3D11Device`: use the texture's own (`ID3D11Texture2D::GetDevice`), or compare \
+             that pointer with yours; another device of the adapter needs the texture shared. The device is \
+             multithread protected (`ID3D11Multithread::SetMultithreadProtected(TRUE)`), which guards each call and \
+             not a sequence of them: a receiver that sets state and then draws on the immediate context holds \
+             `ID3D11Multithread::Enter` and `Leave` around it all and leaves the state as it was, and a producer \
+             holds the same around its own sequences, whatever other lock it has",
     fences: &[fence::D3D11],
     readiness: "a `d3d11.fence` when the unit names one, waited on with `ID3D11DeviceContext4::Wait` or \
                 `ID3D11Fence::SetEventOnCompletion`; else ready when given (the producer's work is queued on the \
@@ -70,11 +79,13 @@ pub const D3D11: Kind = Kind {
 /// A `CVPixelBufferRef` of Core Video.
 pub const CVPIXELBUFFER: Kind = Kind {
     name: "cvpixelbuffer",
-    object: "`CVPixelBufferRef`, IOSurface-backed",
+    object: "`CVPixelBufferRef`, IOSurface-backed and Metal-compatible: a producer asks for both when it makes its \
+             buffers, and one that cannot be sure hands its pictures on in memory. Its pixel format is the \
+             description's `layout`",
     offset: "0",
     holding: "the unit holds one retain; a receiver keeps it longer with `CVPixelBufferRetain` and \
-              `CVPixelBufferRelease`",
-    device: "`registry:` and the Metal device's `registryID` in hex",
+              `CVPixelBufferRelease`: a pool does not use a retained buffer again",
+    device: "`registry:` and the Metal device's `registryID` in hex; equal text is the same device",
     fences: &[],
     readiness: "ready when given: Video Toolbox hands a picture once it is decoded",
     held: "the description's `held`, when the session's pool is bounded",
@@ -89,12 +100,14 @@ pub const AHARDWAREBUFFER: Kind = Kind {
     name: "ahardwarebuffer",
     object: "`AHardwareBuffer*`",
     offset: "0",
-    holding: "the unit holds one `AHardwareBuffer_acquire`; a receiver keeps it longer with its own \
-              `AHardwareBuffer_acquire` and `AHardwareBuffer_release`",
-    device: "`android` (one device a process)",
+    holding: "the unit holds the picture and its buffer; a receiver that needs it longer keeps the unit, or copies: an \
+              `AHardwareBuffer_acquire` of its own keeps the memory and not the picture, which is written over once \
+              the unit is given back",
+    device: "`android`: one device a process, so always the same",
     fences: &[fence::SYNC_FILE],
     readiness: "an `android.sync_file` when the unit names one (a file descriptor the unit owns, signalled when \
-                written); else ready when given",
+                written; importing one into EGL or Vulkan takes the descriptor, so a receiver imports a `dup` of it); \
+                else ready when given",
     held: "the description's `held`: the image reader's `maxImages` less one",
     shares: true,
     shown: false,
@@ -111,7 +124,10 @@ pub const MEDIACODEC_OUTPUT: Kind = Kind {
               to the surface of the application's that its run was opened with \
               ([`Step::open_to`](cibucan::Step::open_to), held by reference for the run) and gives it back; giving \
               it back unshown drops it (`releaseOutputBuffer(index, false)`); a unit given back after its run stopped \
-              or was flushed does nothing. A receiver cannot keep one longer than the codec allows",
+              or was flushed does nothing. A receiver cannot keep one longer than the codec allows. Once the \
+              application's surface is gone (Android takes a window away in the background, held or not), showing \
+              answers that it could not and the run goes on: its host gives units back unshown until it opens a run \
+              on another surface",
     device: "`android`",
     fences: &[],
     readiness: "ready when given",

@@ -52,6 +52,8 @@ pub mod layout {
     pub const RGBA8: &str = "rgba8";
     /// Blue, green, red and alpha, a byte each, in one plane: what most displays and system surfaces take.
     pub const BGRA8: &str = "bgra8";
+    /// A device's private format: read through its driver's own sampler, or shown, never by planes.
+    pub const OPAQUE: &str = "opaque";
     /// Red, green and blue, a byte each, in one plane.
     pub const RGB8: &str = "rgb8";
     /// One byte of light, one plane.
@@ -72,6 +74,16 @@ pub mod layout {
     pub const YUV422P10: &str = "yuv422p10";
     /// As [`YUV444P`], 10 bits in the low bits of a little-endian 16-bit word.
     pub const YUV444P10: &str = "yuv444p10";
+}
+
+/// What a picture's alpha means ([`PictureDescription::alpha`]).
+pub mod alpha {
+    /// Nothing: whatever is there, the picture is opaque (most screens').
+    pub const NONE: &str = "none";
+    /// How much of the pixel covers what is behind it, its colours as they are.
+    pub const STRAIGHT: &str = "straight";
+    /// The same, its colours already multiplied by it.
+    pub const PREMULTIPLIED: &str = "premultiplied";
 }
 
 /// How a picture's colours are to be read: absent means "not stated", and nothing here ever guesses. Each is an open
@@ -146,6 +158,16 @@ pub struct Visible {
     /// Width shown.
     pub width: u32,
     /// Height shown.
+    pub height: u32,
+}
+
+/// The shape of a pixel: its width to its height, `width / height`. 1 to 1 is square; a widescreen DVD of 720 by 576
+/// says 64 to 45, and is shown 1024 wide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ToValue, FromValue, Schema)]
+pub struct PixelAspect {
+    /// The width's part, above 0.
+    pub width: u32,
+    /// The height's part, above 0.
     pub height: u32,
 }
 
@@ -300,6 +322,12 @@ pub struct PacketDescription {
     pub primaries: Option<String>,
     /// Their transfer: [`colour::transfer`].
     pub transfer: Option<String>,
+    /// The shape of a pixel, when it is not square or is known to be: absent means not stated.
+    pub pixel_aspect: Option<PixelAspect>,
+    /// How far whoever shows the picture still has to turn it clockwise for it to be upright: 0, 90, 180 or 270
+    /// degrees. A step that turned it, or whose device turns it as it shows it, says 0; every size here is of the
+    /// picture as it lies, before that turn.
+    pub rotation: Option<u32>,
 }
 
 /// How the packets of H.264 and HEVC are framed ([`PacketDescription::framing`]).
@@ -382,8 +410,17 @@ pub struct PictureDescription {
     pub transfer: Option<String>,
     /// The part shown, when smaller than `width` by `height`.
     pub visible: Option<Visible>,
+    /// The shape of a pixel, when it is not square or is known to be: absent means not stated.
+    pub pixel_aspect: Option<PixelAspect>,
+    /// How far whoever shows the picture still has to turn it clockwise for it to be upright: 0, 90, 180 or 270
+    /// degrees. A step that turned it, or whose device turns it as it shows it, says 0; every size here is of the
+    /// picture as it lies, before that turn.
+    pub rotation: Option<u32>,
+    /// What the alpha of a layout that has one means: [`alpha`]. Absent: not stated.
+    pub alpha: Option<String>,
     /// The device its surfaces are on, in the form its surface kind names ([`surface`](crate::surface)), so two
-    /// devices compare as text: equal is the same device.
+    /// devices compare as text. Different text: another device, so go through memory. What equal text allows, the
+    /// kind says: two `d3d11` devices of one adapter are still two.
     pub device: Option<String>,
     /// Who may read its surfaces, as its surface kind names them ([`surface::reader`](crate::surface::reader)).
     pub readers: Option<Vec<String>>,
@@ -795,6 +832,17 @@ mod tests {
         assert!(
             !cibucan::model::stands_alone(&packets.to_map()),
             "absent: not alone"
+        );
+        let opaque = PictureDescription {
+            layout: layout::OPAQUE.to_string(),
+            ..picture
+        };
+        assert!(
+            matches!(
+                PictureLayout::of(&opaque.to_map()),
+                Err(NotAPicture::Layout)
+            ),
+            "a private format has no planes to read"
         );
     }
 

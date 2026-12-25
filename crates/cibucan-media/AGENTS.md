@@ -81,8 +81,9 @@ before it is refused at load.
 - Forms: `forms::PICTURE = "picture.frame"`, `SAMPLES = "sound.samples"`, `PACKETS = "media.packets"`; the core's
   `bytes` form carries `type` (a format's essence), `top` and `format`.
 - `PictureDescription { width, height, layout, frame_rate, interlaced, surface, time_base, detail, matrix, range,
-  primaries, transfer, visible, device, readers, held, fences }` (`to_map`, `of`); layouts `RGBA8`, `BGRA8`, `RGB8`, `LUMA8`,
-  `YUV420P`, `YUV422P`, `YUV444P`, `NV12`, and in 16-bit little-endian words `P010` (10 bits high, as `NV12`) and
+  primaries, transfer, visible, pixel_aspect, rotation, alpha, device, readers, held, fences }` (`to_map`, `of`);
+  layouts `RGBA8`, `BGRA8`, `RGB8`, `LUMA8`, `YUV420P`, `YUV422P`, `YUV444P`, `NV12`, and in 16-bit little-endian
+  words `P010` (10 bits high, as `NV12`) and
   `YUV420P10`, `YUV422P10`, `YUV444P10` (10 bits low); each layout's planes, the fewest bytes of a row and the rows, are
   `PictureLayout::plane(at)`, a part's `stride` being at least the row. Every optional field absent means "not stated",
   and nothing here or in an engine guesses it. A picture on a device names its `surface` (`d3d11`, see `surface`): its
@@ -93,7 +94,10 @@ before it is refused at load.
     option of the host's.
   - `visible: Visible { left, top, width, height }`: the part shown when smaller than the picture (a texture padded
     to whole blocks).
-  - `device` (as the surface kind says it, comparable as text), `readers` (`surface::reader::{SHADER,
+  - `pixel_aspect: PixelAspect { width, height }` (a pixel's shape); `rotation` (degrees clockwise whoever shows it
+    still has to turn it: 0 once a step or the device does).
+  - `alpha::{NONE, STRAIGHT, PREMULTIPLIED}`; `layout::OPAQUE`: a device's private format, read by no planes.
+  - `device` (as the surface kind says it; different text is another device), `readers` (`surface::reader::{SHADER,
     VIDEO_PROCESSOR, DECODER}`), `held` (how many units a receiver may hold at once), `fences` (`surface::fence`
     names, which a unit's `fence_kind` counts from 1; absent: ask `Unit::ready`).
 - Pictures and sound are described as standing alone (the core's `property::ALONE`), so a live chain may drop them;
@@ -105,7 +109,8 @@ before it is refused at load.
 - `PictureDetail { kind, interlaced, top_first, repeat, reserved, duration }`, 16 bytes, `of(bytes)` and
   `write(bytes)`; named `detail::PICTURE` (`media.picture.v1`) in a flow's description.
 - `PacketDescription { codec, medium, time_base, setup, track, width, height, layout, frame_rate, sample_rate,
-  channels, bit_rate, language, alone, framing, length_size, matrix, range, primaries, transfer }` (`to_map`, `of`):
+  channels, bit_rate, language, alone, framing, length_size, matrix, range, primaries, transfer,
+  pixel_aspect, rotation }` (`to_map`, `of`):
   one coded track of a container; `setup` is the codec's extradata. `framing` (H.264, HEVC): `framing::ANNEX_B`
   (start codes) or `framing::LENGTH` (each unit after its length of `length_size` bytes, setup in `avcC` or `hvcC`
   form); `framing::of_setup(codec, setup)` tells it where the setup decides it. The colour fields as a picture's.
@@ -124,14 +129,19 @@ target, proved }`: the exact object and what `offset` means, who holds the refer
 the device is said, its fence kinds or that readiness is asked, how many units may be held, whether units share, and
 whether they are shown rather than read. `KINDS`, `kind(name)`.
 
-- `D3D11` (`d3d11`): `ID3D11Texture2D*` and the array index; the device is the adapter's LUID (`luid(high, low)`),
-  multithread protected; `readers` says whether a shader or the video processor may read it. Proved here.
+- `D3D11` (`d3d11`): `ID3D11Texture2D*` and the array index; the device is the adapter's LUID (`luid(high, low)`):
+  equal text is the same adapter, not the same `ID3D11Device`. Both sides hold `ID3D11Multithread::Enter`/`Leave`
+  around a sequence on the immediate context. `readers` says whether a shader or the video processor may read it.
 - `CVPIXELBUFFER`, `AHARDWAREBUFFER`: defined by their platforms' documentation, not proved here.
 - `MEDIACODEC_OUTPUT`: the unit holds a codec's output buffer index; `Unit::present` renders it on the surface the run
-  was opened with (`Step::open_to`, a `Target` of kind `target::ANATIVEWINDOW` held for the run); given back unshown it is dropped; after the run
+  was opened with (`Step::open_to`, a `Target` of kind `target::ANATIVEWINDOW` held for the run); given back
+  unshown it is dropped; with the window gone, showing hands the unit back and the run goes on; after the run
   stopped or was flushed, harmless. Never shared nor copied: the planner refuses a tee over it. Not proved here.
 - `fence::{D3D11 = "d3d11.fence", SYNC_FILE = "android.sync_file"}`. A shared handle (a surface opened by another
   process) is for later, and not here.
+
+A unit is given back only when its receiver's reads have finished, those queued on a device included: the producer
+writes its next picture into that surface.
 
 Every unit is given back by its drop, from any thread, also by a receiver that does not know the kind's name; the
 core's mock device proves that, and showing, from other threads.
