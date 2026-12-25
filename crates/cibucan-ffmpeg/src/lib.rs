@@ -14,6 +14,8 @@ pub mod media;
 #[cfg(feature = "library")]
 #[allow(unsafe_code)]
 mod raw;
+#[cfg(feature = "library")]
+pub mod steps;
 
 pub use arguments::{
     Keyframes, Refusal, Settings, arguments, encoded_video_codec, encoders, output_info,
@@ -110,10 +112,10 @@ impl Default for FfmpegConfig {
     }
 }
 
-/// Whether this build has FFmpeg's libraries, and whether it converts on them in its own process: they are handed
-/// a stream as the number of a pipe, which is a thing of Unix.
+/// Whether this build has FFmpeg's libraries, and so converts on them in its own process: they read and write
+/// through I/O of this crate's, on every platform.
 const HAS_LIBRARY: bool = cfg!(feature = "library");
-const IN_PROCESS: bool = cfg!(all(feature = "library", unix));
+const IN_PROCESS: bool = HAS_LIBRARY;
 
 /// How a conversion the libraries make is run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,9 +156,6 @@ impl Way {
         match config.mode.as_deref() {
             Some("command") => Ok(Way::Command),
             Some("library") if IN_PROCESS => Ok(Way::Library),
-            Some("library") if HAS_LIBRARY => Err(error::bad_value(
-                "`mode = \"library\"` is for Unix; here there is `worker` and `command`",
-            )),
             Some(mode @ ("library" | "worker")) if !HAS_LIBRARY => Err(without(mode)),
             Some("worker") => worker().map(Way::Worker).ok_or_else(missing),
             Some(_) => Err(error::bad_value(
@@ -258,6 +257,7 @@ impl FfmpegConverter {
                     hardware: None,
                     every_sound: config.sound_tracks == "all",
                     system: config.hardware != "off",
+                    have: Vec::new(),
                 },
                 max_sessions: config.max_sessions,
                 running: Arc::new(AtomicU32::new(0)),
@@ -532,7 +532,14 @@ impl Inner {
     /// What it can do, from what was found.
     fn abilities_of(&self, found: &Found) -> Vec<Ability> {
         let encodes = |codec: &str| {
-            let name = arguments::video_encoder(codec).or_else(|| arguments::audio_encoder(codec));
+            let have: Vec<String> = found
+                .capabilities
+                .encoders
+                .iter()
+                .map(|have| have.name.clone())
+                .collect();
+            let name = arguments::own_video_encoder(codec, &have)
+                .or_else(|| arguments::audio_encoder(codec));
             name.is_some_and(|name| self.has_encoder(found, name))
         };
         let pictures: Vec<&str> = PICTURE_CODECS
@@ -706,6 +713,12 @@ impl Inner {
         }
         let mut settings = self.settings.clone();
         settings.system = settings.system && system;
+        settings.have = found
+            .capabilities
+            .encoders
+            .iter()
+            .map(|have| have.name.clone())
+            .collect();
         settings.hardware = match on {
             SOFTWARE => None,
             id => Some(
@@ -767,7 +780,6 @@ impl Inner {
                         .holding(held)
                         .into_object());
                 }
-                #[cfg(unix)]
                 Way::Library => return in_process(conversion, info, held),
                 _ => {}
             }
@@ -817,21 +829,15 @@ fn session_info(output: &StreamInfo, on: &str) -> SessionInfo {
     }
 }
 
-/// A conversion on the libraries, on a thread of this process: they read one pipe and write another, each named
-/// by its number.
-#[cfg(all(feature = "library", unix))]
+/// A conversion on the libraries, on a thread of this process: they read one pipe and write another.
+#[cfg(feature = "library")]
 fn in_process(
     conversion: library::Conversion,
     info: SessionInfo,
     held: impl core::any::Any + Send,
 ) -> Result<Object<dyn Session>, ProviderError> {
-    use std::os::fd::AsRawFd;
-
     let work = move |input: std::io::PipeReader, output: std::io::PipeWriter| {
-        // Both ends are kept until the libraries have let go of them.
-        let read = format!("pipe:{}", input.as_raw_fd());
-        let written = format!("pipe:{}", output.as_raw_fd());
-        conversion.run(&read, &written)
+        conversion.run(input, output)
     };
     Ok(
         cibucan_kit::PipedSession::spawn("FFmpeg's libraries", info, work)?
@@ -939,20 +945,46 @@ impl ByteConverter for FfmpegConverter {
 #[cfg(test)]
 mod tests;
 
-/// The FFmpeg engine as a step of the core's kind: its byte sessions through the kit's adapter.
+/// The FFmpeg engine as a step of the core's kind: its steps on the libraries, and its byte sessions through the
+/// kit's adapter. The steps' edges are named for what they do (`split`, `decode`, `encode.<encoder>`…); the byte
+/// sessions' are `ability<N>`.
 #[derive(Debug, Provider)]
 #[provider(Step, crate = ::cibucan::guatiao, config = FfmpegConfig, id = "cibucan_ffmpeg", name = "FFmpeg")]
-pub struct FfmpegStep(ByteStep<FfmpegConverter>);
+pub struct FfmpegStep {
+    bytes: ByteStep<FfmpegConverter>,
+    #[cfg(feature = "library")]
+    steps: Arc<steps::Library>,
+}
 
 impl FfmpegStep {
     /// The step of a converter with this configuration.
     pub fn new(config: FfmpegConfig) -> FfmpegStep {
-        FfmpegStep(ByteStep::new(FfmpegConverter::new(config)))
+        FfmpegStep::of(FfmpegConverter::new(config))
+    }
+
+    fn of(converter: FfmpegConverter) -> FfmpegStep {
+        FfmpegStep {
+            bytes: ByteStep::new(converter),
+            #[cfg(feature = "library")]
+            steps: Arc::new(steps::Library::default()),
+        }
     }
 
     /// The converter under it.
     pub fn converter(&self) -> &FfmpegConverter {
-        self.0.converter()
+        self.bytes.converter()
+    }
+
+    /// The steps on the libraries: what this build and machine were found to have.
+    #[cfg(feature = "library")]
+    pub fn library(&self) -> &steps::Library {
+        &self.steps
+    }
+
+    /// Whether the steps on the libraries are offered: with the libraries, unless the host asked for the command.
+    #[cfg(feature = "library")]
+    fn offers_steps(&self) -> bool {
+        matches!(self.converter().inner.way, Way::Library | Way::Worker(_))
     }
 }
 
@@ -960,15 +992,28 @@ impl TryFrom<FfmpegConfig> for FfmpegStep {
     type Error = ProviderError;
 
     fn try_from(config: FfmpegConfig) -> Result<FfmpegStep, ProviderError> {
-        Ok(FfmpegStep(ByteStep::new(FfmpegConverter::try_from(
-            config,
-        )?)))
+        Ok(FfmpegStep::of(FfmpegConverter::try_from(config)?))
     }
+}
+
+/// Whether `open` is of the byte sessions' edges.
+fn of_bytes(open: &cibucan::Open) -> bool {
+    open.edges.iter().all(|edge| edge.starts_with("ability"))
 }
 
 impl Step for FfmpegStep {
     fn edges(&self) -> Result<cibucan::Edges, ProviderError> {
-        self.0.edges()
+        #[allow(unused_mut)]
+        let mut edges = self.bytes.edges()?;
+        #[cfg(feature = "library")]
+        if self.offers_steps() {
+            let found = self.steps.edges()?;
+            edges.edges.extend(found.edges);
+            if edges.why.is_none() {
+                edges.why = found.why;
+            }
+        }
+        Ok(edges)
     }
 
     fn open(
@@ -976,10 +1021,27 @@ impl Step for FfmpegStep {
         open: cibucan::Open,
         signal: Object<dyn cibucan::Signal>,
     ) -> Result<Object<dyn cibucan::Run>, ProviderError> {
-        self.0.open(open, signal)
+        if of_bytes(&open) {
+            return self.bytes.open(open, signal);
+        }
+        #[cfg(feature = "library")]
+        if self.offers_steps() {
+            let wake: steps::Wake = Arc::new(move || signal.wake());
+            if let Way::Worker(program) = &self.converter().inner.way
+                && steps::whole(&open)
+            {
+                let flow = steps::WorkerFlow::start(program, &open, wake)?;
+                return Ok(cibucan::into_run(flow));
+            }
+            return self.steps.open(&open, wake);
+        }
+        Err(error::unsupported(&format!(
+            "FFmpeg here has no edge {:?}",
+            open.edges
+        )))
     }
 
     fn notices(&self) -> Result<Vec<Notice>, ProviderError> {
-        self.0.notices()
+        self.bytes.notices()
     }
 }

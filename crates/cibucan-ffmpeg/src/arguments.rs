@@ -35,6 +35,9 @@ pub struct Settings {
     /// a television or a desktop has for itself, in hardware where it
     /// has any.
     pub system: bool,
+    /// The encoders the build has, by FFmpeg's names: a processor's encoder is chosen from them. Empty: the usual
+    /// ones are assumed.
+    pub have: Vec<String>,
 }
 
 impl Default for Settings {
@@ -45,6 +48,7 @@ impl Default for Settings {
             hardware: None,
             every_sound: false,
             system: true,
+            have: Vec::new(),
         }
     }
 }
@@ -224,14 +228,28 @@ pub(crate) fn blank(spec: &ProcessSpec) -> bool {
     spec.video == Some(true)
 }
 
+/// The processor's encoders of `codec`, the usual first: the others are what a build without the GPL ones has.
+pub(crate) fn video_encoders(codec: &str) -> &'static [&'static str] {
+    match codec {
+        video::H264 => &["libx264", "libopenh264"],
+        video::HEVC => &["libx265", "libkvazaar"],
+        video::AV1 => &["libsvtav1", "librav1e", "libaom-av1"],
+        video::MPEG2 => &["mpeg2video"],
+        _ => &[],
+    }
+}
+
 pub(crate) fn video_encoder(codec: &str) -> Option<&'static str> {
-    Some(match codec {
-        video::H264 => "libx264",
-        video::HEVC => "libx265",
-        video::AV1 => "libsvtav1",
-        video::MPEG2 => "mpeg2video",
-        _ => return None,
-    })
+    video_encoders(codec).first().copied()
+}
+
+/// The processor's encoder of `codec` among those a build `have`s; the usual one when it has none, or is not said.
+pub(crate) fn own_video_encoder(codec: &str, have: &[String]) -> Option<&'static str> {
+    let all = video_encoders(codec);
+    all.iter()
+        .find(|name| have.iter().any(|had| had == *name))
+        .or(all.first())
+        .copied()
 }
 
 /// The system's own encoders of `codec`, by FFmpeg's names for what
@@ -389,7 +407,7 @@ pub(crate) fn chosen_video_encoder(
     let on_device = device.and_then(|device| device.api.encoder(codec));
     match on_device {
         Some(encoder) => Some((encoder, true)),
-        None => video_encoder(codec).map(|encoder| (encoder, false)),
+        None => own_video_encoder(codec, &settings.have).map(|encoder| (encoder, false)),
     }
 }
 
@@ -518,6 +536,8 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
                 "yuv420p",
             ]),
             "libx265" => push(&["-preset", &settings.preset, "-tune", "zerolatency"]),
+            // It drops pictures to keep to its rate unless told not to.
+            "libopenh264" => push(&["-allow_skip_frames", "0", "-pix_fmt", "yuv420p"]),
             // The fastest presets of SVT-AV1; real time needs them.
             "libsvtav1" => push(&["-preset", "10"]),
             _ => {}

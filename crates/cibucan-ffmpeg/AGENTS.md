@@ -1,8 +1,9 @@
 # cibucan-ffmpeg — API header
 
-A `cibucan_converter` engine on FFmpeg. Provider `FfmpegStep` (the kit's `ByteStep` over `FfmpegConverter`), id
-`cibucan_ffmpeg`, name `FFmpeg`, config `FfmpegConfig`; `plugin/` is its cdylib. Feature `library` (default):
-conversions on FFmpeg's libraries through `ffmpeg-next` 8, the module `library` and the bin `cibucan-ffmpeg-worker`.
+A `cibucan_converter` engine on FFmpeg. Provider `FfmpegStep` (the kit's `ByteStep` over `FfmpegConverter`, and the
+steps of `steps::Library`), id `cibucan_ffmpeg`, name `FFmpeg`, config `FfmpegConfig`; `plugin/` is its cdylib.
+Feature `library` (default): conversions on FFmpeg's libraries through `ffmpeg-next` 8, the modules `library` and
+`steps`, and the bin `cibucan-ffmpeg-worker`. The libraries' modes run in the host's process on every platform.
 Without it, the `ffmpeg` command alone, when allowed. The `ffmpeg` program runs only when the host says so:
 `mode = "command"`, or `command = true` beside the libraries' modes. Otherwise mode `none` answers no ability. The bin
 `cibucan-ffmpeg-standin` is what the tests run in place of `ffmpeg`. `unsafe` is denied everywhere but
@@ -11,7 +12,8 @@ Without it, the `ffmpeg` command alone, when allowed. The `ffmpeg` program runs 
 ## Provider
 
 ```rust
-pub struct FfmpegStep(ByteStep<FfmpegConverter>); // Provider of Step; new(config), converter(), TryFrom<FfmpegConfig>
+pub struct FfmpegStep { .. };                     // Provider of Step; new(config), converter(), library(),
+                                                  // TryFrom<FfmpegConfig>
 pub struct FfmpegConverter;                       // impl ByteConverter; needs() names the program when allowed
 impl FfmpegConverter {
     pub fn new(config: FfmpegConfig) -> Self;     // runs nothing; never fails
@@ -41,6 +43,46 @@ pub const SOFTWARE: &str = "software";
   is not offered again. `Spec::device = "software"` keeps it off devices and off the system codecs.
 - Device ids: `cuda:N`, `vaapi:<render node>`, `qsv:<render node or adapter>`, `videotoolbox`, `mf`, `mediacodec`.
 
+## Steps on the libraries (feature `library`)
+
+In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`ability{at}`) and these, each with
+`joins = "ffmpeg"`, so the planner hands neighbours over as one stage and they run as one `steps::Pipeline`:
+
+| edge | takes | gives |
+| --- | --- | --- |
+| `split` | `bytes` of a container in `steps::CONTAINERS` | `media.packets`, picture track and sound track, shared |
+| `decode`, `decode.sound` | packets | `picture.frame` / `sound.samples` in memory |
+| `decode.<device>` | picture packets of a codec the device decoded here | pictures on its surface (`d3d11`) |
+| `download.<surface>` | pictures on that surface | pictures in memory (the one copy) |
+| `filter.picture` | pictures | scaled (`width`, `height` at most), `layout`, `frame_rate`, `interlaced` = false |
+| `filter.sound` | sound | `sample_rate`, `channels` at most (down-mixed), `format` |
+| `encode.<encoder>` | pictures (on the surfaces it proved it takes) or sound | packets; `bit_rate` held |
+| `join.<type>`, `join2.<type>` | one track, or a picture and a sound track | `bytes` of that container |
+
+- `Library::found()` asks the libraries this process loaded, on first call: decoders; containers it can write;
+  each encoder in turn encodes 12 test pictures or a second of sound; each device kind in `DEVICES` decodes a stream
+  an encoder just made, and each hardware encoder is tried on its surfaces. Only what worked is an edge; the rest is in
+  `Found::failed`. `Library::for_edges(edges)` trusts edges a host already chose (the worker's way: proving again
+  costs seconds).
+- Every packet and picture unit holds one of the libraries' references; `share` adds one. A device's picture keeps
+  its frame pool alive; a decoder holds at least two pictures in flight.
+- A run wakes its runner when a part could move (a unit back to a pool, bytes from the worker): it never sleeps.
+- `split` must open before anything is described, so it is its own stage; a host opens a whole chain (from
+  `split` to `join*`) as one `Open` when it wants the descriptions of the tracks through to the end.
+- Worker: a whole chain in mode `worker` runs as `steps::WorkerFlow` in one worker process; only container bytes
+  cross. Its words: `steps <edges> -- <property:compare:value>... -- <name=value>...` (`words_of`, `work_steps`).
+- Encoders by name are chosen from what the build has: H.264 `libx264` then `libopenh264`, HEVC `libx265` then
+  `libkvazaar`, AV1 `libsvtav1`, `librav1e`, `libaom-av1`. An LGPL build is the normal case; no GPL-only filter is
+  used. The system's encoders (`*_mf`) get NV12, and their stream setup is read from the first packet when they give
+  none at open.
+- AAC from a transport stream (ADTS) is given as raw AAC with its setup made from the stream, so MP4 and Matroska
+  take it; nothing is copied, the header is skipped.
+- `Pipeline::reporting(sink)` records per call nanoseconds of each part (`Timing`); `steps::sample::make` makes a
+  test input of a size, rate, sound and busyness, with what the build has.
+- Two designs looked equal for where a chain's description comes from at run time: a slot to describe a run's input
+  late, or opening whole chains. The second needs nothing new in the core's kinds and is simpler to bind from a
+  second language, so it is the one here.
+
 ## Functions
 
 - `media::ProcessSpec::of(&Spec) -> Result<ProcessSpec, String>`; `media::container_of(&Format)`.
@@ -60,7 +102,10 @@ pub const SOFTWARE: &str = "software";
   times are kept (`-copyts`), in a transport stream or fragmented MP4 only (`Refusal::Clock` otherwise).
 - `max_rate_kbps` is the whole output's: the picture gets it less `audio_kbps` (at least 200), with a buffer twice
   that. Changing it means a new session.
-- Sound mixed down, held to fewer channels or a lower rate, and a constant `quality`, are always the command's,
-  and refused when the command is not allowed.
+- Sound mixed to stereo or held to fewer channels is done on the libraries as well; a lower sample rate and a
+  constant `quality` are the command's, and refused when the command is not allowed.
 - Tests on a real FFmpeg: `CIBUCAN_TEST_FFMPEG=/usr/bin/ffmpeg cargo test -p cibucan-ffmpeg --test
-  real_ffmpeg -- --ignored` (needs `ffprobe` beside it).
+  real_ffmpeg -- --ignored` (needs `ffprobe` beside it; `CIBUCAN_TEST_MODES=library,command` limits the modes). They
+  make their inputs with what the build has, so an LGPL build passes.
+- Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in the root
+  `benches/README.md`.

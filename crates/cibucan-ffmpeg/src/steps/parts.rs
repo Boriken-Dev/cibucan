@@ -1,0 +1,2290 @@
+//! The parts a run of FFmpeg's steps is made of: split, decode, download, filter, encode and join. Each takes units
+//! and gives units, synchronously, without waiting: what the libraries made is handed on by reference, and a part
+//! that cannot take more now hands the unit back. Split reads on a thread of its own, since the libraries' input
+//! waits for bytes; it wakes the run when it has packets or room.
+
+use alloc::collections::VecDeque;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Display;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use cibucan::guatiao::library::ProviderError;
+use cibucan::guatiao::{Bytes, FromValue, Map};
+use cibucan::model::Limit;
+use cibucan::unit::{Pool, Unit, unit_of_vec};
+use cibucan_media::formats::medium;
+use cibucan_media::forms::{
+    PacketDescription, PictureDescription, SoundDescription, TimeBase, detail, layout,
+};
+use ffmpeg::util::error::EAGAIN;
+use ffmpeg::{Dictionary, Packet, Rational, codec, decoder, encoder, filter, format, frame, media};
+use ffmpeg_next as ffmpeg;
+
+use crate::raw;
+
+/// What a part calls when it has something or room: the run's signal.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Units a part holds ready to give before it stops taking more.
+const ROOM: usize = 8;
+
+/// A failure of the libraries, said for a person.
+pub(crate) fn failed(what: &str, why: impl Display) -> ProviderError {
+    cibucan::error::internal(&format!("{what}: {why}"))
+}
+
+fn again(error: &ffmpeg::Error) -> bool {
+    matches!(error, ffmpeg::Error::Other { errno } if *errno == EAGAIN)
+}
+
+/// How long each call of one part's work took, in nanoseconds, kept in memory made once.
+#[derive(Debug, Clone)]
+pub struct Timing {
+    /// What was timed: `decode`, `filter`, `encode`, `copy`, `split`, `join`.
+    pub name: &'static str,
+    /// Each call's nanoseconds, up to the room made at the start.
+    pub calls: Vec<u32>,
+}
+
+impl Timing {
+    fn new(name: &'static str) -> Timing {
+        Timing {
+            name,
+            calls: Vec::with_capacity(1 << 15),
+        }
+    }
+
+    fn time<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let began = Instant::now();
+        let done = work();
+        if self.calls.len() < self.calls.capacity() {
+            self.calls
+                .push(u32::try_from(began.elapsed().as_nanos()).unwrap_or(u32::MAX));
+        }
+        done
+    }
+}
+
+/// One part of a run.
+pub(crate) trait Part: Send {
+    /// How many inputs it takes.
+    fn inputs(&self) -> u32 {
+        1
+    }
+
+    /// Input `input`'s description, once known.
+    fn described(&mut self, input: u32, description: &Map) -> Result<(), ProviderError>;
+
+    /// Takes `unit`; hands it back when it has no room now.
+    fn put(&mut self, input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError>;
+
+    /// No more on `input`.
+    fn end(&mut self, input: u32) -> Result<(), ProviderError>;
+
+    /// How many outputs it has now.
+    fn outputs(&self) -> u32 {
+        1
+    }
+
+    /// The next unit of `output`, if there is one now.
+    fn take(&mut self, output: u32) -> Result<Option<Unit>, ProviderError>;
+
+    /// Whether `output` has given everything.
+    fn ended(&self, output: u32) -> bool;
+
+    /// Output `output`'s description, once known.
+    fn describe(&self, output: u32) -> Option<Map>;
+
+    /// Its timings.
+    fn timings(&self) -> Vec<Timing> {
+        Vec::new()
+    }
+
+    /// Why it failed on a thread of its own, if it did: what no output may yet say.
+    fn check(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Names.
+
+/// The time base of the libraries as a flow says it.
+pub(crate) fn time_base_of(rational: Rational) -> TimeBase {
+    TimeBase::of(
+        u32::try_from(rational.numerator()).unwrap_or(1),
+        u32::try_from(rational.denominator()).unwrap_or(1).max(1),
+    )
+}
+
+/// A flow's time base as the libraries say it.
+pub(crate) fn rational_of(time_base: TimeBase) -> Rational {
+    Rational(
+        i32::try_from(time_base.num).unwrap_or(1),
+        i32::try_from(time_base.den).unwrap_or(1).max(1),
+    )
+}
+
+/// The codec the libraries know by `family` (their name for it: `h264`, `aac`).
+pub(crate) fn id_of(family: &str) -> Option<codec::Id> {
+    decoder::find_by_name(family)
+        .map(|found| found.id())
+        .or_else(|| encoder::find_by_name(family).map(|found| found.id()))
+}
+
+/// A picture layout's name for a pixel format of the libraries: the well-known ones by this crate's names, any
+/// other by the libraries' own.
+pub(crate) fn layout_of(pixel: format::Pixel) -> String {
+    match pixel {
+        format::Pixel::YUV420P => layout::YUV420P.to_string(),
+        format::Pixel::NV12 => layout::NV12.to_string(),
+        format::Pixel::RGBA => layout::RGBA8.to_string(),
+        format::Pixel::RGB24 => layout::RGB8.to_string(),
+        format::Pixel::GRAY8 => layout::LUMA8.to_string(),
+        other => other.descriptor().map_or_else(
+            || "unknown".to_string(),
+            |described| described.name().to_string(),
+        ),
+    }
+}
+
+/// The pixel format a layout names.
+pub(crate) fn pixel_of(name: &str) -> Option<format::Pixel> {
+    Some(match name {
+        layout::YUV420P => format::Pixel::YUV420P,
+        layout::NV12 => format::Pixel::NV12,
+        layout::RGBA8 => format::Pixel::RGBA,
+        layout::RGB8 => format::Pixel::RGB24,
+        layout::LUMA8 => format::Pixel::GRAY8,
+        other => other.parse::<format::Pixel>().ok()?,
+    })
+}
+
+/// A sample format's name as a sound flow says it.
+fn sample_name(sample: format::Sample) -> &'static str {
+    match sample {
+        format::Sample::U8(_) => "u8",
+        format::Sample::I16(_) => "s16",
+        format::Sample::I32(_) => "s32",
+        format::Sample::I64(_) => "s64",
+        format::Sample::F32(_) => "f32",
+        format::Sample::F64(_) => "f64",
+        format::Sample::None => "none",
+    }
+}
+
+/// The sample format a sound flow names, planar or not.
+fn sample_of(name: Option<&str>, bytes: u32, planar: bool) -> format::Sample {
+    use format::sample::Type;
+    let kind = if planar { Type::Planar } else { Type::Packed };
+    match (name, bytes) {
+        (Some("u8"), _) | (None, 1) => format::Sample::U8(kind),
+        (Some("s32"), _) | (None, 4) => format::Sample::I32(kind),
+        (Some("f32"), _) => format::Sample::F32(kind),
+        (Some("f64"), _) => format::Sample::F64(kind),
+        (Some("s64"), _) | (None, 8) => format::Sample::I64(kind),
+        _ => format::Sample::I16(kind),
+    }
+}
+
+/// The surface kind a device of the libraries makes: `d3d11va` makes `d3d11`.
+pub fn surface_of(device: &str) -> &str {
+    match device {
+        "d3d11va" => "d3d11",
+        "d3d12va" => "d3d12",
+        "videotoolbox" => "cvpixelbuffer",
+        "mediacodec" => "ahardwarebuffer",
+        other => other,
+    }
+}
+
+fn picture_description(
+    frame: &frame::Video,
+    time_base: Rational,
+    frame_rate: Option<u32>,
+    surface: Option<&str>,
+) -> Map {
+    let layout = raw::surface_layout(frame).unwrap_or(frame.format());
+    let interlaced = frame.is_interlaced();
+    PictureDescription {
+        width: frame.width(),
+        height: frame.height(),
+        layout: layout_of(layout),
+        frame_rate,
+        interlaced: Some(interlaced),
+        surface: surface
+            .filter(|_| raw::on_device(frame))
+            .map(str::to_string),
+        time_base: Some(time_base_of(time_base)),
+        detail: Some(detail::PICTURE.to_string()),
+    }
+    .to_map()
+}
+
+fn sound_description(frame: &frame::Audio, time_base: Rational) -> Map {
+    let sample = frame.format();
+    let description = SoundDescription {
+        sample_rate: frame.rate(),
+        channels: u32::from(frame.channels()),
+        bytes: u32::try_from(sample.bytes()).unwrap_or(2),
+        planar: sample.is_planar(),
+        format: Some(sample_name(sample).to_string()),
+        time_base: Some(time_base_of(time_base)),
+    };
+    use cibucan::guatiao::ToValue;
+    description
+        .to_value()
+        .ok()
+        .and_then(|value| Map::try_from(value).ok())
+        .unwrap_or_default()
+}
+
+fn read_sound(description: &Map) -> Option<SoundDescription> {
+    use cibucan::guatiao::{FromValue, Value};
+    SoundDescription::from_value(&Value::from(description.clone())).ok()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Split: a container's bytes to its tracks' packets.
+
+/// Containers the libraries read, by the essence of their type, and the libraries' name for each to write.
+pub const CONTAINERS: [(&str, &str); 8] = [
+    ("video/mp2t", "mpegts"),
+    ("video/mp4", "mp4"),
+    ("audio/mp4", "mp4"),
+    ("video/x-matroska", "matroska"),
+    ("audio/x-matroska", "matroska"),
+    ("video/webm", "webm"),
+    ("audio/aac", "adts"),
+    ("audio/mpeg", "mp3"),
+];
+
+/// Bytes a split holds before it stops taking more.
+const SPLIT_IN: usize = 16;
+/// Packets a split holds before its reader waits.
+const SPLIT_OUT: usize = 256;
+
+struct SplitState {
+    input: VecDeque<Unit>,
+    at: usize,
+    input_ended: bool,
+    cancelled: bool,
+    outputs: Vec<(VecDeque<Unit>, Map)>,
+    queued: usize,
+    done: bool,
+    failed: Option<String>,
+}
+
+struct SplitShared {
+    state: Mutex<SplitState>,
+    changed: Condvar,
+    wake: Wake,
+}
+
+impl SplitShared {
+    fn state(&self) -> std::sync::MutexGuard<'_, SplitState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What the libraries read: the units offered, in order, waiting for more.
+struct UnitReader(Arc<SplitShared>);
+
+impl std::io::Read for UnitReader {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let mut state = self.0.state();
+        loop {
+            if state.cancelled {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            let at = state.at;
+            if let Some(front) = state.input.front() {
+                let bytes = front.bytes(0).unwrap_or(&[]);
+                let len = bytes.len();
+                let from = at.min(len);
+                let count = (len - from).min(into.len());
+                into[..count].copy_from_slice(&bytes[from..from + count]);
+                state.at = from + count;
+                if state.at >= len {
+                    state.input.pop_front();
+                    state.at = 0;
+                    drop(state);
+                    (self.0.wake)();
+                    if count == 0 {
+                        state = self.0.state();
+                        continue;
+                    }
+                }
+                return Ok(count);
+            }
+            if state.input_ended {
+                return Ok(0);
+            }
+            state = self
+                .0
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Split: one input of a container's bytes; outputs, once it has read the container's head: its main picture track
+/// first, its main sound track second, then the others in the container's order.
+pub(crate) struct Split {
+    shared: Arc<SplitShared>,
+    thread: Option<JoinHandle<()>>,
+    timing: Arc<Mutex<Timing>>,
+}
+
+impl Split {
+    pub(crate) fn start(wake: Wake) -> Result<Split, ProviderError> {
+        let shared = Arc::new(SplitShared {
+            state: Mutex::new(SplitState {
+                input: VecDeque::with_capacity(SPLIT_IN),
+                at: 0,
+                input_ended: false,
+                cancelled: false,
+                outputs: Vec::new(),
+                queued: 0,
+                done: false,
+                failed: None,
+            }),
+            changed: Condvar::new(),
+            wake,
+        });
+        let timing = Arc::new(Mutex::new(Timing::new("split")));
+        let reading = Arc::clone(&shared);
+        let timed = Arc::clone(&timing);
+        let thread = std::thread::Builder::new()
+            .name("cibucan FFmpeg split".to_string())
+            .spawn(move || {
+                let outcome = split(&reading, &timed);
+                let mut state = reading.state();
+                if let Err(why) = outcome
+                    && !state.cancelled
+                {
+                    state.failed = Some(why);
+                }
+                state.done = true;
+                drop(state);
+                (reading.wake)();
+            })
+            .map_err(|_| cibucan::error::internal("the split's thread could not be started"))?;
+        Ok(Split {
+            shared,
+            thread: Some(thread),
+            timing,
+        })
+    }
+}
+
+fn split(shared: &Arc<SplitShared>, timing: &Mutex<Timing>) -> Result<(), String> {
+    let mut options = Dictionary::new();
+    options.set("fflags", "+genpts");
+    let mut input = raw::input_from(Box::new(UnitReader(Arc::clone(shared))), options)
+        .map_err(|why| format!("the container could not be read: {why}"))?;
+    let usable = |stream: &format::stream::Stream<'_>| {
+        !stream
+            .disposition()
+            .contains(format::stream::Disposition::ATTACHED_PIC)
+    };
+    let mut order: Vec<usize> = Vec::new();
+    for kind in [media::Type::Video, media::Type::Audio] {
+        if let Some(best) = input.streams().best(kind).filter(usable) {
+            order.push(best.index());
+        }
+    }
+    for stream in input.streams() {
+        if !order.contains(&stream.index()) && usable(&stream) {
+            order.push(stream.index());
+        }
+    }
+    let mut places = alloc::vec![None; input.nb_streams() as usize];
+    // Framed AAC is handed on bare, its headers skipped, with the setup they said.
+    let mut framed = alloc::vec![false; input.nb_streams() as usize];
+    let mut outputs = Vec::new();
+    for (place, index) in order.iter().enumerate() {
+        let stream = input.stream(*index).ok_or("a stream went away")?;
+        places[*index] = Some(place);
+        framed[*index] = framed_aac(&stream.parameters());
+        outputs.push((VecDeque::new(), describe_stream(&stream)));
+    }
+    {
+        let mut state = shared.state();
+        state.outputs = outputs;
+    }
+    (shared.wake)();
+    loop {
+        let mut packet = Packet::empty();
+        let read = timing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .time(|| packet.read(&mut input));
+        match read {
+            Ok(()) => {}
+            Err(ffmpeg::Error::Eof) => return Ok(()),
+            Err(error) if again(&error) => continue,
+            Err(error) => {
+                if shared.state().cancelled {
+                    return Ok(());
+                }
+                return Err(format!("the container could not be read on: {error}"));
+            }
+        }
+        let Some(Some(place)) = places.get(packet.stream()).copied() else {
+            continue;
+        };
+        if framed[packet.stream()]
+            && let Some(header) = packet.data().and_then(adts_header)
+        {
+            raw::skip_front(&mut packet, header);
+        }
+        let Some(unit) = raw::packet_unit(&mut packet) else {
+            continue;
+        };
+        let mut state = shared.state();
+        while state.queued >= SPLIT_OUT && !state.cancelled {
+            state = shared
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.cancelled {
+            return Ok(());
+        }
+        state.outputs[place].0.push_back(unit);
+        state.queued += 1;
+        drop(state);
+        (shared.wake)();
+    }
+}
+
+/// The rates AAC numbers, by their index.
+const AAC_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+];
+
+/// Whether `parameters` are of AAC framed as ADTS (a transport stream's), which has no setup of its own.
+fn framed_aac(parameters: &codec::Parameters) -> bool {
+    parameters.id() == codec::Id::AAC && raw::setup_of(parameters).is_empty()
+}
+
+/// The setup AAC carries in MP4 and Matroska (an AudioSpecificConfig), for framed AAC: what the containers that
+/// say a codec's setup up front need, and what a decoder takes.
+fn aac_setup(parameters: &codec::Parameters) -> Vec<u8> {
+    let shape = raw::shape_of(parameters);
+    let kind = match raw::profile_of(parameters) {
+        profile @ 0..=3 => profile + 1,
+        _ => 2,
+    } as u8;
+    let rate = AAC_RATES
+        .iter()
+        .position(|rate| *rate == shape.rate)
+        .unwrap_or(3) as u8;
+    let channels = shape.channels.min(7) as u8;
+    alloc::vec![
+        (kind << 3) | (rate >> 1),
+        ((rate & 1) << 7) | (channels << 3)
+    ]
+}
+
+/// How long the ADTS header that begins `bytes` is, if one does.
+fn adts_header(bytes: &[u8]) -> Option<usize> {
+    match bytes {
+        [0xFF, second, ..] if second & 0xF6 == 0xF0 => Some(if second & 1 == 1 { 7 } else { 9 }),
+        _ => None,
+    }
+}
+
+fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
+    let parameters = stream.parameters();
+    let shape = raw::shape_of(&parameters);
+    let picture = parameters.medium() == media::Type::Video;
+    let rate = stream.avg_frame_rate();
+    let frame_rate = (picture && rate.denominator() > 0 && rate.numerator() > 0).then(|| {
+        u32::try_from(i64::from(rate.numerator()) * 1000 / i64::from(rate.denominator()))
+            .unwrap_or(0)
+    });
+    let setup = if framed_aac(&parameters) {
+        aac_setup(&parameters)
+    } else {
+        raw::setup_of(&parameters)
+    };
+    PacketDescription {
+        codec: parameters.id().name().to_string(),
+        medium: match parameters.medium() {
+            media::Type::Video => medium::PICTURE.to_string(),
+            media::Type::Audio => medium::SOUND.to_string(),
+            media::Type::Subtitle => "text".to_string(),
+            _ => "data".to_string(),
+        },
+        time_base: time_base_of(stream.time_base()),
+        setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
+        track: u32::try_from(stream.index()).ok(),
+        width: picture.then_some(shape.width),
+        height: picture.then_some(shape.height),
+        layout: None,
+        frame_rate,
+        sample_rate: (!picture && shape.rate > 0).then_some(shape.rate),
+        channels: (!picture && shape.channels > 0).then_some(shape.channels),
+        bit_rate: (shape.bit_rate > 0).then_some(shape.bit_rate),
+        language: stream.metadata().get("language").map(str::to_string),
+    }
+    .to_map()
+}
+
+impl Part for Split {
+    fn described(&mut self, _input: u32, _description: &Map) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+        let mut state = self.shared.state();
+        if let Some(why) = &state.failed {
+            return Err(cibucan::error::bad_value(why));
+        }
+        if state.input.len() >= SPLIT_IN {
+            return Ok(Some(unit));
+        }
+        state.input.push_back(unit);
+        drop(state);
+        self.shared.changed.notify_all();
+        Ok(None)
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        self.shared.state().input_ended = true;
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    fn outputs(&self) -> u32 {
+        let state = self.shared.state();
+        u32::try_from(state.outputs.len()).unwrap_or(u32::MAX)
+    }
+
+    fn take(&mut self, output: u32) -> Result<Option<Unit>, ProviderError> {
+        let mut state = self.shared.state();
+        let unit = state
+            .outputs
+            .get_mut(output as usize)
+            .and_then(|(units, _)| units.pop_front());
+        if unit.is_some() {
+            state.queued -= 1;
+            drop(state);
+            self.shared.changed.notify_all();
+            return Ok(unit);
+        }
+        if let Some(why) = &state.failed {
+            return Err(cibucan::error::bad_value(why));
+        }
+        Ok(None)
+    }
+
+    fn check(&self) -> Result<(), ProviderError> {
+        match &self.shared.state().failed {
+            Some(why) => Err(cibucan::error::bad_value(why)),
+            None => Ok(()),
+        }
+    }
+
+    fn ended(&self, output: u32) -> bool {
+        let state = self.shared.state();
+        state.done
+            && state.failed.is_none()
+            && state
+                .outputs
+                .get(output as usize)
+                .is_none_or(|(units, _)| units.is_empty())
+    }
+
+    fn describe(&self, output: u32) -> Option<Map> {
+        let state = self.shared.state();
+        state
+            .outputs
+            .get(output as usize)
+            .map(|(_, description)| description.clone())
+    }
+
+    fn timings(&self) -> Vec<Timing> {
+        alloc::vec![
+            self.timing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        ]
+    }
+}
+
+impl Drop for Split {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state();
+            state.cancelled = true;
+            state.input.clear();
+            for (units, _) in &mut state.outputs {
+                units.clear();
+            }
+        }
+        self.shared.changed.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let mut state = self.shared.state();
+        for (units, _) in &mut state.outputs {
+            units.clear();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Decode: packets to pictures or sound, in memory or on a device.
+
+enum Decoder {
+    Picture(decoder::Video),
+    Sound(decoder::Audio),
+}
+
+/// Packets kept since the last one a decoder can begin at, to give a decoder in memory if the device fails.
+const KEPT: usize = 600;
+
+/// Decode, in memory or on a device; on a device that fails it decodes on in memory from the last place a decoder
+/// can begin at, dropping what was already given.
+pub(crate) struct Decode {
+    device: Option<(Arc<raw::Device>, String)>,
+    packets: Option<PacketDescription>,
+    time_base: Rational,
+    decoder: Option<Decoder>,
+    picture: frame::Video,
+    sound: frame::Audio,
+    out: VecDeque<Unit>,
+    kept: VecDeque<Unit>,
+    given: Option<i64>,
+    fell_back: Option<String>,
+    eof: bool,
+    finished: bool,
+    description: Option<Map>,
+    timing: Timing,
+    copying: Timing,
+}
+
+impl Decode {
+    /// A decoder; on `device` (the device and the libraries' name for its kind) when given.
+    pub(crate) fn new(device: Option<(Arc<raw::Device>, String)>) -> Decode {
+        Decode {
+            device,
+            packets: None,
+            time_base: Rational(1, 1),
+            decoder: None,
+            picture: frame::Video::empty(),
+            sound: frame::Audio::empty(),
+            out: VecDeque::with_capacity(ROOM),
+            kept: VecDeque::with_capacity(64),
+            given: None,
+            fell_back: None,
+            eof: false,
+            finished: false,
+            description: None,
+            timing: Timing::new("decode"),
+            copying: Timing::new("copy"),
+        }
+    }
+
+    /// Why the device was left, when it was.
+    pub(crate) fn fell_back(&self) -> Option<&str> {
+        self.fell_back.as_deref()
+    }
+
+    fn open(&mut self, on_device: bool) -> Result<(), ProviderError> {
+        let packets = self.packets.as_ref().ok_or_else(|| {
+            cibucan::error::bad_value("a decoder was given packets it was not told of")
+        })?;
+        let id = id_of(&packets.codec).ok_or_else(|| {
+            cibucan::error::unsupported(&format!("no decoder for `{}` here", packets.codec))
+        })?;
+        let picture = packets.medium == medium::PICTURE;
+        let setup = packets.setup.as_ref().map_or(&[][..], AsRef::as_ref);
+        let parameters = raw::parameters_of(
+            id,
+            picture.then(|| (packets.width.unwrap_or(0), packets.height.unwrap_or(0))),
+            (!picture).then(|| {
+                (
+                    packets.sample_rate.unwrap_or(0),
+                    packets.channels.unwrap_or(2),
+                )
+            }),
+            setup,
+        )
+        .map_err(|why| failed("a decoder's setup", why))?;
+        let mut context =
+            codec::Context::from_parameters(parameters).map_err(|why| failed("a decoder", why))?;
+        context.set_threading(ffmpeg::threading::Config {
+            kind: ffmpeg::threading::Type::Frame,
+            count: 0,
+        });
+        let mut made = context.decoder();
+        made.set_packet_time_base(self.time_base);
+        let codec = decoder::find(id).ok_or_else(|| {
+            cibucan::error::unsupported(&format!("no decoder for `{}` here", packets.codec))
+        })?;
+        if on_device && let Some((device, _)) = &self.device {
+            let surface = device.decodes(&codec).ok_or_else(|| {
+                cibucan::error::unsupported(&format!(
+                    "the device does not decode `{}`",
+                    packets.codec
+                ))
+            })?;
+            raw::decode_on(&mut made, device, surface, 16);
+        }
+        let opened = made
+            .open_as(codec)
+            .map_err(|why| failed("the decoder did not open", why))?;
+        self.decoder = Some(if picture {
+            Decoder::Picture(opened.video().map_err(|why| failed("a decoder", why))?)
+        } else {
+            Decoder::Sound(opened.audio().map_err(|why| failed("a decoder", why))?)
+        });
+        Ok(())
+    }
+
+    /// Leaves the device: a decoder in memory, given the packets since the last place it can begin at.
+    fn fall_back(&mut self, why: &ffmpeg::Error) -> Result<(), ProviderError> {
+        if self.device.is_none() || self.fell_back.is_some() {
+            return Err(failed("decoding", why));
+        }
+        self.fell_back = Some(why.to_string());
+        self.open(false)?;
+        let kept: Vec<Unit> = self.kept.drain(..).collect();
+        for unit in kept {
+            let packet = raw::packet_of(&unit);
+            self.send(&packet)?;
+            self.drain()?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, packet: &Packet) -> Result<bool, ProviderError> {
+        let sent = match self.decoder.as_mut() {
+            Some(Decoder::Picture(decoder)) => self.timing.time(|| decoder.send_packet(packet)),
+            Some(Decoder::Sound(decoder)) => self.timing.time(|| decoder.send_packet(packet)),
+            None => return Err(cibucan::error::bad_value("the decoder is not open")),
+        };
+        match sent {
+            Ok(()) => Ok(true),
+            Err(error) if again(&error) => Ok(false),
+            Err(ffmpeg::Error::InvalidData) => Ok(true),
+            Err(error) => {
+                self.fall_back(&error)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn drain(&mut self) -> Result<(), ProviderError> {
+        while self.out.len() < ROOM && !self.finished {
+            let received = match self.decoder.as_mut() {
+                Some(Decoder::Picture(decoder)) => self
+                    .timing
+                    .time(|| decoder.receive_frame(&mut self.picture)),
+                Some(Decoder::Sound(decoder)) => {
+                    self.timing.time(|| decoder.receive_frame(&mut self.sound))
+                }
+                None => return Ok(()),
+            };
+            match received {
+                Ok(()) => {}
+                Err(error) if again(&error) => return Ok(()),
+                Err(ffmpeg::Error::Eof) => {
+                    self.finished = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.fall_back(&error)?;
+                    return Ok(());
+                }
+            }
+            let picture = matches!(self.decoder, Some(Decoder::Picture(_)));
+            let at = if picture {
+                self.picture.timestamp()
+            } else {
+                self.sound.timestamp()
+            };
+            if self.fell_back.is_some()
+                && let (Some(at), Some(given)) = (at, self.given)
+                && at <= given
+            {
+                continue;
+            }
+            self.given = at.or(self.given);
+            let unit = if picture {
+                if self.description.is_none() {
+                    let surface = self.device.as_ref().map(|(_, kind)| surface_of(kind));
+                    self.description = Some(picture_description(
+                        &self.picture,
+                        self.time_base,
+                        self.packets.as_ref().and_then(|packets| packets.frame_rate),
+                        surface,
+                    ));
+                }
+                raw::picture_unit(&mut self.picture)
+            } else {
+                if self.description.is_none() {
+                    self.description = Some(sound_description(&self.sound, self.time_base));
+                }
+                raw::sound_unit(&mut self.sound)
+            };
+            let unit = unit.ok_or_else(|| {
+                cibucan::error::unsupported(
+                    "a decoded frame does not fit a unit (more than four planes)",
+                )
+            })?;
+            self.out.push_back(unit);
+        }
+        Ok(())
+    }
+}
+
+impl Part for Decode {
+    fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
+        if self.decoder.is_some() {
+            return Ok(());
+        }
+        let packets = PacketDescription::of(description)
+            .ok_or_else(|| cibucan::error::bad_value("a decoder takes packets"))?;
+        self.time_base = rational_of(packets.time_base);
+        self.packets = Some(packets);
+        let on_device = self.device.is_some();
+        match self.open(on_device) {
+            Err(error) if on_device && cibucan::error::is_unsupported(&error) => {
+                self.fell_back = Some(error.message().to_string());
+                self.open(false)
+            }
+            other => other,
+        }
+    }
+
+    fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+        self.drain()?;
+        if self.out.len() >= ROOM {
+            return Ok(Some(unit));
+        }
+        let packet = raw::packet_of(&unit);
+        if !self.send(&packet)? {
+            self.drain()?;
+            return Ok(Some(unit));
+        }
+        if self.device.is_some() && self.fell_back.is_none() {
+            if unit.flags() & cibucan::unit::flags::BEGINS != 0 {
+                self.kept.clear();
+            }
+            if self.kept.len() < KEPT {
+                self.kept.push_back(unit);
+            }
+        }
+        self.drain()?;
+        Ok(None)
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        if self.eof {
+            return Ok(());
+        }
+        self.eof = true;
+        let sent = match self.decoder.as_mut() {
+            Some(Decoder::Picture(decoder)) => decoder.send_eof(),
+            Some(Decoder::Sound(decoder)) => decoder.send_eof(),
+            None => {
+                self.finished = true;
+                return Ok(());
+            }
+        };
+        sent.map_err(|why| failed("the decoder's end", why))?;
+        self.drain()
+    }
+
+    fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
+        if self.out.is_empty() {
+            self.drain()?;
+        }
+        Ok(self.out.pop_front())
+    }
+
+    fn ended(&self, _output: u32) -> bool {
+        self.finished && self.out.is_empty()
+    }
+
+    fn describe(&self, _output: u32) -> Option<Map> {
+        self.description.clone()
+    }
+
+    fn timings(&self) -> Vec<Timing> {
+        alloc::vec![self.timing.clone(), self.copying.clone()]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Download: pictures on a device to memory.
+
+/// Copies pictures off their device: the one copy a chain that leaves a device makes.
+pub(crate) struct Download {
+    out: VecDeque<Unit>,
+    ended: bool,
+    description: Option<Map>,
+    input: Option<PictureDescription>,
+    timing: Timing,
+}
+
+impl Download {
+    pub(crate) fn new() -> Download {
+        Download {
+            out: VecDeque::with_capacity(ROOM),
+            ended: false,
+            description: None,
+            input: None,
+            timing: Timing::new("copy"),
+        }
+    }
+}
+
+impl Part for Download {
+    fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
+        let mut picture = PictureDescription::of(description)
+            .ok_or_else(|| cibucan::error::bad_value("a copy off a device takes pictures"))?;
+        self.input = Some(picture.clone());
+        picture.surface = None;
+        self.description = Some(picture.to_map());
+        Ok(())
+    }
+
+    fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+        if self.out.len() >= ROOM {
+            return Ok(Some(unit));
+        }
+        let Some(input) = &self.input else {
+            return Err(cibucan::error::bad_value(
+                "a copy was given a picture it was not told of",
+            ));
+        };
+        if unit.buffer() != cibucan::unit::buffer::SURFACE {
+            self.out.push_back(unit);
+            return Ok(None);
+        }
+        let format = pixel_of(&input.layout).unwrap_or(format::Pixel::NV12);
+        let surface = raw::picture_of(unit, format, input.width, input.height)
+            .ok_or_else(|| cibucan::error::bad_value("not a picture of this flow"))?;
+        let mut memory = self
+            .timing
+            .time(|| raw::download(&surface))
+            .map_err(|why| failed("a picture could not leave its device", why))?;
+        let unit = raw::picture_unit(&mut memory)
+            .ok_or_else(|| cibucan::error::internal("a copied picture does not fit a unit"))?;
+        self.out.push_back(unit);
+        Ok(None)
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        self.ended = true;
+        Ok(())
+    }
+
+    fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
+        Ok(self.out.pop_front())
+    }
+
+    fn ended(&self, _output: u32) -> bool {
+        self.ended && self.out.is_empty()
+    }
+
+    fn describe(&self, _output: u32) -> Option<Map> {
+        self.description.clone()
+    }
+
+    fn timings(&self) -> Vec<Timing> {
+        alloc::vec![self.timing.clone()]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Filter: pictures or sound through a graph of the libraries' filters, made from the limits a stage holds.
+
+/// The properties a picture filter holds, as limits name them.
+pub mod picture_property {
+    /// Width in pixels.
+    pub const WIDTH: &str = "width";
+    /// Height in pixels.
+    pub const HEIGHT: &str = "height";
+    /// The layout.
+    pub const LAYOUT: &str = "layout";
+    /// Pictures a second, in thousandths.
+    pub const FRAME_RATE: &str = "frame_rate";
+    /// Whether interlaced: held `exactly false`, it deinterlaces.
+    pub const INTERLACED: &str = "interlaced";
+}
+
+/// The properties a sound filter holds.
+pub mod sound_property {
+    /// Samples a second.
+    pub const SAMPLE_RATE: &str = "sample_rate";
+    /// Channels: fewer are mixed down.
+    pub const CHANNELS: &str = "channels";
+    /// The sample format's name.
+    pub const FORMAT: &str = "format";
+}
+
+fn number(limit: &Limit) -> Option<u64> {
+    u64::from_value(&limit.value).ok()
+}
+
+/// The libraries' graph that holds a picture to `holds`, from a picture of `width` by `height`.
+pub(crate) fn picture_graph(holds: &[Limit], width: u32, height: u32) -> String {
+    use cibucan::model::compare;
+    let mut steps: Vec<String> = Vec::new();
+    fn held<'a>(holds: &'a [Limit], property: &'a str) -> impl Iterator<Item = &'a Limit> {
+        holds.iter().filter(move |limit| limit.property == property)
+    }
+    if held(holds, picture_property::INTERLACED).any(|limit| {
+        limit.compare == compare::EXACTLY && bool::from_value(&limit.value).ok() == Some(false)
+    }) {
+        let deinterlace = if filter::find("bwdif").is_some() {
+            "bwdif=mode=send_frame:deint=interlaced"
+        } else {
+            "yadif=mode=send_frame:deint=interlaced"
+        };
+        steps.push(deinterlace.to_string());
+    }
+    let (mut most_w, mut most_h, mut exact_w, mut exact_h) = (None, None, None, None);
+    for limit in held(holds, picture_property::WIDTH) {
+        match limit.compare.as_str() {
+            compare::AT_MOST => most_w = number(limit),
+            compare::EXACTLY => exact_w = number(limit),
+            _ => {}
+        }
+    }
+    for limit in held(holds, picture_property::HEIGHT) {
+        match limit.compare.as_str() {
+            compare::AT_MOST => most_h = number(limit),
+            compare::EXACTLY => exact_h = number(limit),
+            _ => {}
+        }
+    }
+    if exact_w.is_some() || exact_h.is_some() {
+        steps.push(format!(
+            "scale={}:{}",
+            exact_w.map_or_else(|| "-2".to_string(), |w| w.to_string()),
+            exact_h.map_or_else(|| "-2".to_string(), |h| h.to_string())
+        ));
+    } else if most_w.is_some_and(|w| u64::from(width) > w)
+        || most_h.is_some_and(|h| u64::from(height) > h)
+    {
+        steps.push(format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+            most_w.unwrap_or(u64::from(width)),
+            most_h.unwrap_or(u64::from(height))
+        ));
+    }
+    for limit in held(holds, picture_property::FRAME_RATE) {
+        if let Some(milli) = number(limit)
+            && (limit.compare == compare::EXACTLY || limit.compare == compare::AT_MOST)
+        {
+            steps.push(format!("fps={milli}/1000"));
+        }
+    }
+    for limit in held(holds, picture_property::LAYOUT) {
+        if limit.compare == compare::EXACTLY
+            && let Some(pixel) = String::from_value(&limit.value)
+                .ok()
+                .as_deref()
+                .and_then(pixel_of)
+            && let Some(described) = pixel.descriptor()
+        {
+            steps.push(format!("format={}", described.name()));
+        }
+    }
+    if steps.is_empty() {
+        "null".to_string()
+    } else {
+        steps.join(",")
+    }
+}
+
+/// The graph that holds sound to `holds`.
+pub(crate) fn sound_graph(holds: &[Limit]) -> String {
+    let mut resample = Vec::new();
+    let mut format = Vec::new();
+    for limit in holds {
+        match limit.property.as_str() {
+            sound_property::SAMPLE_RATE => {
+                if let Some(rate) = number(limit) {
+                    resample.push(format!("aresample={rate}"));
+                }
+            }
+            sound_property::CHANNELS => {
+                if let Some(channels) = number(limit) {
+                    let layout = match channels {
+                        1 => "mono",
+                        2 => "stereo",
+                        6 => "5.1",
+                        8 => "7.1",
+                        _ => "stereo",
+                    };
+                    format.push(format!("channel_layouts={layout}"));
+                }
+            }
+            sound_property::FORMAT => {
+                if let Ok(name) = String::from_value(&limit.value) {
+                    let name = name.as_str();
+                    let sample = sample_of(Some(name), 0, false);
+                    format.push(format!("sample_fmts={}", sample.name()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut steps = resample;
+    if !format.is_empty() {
+        steps.push(format!("aformat={}", format.join(":")));
+    }
+    if steps.is_empty() {
+        "anull".to_string()
+    } else {
+        steps.join(",")
+    }
+}
+
+/// Pictures or sound through a graph of filters.
+pub(crate) struct Filter {
+    picture: bool,
+    holds: Vec<Limit>,
+    input: Option<Map>,
+    graph: Option<filter::Graph>,
+    out: VecDeque<Unit>,
+    picture_frame: frame::Video,
+    sound_frame: frame::Audio,
+    finished: bool,
+    flushed: bool,
+    description: Option<Map>,
+    timing: Timing,
+    copying: Timing,
+}
+
+impl Filter {
+    pub(crate) fn new(picture: bool, holds: Vec<Limit>) -> Filter {
+        Filter {
+            picture,
+            holds,
+            input: None,
+            graph: None,
+            out: VecDeque::with_capacity(ROOM),
+            picture_frame: frame::Video::empty(),
+            sound_frame: frame::Audio::empty(),
+            finished: false,
+            flushed: false,
+            description: None,
+            timing: Timing::new("filter"),
+            copying: Timing::new("copy"),
+        }
+    }
+
+    fn graph_for_picture(
+        &self,
+        frame: &frame::Video,
+        time_base: Rational,
+    ) -> Result<filter::Graph, ffmpeg::Error> {
+        let spec = picture_graph(&self.holds, frame.width(), frame.height());
+        let args = format!(
+            "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect=1/1",
+            frame.width(),
+            frame.height(),
+            ffmpeg::ffi::AVPixelFormat::from(frame.format()) as i32,
+            time_base.numerator(),
+            time_base.denominator().max(1)
+        );
+        graph_of("buffer", &args, "buffersink", &spec)
+    }
+
+    fn graph_for_sound(
+        &self,
+        frame: &frame::Audio,
+        time_base: Rational,
+    ) -> Result<filter::Graph, ffmpeg::Error> {
+        let spec = sound_graph(&self.holds);
+        let args = format!(
+            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}c",
+            time_base.numerator(),
+            time_base.denominator().max(1),
+            frame.rate(),
+            frame.format().name(),
+            frame.channels()
+        );
+        graph_of("abuffer", &args, "abuffersink", &spec)
+    }
+
+    fn time_base(&self) -> Rational {
+        let read = self.input.as_ref().and_then(|input| {
+            if self.picture {
+                PictureDescription::of(input).and_then(|picture| picture.time_base)
+            } else {
+                read_sound(input).and_then(|sound| sound.time_base)
+            }
+        });
+        read.map_or(Rational(1, 1_000_000), rational_of)
+    }
+
+    fn drain(&mut self) -> Result<(), ProviderError> {
+        let Some(graph) = self.graph.as_mut() else {
+            return Ok(());
+        };
+        while self.out.len() < ROOM && !self.finished {
+            let Some(mut sink) = graph.get("out") else {
+                return Err(cibucan::error::internal("the filters have no way out"));
+            };
+            let got = if self.picture {
+                self.timing
+                    .time(|| sink.sink().frame(&mut self.picture_frame))
+            } else {
+                self.timing
+                    .time(|| sink.sink().frame(&mut self.sound_frame))
+            };
+            match got {
+                Ok(()) => {}
+                Err(error) if again(&error) => return Ok(()),
+                Err(ffmpeg::Error::Eof) => {
+                    self.finished = true;
+                    return Ok(());
+                }
+                Err(error) => return Err(failed("filtering", error)),
+            }
+            let time_base = sink.sink().time_base();
+            let unit = if self.picture {
+                if self.description.is_none() {
+                    let rate = self
+                        .input
+                        .as_ref()
+                        .and_then(PictureDescription::of)
+                        .and_then(|picture| picture.frame_rate);
+                    let held_rate = self
+                        .holds
+                        .iter()
+                        .find(|limit| limit.property == picture_property::FRAME_RATE)
+                        .and_then(number)
+                        .and_then(|rate| u32::try_from(rate).ok());
+                    self.description = Some(picture_description(
+                        &self.picture_frame,
+                        time_base,
+                        held_rate.or(rate),
+                        None,
+                    ));
+                }
+                raw::picture_unit(&mut self.picture_frame)
+            } else {
+                if self.description.is_none() {
+                    self.description = Some(sound_description(&self.sound_frame, time_base));
+                }
+                raw::sound_unit(&mut self.sound_frame)
+            };
+            let unit = unit
+                .ok_or_else(|| cibucan::error::internal("a filtered frame does not fit a unit"))?;
+            self.out.push_back(unit);
+        }
+        Ok(())
+    }
+}
+
+fn graph_of(
+    source: &str,
+    args: &str,
+    sink: &str,
+    spec: &str,
+) -> Result<filter::Graph, ffmpeg::Error> {
+    let found = |name: &str| filter::find(name).ok_or(ffmpeg::Error::FilterNotFound);
+    let mut graph = filter::Graph::new();
+    graph.add(&found(source)?, "in", args)?;
+    graph.add(&found(sink)?, "out", "")?;
+    graph.output("in", 0)?.input("out", 0)?.parse(spec)?;
+    graph.validate()?;
+    Ok(graph)
+}
+
+impl Part for Filter {
+    fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
+        self.input = Some(description.clone());
+        Ok(())
+    }
+
+    fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+        self.drain()?;
+        if self.out.len() >= ROOM {
+            return Ok(Some(unit));
+        }
+        let Some(input) = self.input.clone() else {
+            return Err(cibucan::error::bad_value(
+                "a filter was given a unit it was not told of",
+            ));
+        };
+        let time_base = self.time_base();
+        if self.picture {
+            let picture = PictureDescription::of(&input)
+                .ok_or_else(|| cibucan::error::bad_value("a picture filter takes pictures"))?;
+            let format = pixel_of(&picture.layout).unwrap_or(format::Pixel::YUV420P);
+            let mut frame = raw::picture_of(unit, format, picture.width, picture.height)
+                .ok_or_else(|| cibucan::error::bad_value("not a picture of this flow"))?;
+            if raw::on_device(&frame) {
+                frame = self
+                    .copying
+                    .time(|| raw::download(&frame))
+                    .map_err(|why| failed("a picture could not leave its device", why))?;
+            }
+            if self.graph.is_none() {
+                self.graph = Some(
+                    self.graph_for_picture(&frame, time_base)
+                        .map_err(|why| failed("the filters could not be made", why))?,
+                );
+            }
+            let graph = self
+                .graph
+                .as_mut()
+                .ok_or_else(|| cibucan::error::internal("no filters"))?;
+            let mut source = graph
+                .get("in")
+                .ok_or_else(|| cibucan::error::internal("the filters have no way in"))?;
+            self.timing
+                .time(|| source.source().add(&frame))
+                .map_err(|why| failed("filtering", why))?;
+        } else {
+            let sound = read_sound(&input)
+                .ok_or_else(|| cibucan::error::bad_value("a sound filter takes sound"))?;
+            let sample = sample_of(sound.format.as_deref(), sound.bytes, sound.planar);
+            let frames = unit.parts().first().map_or(0, |part| part.len) as usize
+                / (sound.bytes.max(1) as usize
+                    * if sound.planar {
+                        1
+                    } else {
+                        sound.channels.max(1) as usize
+                    });
+            let frame = raw::sound_of(unit, sample, sound.channels, sound.sample_rate, frames)
+                .ok_or_else(|| cibucan::error::bad_value("not sound of this flow"))?;
+            if self.graph.is_none() {
+                self.graph = Some(
+                    self.graph_for_sound(&frame, time_base)
+                        .map_err(|why| failed("the filters could not be made", why))?,
+                );
+            }
+            let graph = self
+                .graph
+                .as_mut()
+                .ok_or_else(|| cibucan::error::internal("no filters"))?;
+            let mut source = graph
+                .get("in")
+                .ok_or_else(|| cibucan::error::internal("the filters have no way in"))?;
+            self.timing
+                .time(|| source.source().add(&frame))
+                .map_err(|why| failed("filtering", why))?;
+        }
+        self.drain()?;
+        Ok(None)
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        if self.flushed {
+            return Ok(());
+        }
+        self.flushed = true;
+        match self.graph.as_mut() {
+            Some(graph) => {
+                if let Some(mut source) = graph.get("in") {
+                    source
+                        .source()
+                        .flush()
+                        .map_err(|why| failed("the filters' end", why))?;
+                }
+                self.drain()
+            }
+            None => {
+                self.finished = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
+        if self.out.is_empty() {
+            self.drain()?;
+        }
+        Ok(self.out.pop_front())
+    }
+
+    fn ended(&self, _output: u32) -> bool {
+        self.finished && self.out.is_empty()
+    }
+
+    fn describe(&self, _output: u32) -> Option<Map> {
+        self.description.clone()
+    }
+
+    fn timings(&self) -> Vec<Timing> {
+        alloc::vec![self.timing.clone(), self.copying.clone()]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Encode: pictures or sound to packets.
+
+/// What an encoder is asked.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Asked {
+    /// Bits a second.
+    pub bit_rate: Option<u64>,
+    /// Say the codec's setup once, in the description, rather than in the stream: what MP4 and Matroska want.
+    pub global_header: bool,
+    /// Milliseconds between places a decoder can begin at.
+    pub keyframe_ms: u32,
+}
+
+enum Encoder {
+    Picture(encoder::video::Encoder),
+    Sound(encoder::audio::Encoder),
+}
+
+/// Encode with one of the libraries' encoders, by its name.
+pub(crate) struct Encode {
+    name: String,
+    picture: bool,
+    asked: Asked,
+    input: Option<Map>,
+    encoder: Option<Encoder>,
+    /// Pictures in a format the encoder does not take, or sound in blocks it does not take, go through this first.
+    convert: Option<filter::Graph>,
+    converted_picture: frame::Video,
+    converted_sound: frame::Audio,
+    packet: Packet,
+    out: VecDeque<Unit>,
+    time_base: Rational,
+    eof: bool,
+    finished: bool,
+    description: Option<Map>,
+    /// The description waits for the first packet: the setup was asked for once, up front, and the encoder did not
+    /// say it when it opened (the system's encoders say it with their first output).
+    setup_later: bool,
+    timing: Timing,
+    converting: Timing,
+}
+
+/// The parameter sets (H.264's, or HEVC's) that begin `packet`, each after a start code: a setup the containers
+/// take in that form too.
+fn parameter_sets(packet: &[u8], hevc: bool) -> Vec<u8> {
+    let mut sets = Vec::new();
+    let starts: Vec<usize> = (0..packet.len().saturating_sub(3))
+        .filter(|&i| packet[i] == 0 && packet[i + 1] == 0 && packet[i + 2] == 1)
+        .collect();
+    for (n, &start) in starts.iter().enumerate() {
+        let body = start + 3;
+        let end = starts.get(n + 1).map_or(packet.len(), |&next| {
+            if next > 0 && packet[next - 1] == 0 {
+                next - 1
+            } else {
+                next
+            }
+        });
+        if body >= end {
+            continue;
+        }
+        let kind = if hevc {
+            (packet[body] >> 1) & 0x3F
+        } else {
+            packet[body] & 0x1F
+        };
+        let wanted = if hevc {
+            (32..=34).contains(&kind)
+        } else {
+            kind == 7 || kind == 8
+        };
+        if wanted {
+            sets.extend_from_slice(&[0, 0, 0, 1]);
+            sets.extend_from_slice(&packet[body..end]);
+        }
+    }
+    sets
+}
+
+impl Encode {
+    pub(crate) fn new(name: &str, picture: bool, asked: Asked) -> Encode {
+        Encode {
+            name: name.to_string(),
+            picture,
+            asked,
+            input: None,
+            encoder: None,
+            convert: None,
+            converted_picture: frame::Video::empty(),
+            converted_sound: frame::Audio::empty(),
+            packet: Packet::empty(),
+            out: VecDeque::with_capacity(ROOM),
+            time_base: Rational(1, 1),
+            eof: false,
+            finished: false,
+            description: None,
+            setup_later: false,
+            timing: Timing::new("encode"),
+            converting: Timing::new("copy"),
+        }
+    }
+
+    fn open_picture(&mut self, frame: &frame::Video) -> Result<(), ProviderError> {
+        let codec = encoder::find_by_name(&self.name).ok_or_else(|| {
+            cibucan::error::unsupported(&format!("no encoder `{}` here", self.name))
+        })?;
+        let picture = self
+            .input
+            .as_ref()
+            .and_then(PictureDescription::of)
+            .unwrap_or_default();
+        let mut made = codec::Context::new_with_codec(codec)
+            .encoder()
+            .video()
+            .map_err(|why| failed("an encoder", why))?;
+        made.set_width(frame.width());
+        made.set_height(frame.height());
+        let on_device = raw::on_device(frame);
+        let takes: Vec<format::Pixel> = codec
+            .video()
+            .ok()
+            .and_then(|video| video.formats().map(Iterator::collect))
+            .unwrap_or_default();
+        // The system's encoders name planar formats they do not take from memory: NV12 is what they do.
+        let system = self.name.ends_with("_mf");
+        let format = if on_device {
+            raw::encode_from_surfaces(&mut made, frame);
+            frame.format()
+        } else if (takes.is_empty() || takes.contains(&frame.format()))
+            && !(system && frame.format() != format::Pixel::NV12)
+        {
+            frame.format()
+        } else {
+            let wanted = if system {
+                format::Pixel::NV12
+            } else if takes.contains(&format::Pixel::YUV420P) {
+                format::Pixel::YUV420P
+            } else {
+                takes[0]
+            };
+            let args = format!(
+                "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect=1/1",
+                frame.width(),
+                frame.height(),
+                ffmpeg::ffi::AVPixelFormat::from(frame.format()) as i32,
+                self.time_base.numerator(),
+                self.time_base.denominator().max(1)
+            );
+            let spec = format!(
+                "format={}",
+                wanted
+                    .descriptor()
+                    .map_or("yuv420p", |described| described.name())
+            );
+            self.convert = Some(
+                graph_of("buffer", &args, "buffersink", &spec)
+                    .map_err(|why| failed("a conversion for the encoder", why))?,
+            );
+            wanted
+        };
+        if !on_device {
+            made.set_format(format);
+        }
+        made.set_time_base(self.time_base);
+        let rate = picture.frame_rate.unwrap_or(30_000);
+        made.set_frame_rate(Some(Rational(i32::try_from(rate).unwrap_or(30_000), 1000)));
+        let keyframe_ms = if self.asked.keyframe_ms == 0 {
+            2000
+        } else {
+            self.asked.keyframe_ms
+        };
+        made.set_gop(
+            u32::try_from(u64::from(rate) * u64::from(keyframe_ms) / 1_000_000)
+                .unwrap_or(60)
+                .max(1),
+        );
+        let bit_rate = self.asked.bit_rate.unwrap_or_else(|| {
+            u64::from(frame.width()) * u64::from(frame.height()) * u64::from(rate) / 1000 / 10
+        });
+        made.set_bit_rate(usize::try_from(bit_rate).unwrap_or(usize::MAX));
+        if self.asked.global_header {
+            made.set_flags(codec::flag::Flags::GLOBAL_HEADER);
+        }
+        let mut options = Dictionary::new();
+        // As many threads as the encoder makes good use of, as the `ffmpeg` program asks.
+        options.set("threads", "auto");
+        match self.name.as_str() {
+            "libx264" | "libx265" => options.set("preset", "veryfast"),
+            "libsvtav1" => options.set("preset", "10"),
+            "libopenh264" => options.set("allow_skip_frames", "0"),
+            "h264_mf" | "hevc_mf" | "av1_mf" => {
+                options.set("rate_control", "cbr");
+                options.set("hw_encoding", "1");
+            }
+            _ => {}
+        }
+        let opened = made
+            .open_with(options)
+            .map_err(|why| failed(&format!("`{}` did not open", self.name), why))?;
+        let parameters = codec::Parameters::from(&opened);
+        let setup = raw::setup_of(&parameters);
+        self.setup_later = self.asked.global_header && setup.is_empty();
+        self.description = Some(
+            PacketDescription {
+                codec: codec.id().name().to_string(),
+                medium: medium::PICTURE.to_string(),
+                time_base: time_base_of(self.time_base),
+                setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
+                width: Some(frame.width()),
+                height: Some(frame.height()),
+                frame_rate: Some(rate),
+                bit_rate: Some(bit_rate),
+                ..PacketDescription::default()
+            }
+            .to_map(),
+        );
+        self.encoder = Some(Encoder::Picture(opened));
+        Ok(())
+    }
+
+    fn open_sound(&mut self, frame: &frame::Audio) -> Result<(), ProviderError> {
+        let codec = encoder::find_by_name(&self.name).ok_or_else(|| {
+            cibucan::error::unsupported(&format!("no encoder `{}` here", self.name))
+        })?;
+        let mut made = codec::Context::new_with_codec(codec)
+            .encoder()
+            .audio()
+            .map_err(|why| failed("an encoder", why))?;
+        let takes: Vec<format::Sample> = codec
+            .audio()
+            .ok()
+            .and_then(|audio| audio.formats().map(Iterator::collect))
+            .unwrap_or_default();
+        let sample = if takes.is_empty() || takes.contains(&frame.format()) {
+            frame.format()
+        } else {
+            takes[0]
+        };
+        made.set_rate(i32::try_from(frame.rate()).unwrap_or(48_000));
+        made.set_channel_layout(ffmpeg::ChannelLayout::default(i32::from(frame.channels())));
+        made.set_format(sample);
+        made.set_time_base(Rational(1, i32::try_from(frame.rate()).unwrap_or(48_000)));
+        made.set_bit_rate(
+            usize::try_from(self.asked.bit_rate.unwrap_or(160_000)).unwrap_or(160_000),
+        );
+        if self.asked.global_header {
+            made.set_flags(codec::flag::Flags::GLOBAL_HEADER);
+        }
+        let opened = made
+            .open_with(Dictionary::new())
+            .map_err(|why| failed(&format!("`{}` did not open", self.name), why))?;
+        self.time_base = Rational(1, i32::try_from(frame.rate()).unwrap_or(48_000));
+        let args = format!(
+            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}c",
+            1,
+            frame.rate(),
+            frame.rate(),
+            frame.format().name(),
+            frame.channels()
+        );
+        let spec = format!("aformat=sample_fmts={}", sample.name());
+        let mut graph = graph_of("abuffer", &args, "abuffersink", &spec)
+            .map_err(|why| failed("a conversion for the encoder", why))?;
+        if opened.frame_size() > 0
+            && let Some(mut sink) = graph.get("out")
+        {
+            sink.sink().set_frame_size(opened.frame_size());
+        }
+        self.convert = Some(graph);
+        let parameters = codec::Parameters::from(&opened);
+        let setup = raw::setup_of(&parameters);
+        self.description = Some(
+            PacketDescription {
+                codec: codec.id().name().to_string(),
+                medium: medium::SOUND.to_string(),
+                time_base: time_base_of(self.time_base),
+                setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
+                sample_rate: Some(frame.rate()),
+                channels: Some(u32::from(frame.channels())),
+                bit_rate: self.asked.bit_rate.or(Some(160_000)),
+                ..PacketDescription::default()
+            }
+            .to_map(),
+        );
+        self.encoder = Some(Encoder::Sound(opened));
+        Ok(())
+    }
+
+    /// Sends what the conversion has, or `frame` itself, to the encoder. Answers whether it was taken.
+    fn send_picture(&mut self, frame: &frame::Video) -> Result<bool, ProviderError> {
+        let Some(Encoder::Picture(encoder)) = self.encoder.as_mut() else {
+            return Err(cibucan::error::internal("no encoder"));
+        };
+        if let Some(graph) = self.convert.as_mut() {
+            let mut source = graph
+                .get("in")
+                .ok_or_else(|| cibucan::error::internal("no way in"))?;
+            self.converting
+                .time(|| source.source().add(frame))
+                .map_err(|why| failed("converting", why))?;
+            let mut sink = graph
+                .get("out")
+                .ok_or_else(|| cibucan::error::internal("no way out"))?;
+            while self
+                .converting
+                .time(|| sink.sink().frame(&mut self.converted_picture))
+                .is_ok()
+            {
+                let sent = self
+                    .timing
+                    .time(|| encoder.send_frame(&self.converted_picture));
+                match sent {
+                    Ok(()) => {}
+                    Err(error) => return Err(failed("encoding", error)),
+                }
+            }
+            return Ok(true);
+        }
+        match self.timing.time(|| encoder.send_frame(frame)) {
+            Ok(()) => Ok(true),
+            Err(error) if again(&error) => Ok(false),
+            Err(error) => Err(failed("encoding", error)),
+        }
+    }
+
+    fn send_sound(&mut self, frame: Option<&frame::Audio>) -> Result<(), ProviderError> {
+        let Some(Encoder::Sound(encoder)) = self.encoder.as_mut() else {
+            return Err(cibucan::error::internal("no encoder"));
+        };
+        let graph = self
+            .convert
+            .as_mut()
+            .ok_or_else(|| cibucan::error::internal("no conversion"))?;
+        let mut source = graph
+            .get("in")
+            .ok_or_else(|| cibucan::error::internal("no way in"))?;
+        match frame {
+            Some(frame) => source.source().add(frame),
+            None => source.source().flush(),
+        }
+        .map_err(|why| failed("converting", why))?;
+        let mut sink = graph
+            .get("out")
+            .ok_or_else(|| cibucan::error::internal("no way out"))?;
+        while sink.sink().frame(&mut self.converted_sound).is_ok() {
+            self.timing
+                .time(|| encoder.send_frame(&self.converted_sound))
+                .map_err(|why| failed("encoding", why))?;
+            loop {
+                match encoder.receive_packet(&mut self.packet) {
+                    Ok(()) => {
+                        let unit = raw::packet_unit(&mut self.packet).ok_or_else(|| {
+                            cibucan::error::internal("a packet does not fit a unit")
+                        })?;
+                        self.out.push_back(unit);
+                    }
+                    Err(ffmpeg::Error::Eof) => break,
+                    Err(error) if again(&error) => break,
+                    Err(error) => return Err(failed("encoding", error)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<(), ProviderError> {
+        while self.out.len() < ROOM * 4 && !self.finished {
+            let received = match self.encoder.as_mut() {
+                Some(Encoder::Picture(encoder)) => self
+                    .timing
+                    .time(|| encoder.receive_packet(&mut self.packet)),
+                Some(Encoder::Sound(encoder)) => self
+                    .timing
+                    .time(|| encoder.receive_packet(&mut self.packet)),
+                None => return Ok(()),
+            };
+            match received {
+                Ok(()) => {}
+                Err(error) if again(&error) => return Ok(()),
+                Err(ffmpeg::Error::Eof) => {
+                    self.finished = true;
+                    return Ok(());
+                }
+                Err(error) => return Err(failed("encoding", error)),
+            }
+            if self.setup_later {
+                self.setup_from_first_packet();
+            }
+            let unit = raw::packet_unit(&mut self.packet)
+                .ok_or_else(|| cibucan::error::internal("a packet does not fit a unit"))?;
+            self.out.push_back(unit);
+        }
+        Ok(())
+    }
+
+    /// Completes the description with the setup the encoder says now, else the one its first packet begins with.
+    fn setup_from_first_packet(&mut self) {
+        self.setup_later = false;
+        let Some(Encoder::Picture(encoder)) = self.encoder.as_ref() else {
+            return;
+        };
+        let mut setup = raw::setup_of(&codec::Parameters::from(encoder));
+        let Some(mut described) = self.description.as_ref().and_then(PacketDescription::of) else {
+            return;
+        };
+        if setup.is_empty() {
+            let hevc = described.codec == "hevc";
+            setup = parameter_sets(self.packet.data().unwrap_or(&[]), hevc);
+        }
+        if !setup.is_empty() {
+            described.setup = Some(Bytes::from(setup));
+            self.description = Some(described.to_map());
+        }
+    }
+}
+
+impl Part for Encode {
+    fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
+        let time_base = if self.picture {
+            PictureDescription::of(description).and_then(|picture| picture.time_base)
+        } else {
+            read_sound(description).and_then(|sound| sound.time_base)
+        };
+        self.time_base = time_base.map_or(Rational(1, 90_000), rational_of);
+        self.input = Some(description.clone());
+        Ok(())
+    }
+
+    fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+        self.drain()?;
+        if self.out.len() >= ROOM * 4 {
+            return Ok(Some(unit));
+        }
+        let Some(input) = self.input.clone() else {
+            return Err(cibucan::error::bad_value(
+                "an encoder was given a unit it was not told of",
+            ));
+        };
+        if self.picture {
+            let picture = PictureDescription::of(&input)
+                .ok_or_else(|| cibucan::error::bad_value("a picture encoder takes pictures"))?;
+            let format = pixel_of(&picture.layout).unwrap_or(format::Pixel::YUV420P);
+            let mut frame = raw::picture_of(unit, format, picture.width, picture.height)
+                .ok_or_else(|| cibucan::error::bad_value("not a picture of this flow"))?;
+            // What the decoder said of a picture is not what an encoder is to make of it.
+            frame.set_kind(ffmpeg::picture::Type::None);
+            if self.encoder.is_none() {
+                self.open_picture(&frame)?;
+            }
+            if !self.send_picture(&frame)? {
+                self.drain()?;
+                if !self.send_picture(&frame)? {
+                    return Err(cibucan::error::internal(
+                        "the encoder took nothing after giving",
+                    ));
+                }
+            }
+        } else {
+            let sound = read_sound(&input)
+                .ok_or_else(|| cibucan::error::bad_value("a sound encoder takes sound"))?;
+            let sample = sample_of(sound.format.as_deref(), sound.bytes, sound.planar);
+            let frames = unit.parts().first().map_or(0, |part| part.len) as usize
+                / (sound.bytes.max(1) as usize
+                    * if sound.planar {
+                        1
+                    } else {
+                        sound.channels.max(1) as usize
+                    });
+            let frame = raw::sound_of(unit, sample, sound.channels, sound.sample_rate, frames)
+                .ok_or_else(|| cibucan::error::bad_value("not sound of this flow"))?;
+            if self.encoder.is_none() {
+                self.open_sound(&frame)?;
+            }
+            self.send_sound(Some(&frame))?;
+        }
+        self.drain()?;
+        Ok(None)
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        if self.eof {
+            return Ok(());
+        }
+        self.eof = true;
+        if self.encoder.is_none() {
+            self.finished = true;
+            return Ok(());
+        }
+        if !self.picture {
+            self.send_sound(None)?;
+        } else if let Some(graph) = self.convert.as_mut() {
+            if let Some(mut source) = graph.get("in") {
+                let _ = source.source().flush();
+            }
+            if let (Some(mut sink), Some(Encoder::Picture(encoder))) =
+                (graph.get("out"), self.encoder.as_mut())
+            {
+                while sink.sink().frame(&mut self.converted_picture).is_ok() {
+                    encoder
+                        .send_frame(&self.converted_picture)
+                        .map_err(|why| failed("encoding", why))?;
+                }
+            }
+        }
+        match self.encoder.as_mut() {
+            Some(Encoder::Picture(encoder)) => encoder.send_eof(),
+            Some(Encoder::Sound(encoder)) => encoder.send_eof(),
+            None => Ok(()),
+        }
+        .map_err(|why| failed("the encoder's end", why))?;
+        self.drain()
+    }
+
+    fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
+        if self.out.is_empty() {
+            self.drain()?;
+        }
+        Ok(self.out.pop_front())
+    }
+
+    fn ended(&self, _output: u32) -> bool {
+        self.finished && self.out.is_empty()
+    }
+
+    fn describe(&self, _output: u32) -> Option<Map> {
+        if self.setup_later {
+            return None;
+        }
+        self.description.clone()
+    }
+
+    fn timings(&self) -> Vec<Timing> {
+        alloc::vec![self.timing.clone(), self.converting.clone()]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Join: tracks' packets into a container's bytes.
+
+/// The bytes of one unit a join writes.
+const CHUNK: usize = 256 * 1024;
+/// Chunks a join holds before it stops taking packets.
+const CHUNKS: usize = 16;
+
+struct Chunks {
+    ready: VecDeque<Unit>,
+    filling: Option<Unit>,
+    pool: Pool,
+}
+
+struct ChunkWriter(Arc<Mutex<Chunks>>, Wake);
+
+impl std::io::Write for ChunkWriter {
+    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+        let whole = bytes.len();
+        let mut chunks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while !bytes.is_empty() {
+            if chunks.filling.is_none() {
+                let unit = chunks
+                    .pool
+                    .take()
+                    .unwrap_or_else(|| unit_of_vec(alloc::vec![0; CHUNK]));
+                let mut unit = unit;
+                unit.set_len(0, 0);
+                chunks.filling = Some(unit);
+            }
+            let Some(unit) = chunks.filling.as_mut() else {
+                break;
+            };
+            let used = unit.bytes(0).map_or(0, <[u8]>::len);
+            let room = unit.bytes_mut(0).map_or(0, |bytes| bytes.len()) - used;
+            let count = room.min(bytes.len());
+            if let Some(into) = unit.bytes_mut(0) {
+                into[used..used + count].copy_from_slice(&bytes[..count]);
+            }
+            unit.set_len(0, (used + count) as u64);
+            bytes = &bytes[count..];
+            if used + count == CHUNK
+                && let Some(full) = chunks.filling.take()
+            {
+                chunks.ready.push_back(full);
+            }
+        }
+        drop(chunks);
+        (self.1)();
+        Ok(whole)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut chunks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(unit) = chunks.filling.take()
+            && unit.bytes(0).is_some_and(|bytes| !bytes.is_empty())
+        {
+            chunks.ready.push_back(unit);
+        }
+        drop(chunks);
+        (self.1)();
+        Ok(())
+    }
+}
+
+/// Join: packets of one or several tracks into one container's bytes.
+pub(crate) struct Join {
+    container: String,
+    essence: String,
+    inputs: Vec<Option<PacketDescription>>,
+    input_bases: Vec<Rational>,
+    stream_bases: Vec<Rational>,
+    ended: Vec<bool>,
+    output: Option<raw::IoOutput>,
+    begun: bool,
+    waiting: VecDeque<(u32, Unit)>,
+    chunks: Arc<Mutex<Chunks>>,
+    wake: Wake,
+    finished: bool,
+    timing: Timing,
+}
+
+impl Join {
+    /// A join into the container of type `essence`, of `inputs` tracks.
+    pub(crate) fn new(essence: &str, inputs: u32, wake: Wake) -> Result<Join, ProviderError> {
+        let container = CONTAINERS
+            .iter()
+            .find(|(named, _)| *named == essence)
+            .map(|(_, container)| (*container).to_string())
+            .ok_or_else(|| {
+                cibucan::error::unsupported(&format!("no container `{essence}` here"))
+            })?;
+        Ok(Join {
+            container,
+            essence: essence.to_string(),
+            inputs: alloc::vec![None; inputs as usize],
+            input_bases: alloc::vec![Rational(1, 90_000); inputs as usize],
+            stream_bases: alloc::vec![Rational(1, 90_000); inputs as usize],
+            ended: alloc::vec![false; inputs as usize],
+            output: None,
+            begun: false,
+            waiting: VecDeque::new(),
+            chunks: Arc::new(Mutex::new(Chunks {
+                ready: VecDeque::with_capacity(CHUNKS * 2),
+                filling: None,
+                pool: Pool::new(CHUNKS + 4, CHUNK),
+            })),
+            wake,
+            finished: false,
+            timing: Timing::new("join"),
+        })
+    }
+
+    fn begin(&mut self) -> Result<(), ProviderError> {
+        let writer = ChunkWriter(Arc::clone(&self.chunks), Arc::clone(&self.wake));
+        let mut output = raw::output_to(Box::new(writer), &self.container)
+            .map_err(|why| failed("the container could not be made", why))?;
+        for (at, described) in self.inputs.iter().enumerate() {
+            let Some(described) = described else {
+                continue;
+            };
+            let id = id_of(&described.codec).ok_or_else(|| {
+                cibucan::error::unsupported(&format!("no codec `{}` here", described.codec))
+            })?;
+            let picture = described.medium == medium::PICTURE;
+            let parameters = raw::parameters_of(
+                id,
+                picture.then(|| (described.width.unwrap_or(0), described.height.unwrap_or(0))),
+                (!picture).then(|| {
+                    (
+                        described.sample_rate.unwrap_or(48_000),
+                        described.channels.unwrap_or(2),
+                    )
+                }),
+                described.setup.as_ref().map_or(&[][..], AsRef::as_ref),
+            )
+            .map_err(|why| failed("a track's setup", why))?;
+            let mut stream = output
+                .add_stream(encoder::find(codec::Id::None))
+                .map_err(|why| failed("a track could not be added", why))?;
+            stream.set_parameters(parameters);
+            stream.set_time_base(self.input_bases[at]);
+            if let Some(language) = &described.language {
+                let mut metadata = Dictionary::new();
+                metadata.set("language", language);
+                stream.set_metadata(metadata);
+            }
+            raw::forget_tag(&mut stream);
+        }
+        let mut options = Dictionary::new();
+        if self.container == "mp4" {
+            options.set("movflags", "frag_keyframe+empty_moov+default_base_moof");
+        }
+        output
+            .write_header_with(options)
+            .map_err(|why| failed("the container's head could not be written", why))?;
+        let mut number = 0;
+        for (at, described) in self.inputs.iter().enumerate() {
+            if described.is_some() {
+                if let Some(stream) = output.stream(number) {
+                    self.stream_bases[at] = stream.time_base();
+                }
+                number += 1;
+            }
+        }
+        self.output = Some(output);
+        self.begun = true;
+        let waiting: Vec<(u32, Unit)> = self.waiting.drain(..).collect();
+        for (input, unit) in waiting {
+            self.write(input, &unit)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, input: u32, unit: &Unit) -> Result<(), ProviderError> {
+        let at = input as usize;
+        let number = self.inputs[..at]
+            .iter()
+            .filter(|described| described.is_some())
+            .count();
+        let Some(output) = self.output.as_mut() else {
+            return Err(cibucan::error::internal("the container is not begun"));
+        };
+        let mut packet = raw::packet_of(unit);
+        packet.rescale_ts(self.input_bases[at], self.stream_bases[at]);
+        packet.set_stream(number);
+        packet.set_position(-1);
+        self.timing
+            .time(|| packet.write_interleaved(output))
+            .map_err(|why| failed("a packet could not be written", why))
+    }
+
+    fn room(&self) -> bool {
+        self.chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ready
+            .len()
+            < CHUNKS
+    }
+
+    fn finish(&mut self) -> Result<(), ProviderError> {
+        if self.finished {
+            return Ok(());
+        }
+        if !self.begun && self.inputs.iter().any(Option::is_some) {
+            self.begin()?;
+        }
+        if let Some(output) = self.output.as_mut() {
+            raw::write_trailer(output)
+                .map_err(|why| failed("the container's end could not be written", why))?;
+        }
+        // Dropping the output flushes what its I/O holds into the chunks.
+        self.output = None;
+        let mut writer = ChunkWriter(Arc::clone(&self.chunks), Arc::clone(&self.wake));
+        let _ = std::io::Write::flush(&mut writer);
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Part for Join {
+    fn inputs(&self) -> u32 {
+        u32::try_from(self.inputs.len()).unwrap_or(1)
+    }
+
+    fn described(&mut self, input: u32, description: &Map) -> Result<(), ProviderError> {
+        let packets = PacketDescription::of(description)
+            .ok_or_else(|| cibucan::error::bad_value("a container takes packets"))?;
+        let at = input as usize;
+        if at < self.inputs.len() && self.inputs[at].is_none() {
+            self.input_bases[at] = rational_of(packets.time_base);
+            self.inputs[at] = Some(packets);
+        }
+        if !self.begun
+            && self
+                .inputs
+                .iter()
+                .zip(&self.ended)
+                .all(|(described, ended)| described.is_some() || *ended)
+        {
+            self.begin()?;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+        if !self.begun {
+            if self.waiting.len() >= 1024 {
+                return Ok(Some(unit));
+            }
+            self.waiting.push_back((input, unit));
+            return Ok(None);
+        }
+        if !self.room() {
+            return Ok(Some(unit));
+        }
+        self.write(input, &unit)?;
+        Ok(None)
+    }
+
+    fn end(&mut self, input: u32) -> Result<(), ProviderError> {
+        if let Some(ended) = self.ended.get_mut(input as usize) {
+            *ended = true;
+        }
+        if !self.begun
+            && self
+                .inputs
+                .iter()
+                .zip(&self.ended)
+                .all(|(described, ended)| described.is_some() || *ended)
+            && self.inputs.iter().any(Option::is_some)
+        {
+            self.begin()?;
+        }
+        if self.ended.iter().all(|ended| *ended) {
+            self.finish()?;
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
+        Ok(self
+            .chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ready
+            .pop_front())
+    }
+
+    fn ended(&self, _output: u32) -> bool {
+        self.finished
+            && self
+                .chunks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ready
+                .is_empty()
+    }
+
+    fn describe(&self, _output: u32) -> Option<Map> {
+        let mut description = Map::new();
+        description.set(cibucan::model::bytes::TYPE, self.essence.as_str());
+        Some(description)
+    }
+
+    fn timings(&self) -> Vec<Timing> {
+        alloc::vec![self.timing.clone()]
+    }
+}
+
+impl Drop for Join {
+    fn drop(&mut self) {
+        self.output = None;
+        let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        chunks.ready.clear();
+        chunks.filling = None;
+    }
+}

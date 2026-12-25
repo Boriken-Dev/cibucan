@@ -68,3 +68,1023 @@ pub(crate) fn describe(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Input and output through a reader and a writer of this process: no pipe named by a number, so the libraries run
+// in process on every system.
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::ffi::{c_int, c_void};
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
+use std::sync::LazyLock;
+
+use cibucan::unit::{Owner, Part, RawUnit, Unit, buffer, flags};
+use cibucan_media::forms::PictureDetail;
+use ffmpeg::codec::packet::Mut as _;
+use ffmpeg::{Dictionary, frame};
+
+/// What the libraries read from.
+pub(crate) type Reading = Box<dyn std::io::Read + Send>;
+/// What the libraries write to.
+pub(crate) type Writing = Box<dyn std::io::Write + Send>;
+
+/// The bytes the libraries read or write at a time through a reader or a writer.
+const IO_BUFFER: usize = 256 * 1024;
+
+fn no_memory() -> ffmpeg::Error {
+    ffmpeg::Error::Other { errno: ffi::ENOMEM }
+}
+
+/// # Safety
+///
+/// `opaque` is the `Reading` boxed by [`input_from`], alive while its context is; `buf` holds `size` bytes.
+unsafe extern "C" fn read_shim(opaque: *mut c_void, buf: *mut u8, size: c_int) -> c_int {
+    // SAFETY: by this function's contract; the libraries call it from one thread at a time.
+    let reader = unsafe { &mut *opaque.cast::<Reading>() };
+    let len = usize::try_from(size).unwrap_or(0);
+    // SAFETY: the libraries hand a buffer of `size` bytes to fill.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    loop {
+        match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| reader.read(out))) {
+            Ok(Ok(0)) => return ffi::AVERROR_EOF,
+            Ok(Ok(read)) => return c_int::try_from(read).unwrap_or(size),
+            Ok(Err(why)) if why.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return ffi::AVERROR(ffi::EIO),
+        }
+    }
+}
+
+/// # Safety
+///
+/// `opaque` is the `Writing` boxed by [`output_to`], alive while its context is; `buf` holds `size` bytes.
+unsafe extern "C" fn write_shim(opaque: *mut c_void, buf: *const u8, size: c_int) -> c_int {
+    // SAFETY: by this function's contract; the libraries call it from one thread at a time.
+    let writer = unsafe { &mut *opaque.cast::<Writing>() };
+    let len = usize::try_from(size).unwrap_or(0);
+    // SAFETY: the libraries hand `size` bytes to write.
+    let bytes = unsafe { core::slice::from_raw_parts(buf, len) };
+    match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| writer.write_all(bytes))) {
+        Ok(Ok(())) => size,
+        _ => ffi::AVERROR(ffi::EIO),
+    }
+}
+
+type ReadFn = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
+type WriteFn = unsafe extern "C" fn(*mut c_void, *const u8, c_int) -> c_int;
+
+/// An I/O context of the libraries over a buffer they own and an opaque box of ours.
+struct Io<T: 'static> {
+    avio: *mut ffi::AVIOContext,
+    opaque: *mut T,
+}
+
+impl<T> Io<T> {
+    fn new(
+        opaque: T,
+        writes: bool,
+        read: Option<ReadFn>,
+        write: Option<WriteFn>,
+    ) -> Result<Io<T>, ffmpeg::Error> {
+        // SAFETY: a plain allocation of the libraries', handed to the context, which frees or replaces it.
+        let buffer = unsafe { ffi::av_malloc(IO_BUFFER) }.cast::<u8>();
+        if buffer.is_null() {
+            return Err(no_memory());
+        }
+        let opaque = Box::into_raw(Box::new(opaque));
+        // SAFETY: the buffer is ours and `IO_BUFFER` long; `opaque` lives until `free`, after the context.
+        let avio = unsafe {
+            ffi::avio_alloc_context(
+                buffer,
+                IO_BUFFER as c_int,
+                c_int::from(writes),
+                opaque.cast(),
+                read,
+                write,
+                None,
+            )
+        };
+        if avio.is_null() {
+            // SAFETY: neither was handed on.
+            unsafe {
+                ffi::av_free(buffer.cast());
+                drop(Box::from_raw(opaque));
+            }
+            return Err(no_memory());
+        }
+        Ok(Io { avio, opaque })
+    }
+
+    /// # Safety
+    ///
+    /// The format context that used `avio` is closed, and did not free it.
+    unsafe fn free(&mut self) {
+        if !self.avio.is_null() {
+            // SAFETY: the buffer is the one the context holds now (the libraries may have replaced it), from
+            // `av_malloc`; the context is ours and no longer used by anything else.
+            unsafe {
+                if (*self.avio).write_flag != 0 {
+                    ffi::avio_flush(self.avio);
+                }
+                ffi::av_freep(core::ptr::addr_of_mut!((*self.avio).buffer).cast());
+                ffi::avio_context_free(&mut self.avio);
+            }
+        }
+        if !self.opaque.is_null() {
+            // SAFETY: from `Box::into_raw`, freed once, after the context that called through it.
+            drop(unsafe { Box::from_raw(self.opaque) });
+            self.opaque = core::ptr::null_mut();
+        }
+    }
+}
+
+/// An input read from a reader of this process.
+pub(crate) struct IoInput {
+    input: ManuallyDrop<format::context::Input>,
+    io: Io<Reading>,
+}
+
+// SAFETY: the format context and the reader are reached only through this value, `Send` like the input it wraps.
+unsafe impl Send for IoInput {}
+
+impl Deref for IoInput {
+    type Target = format::context::Input;
+    fn deref(&self) -> &format::context::Input {
+        &self.input
+    }
+}
+
+impl DerefMut for IoInput {
+    fn deref_mut(&mut self) -> &mut format::context::Input {
+        &mut self.input
+    }
+}
+
+impl Drop for IoInput {
+    fn drop(&mut self) {
+        // SAFETY: the input is closed first (it does not close an I/O context it was given), then the I/O context
+        // and the reader it called.
+        unsafe {
+            ManuallyDrop::drop(&mut self.input);
+            self.io.free();
+        }
+    }
+}
+
+/// Opens an input that reads `reader`, with `options`, and looks at its streams.
+pub(crate) fn input_from(reader: Reading, options: Dictionary) -> Result<IoInput, ffmpeg::Error> {
+    let mut io = Io::new(reader, false, Some(read_shim), None)?;
+    // SAFETY: a format context of our own, given the I/O context, which it is told not to close; on failure
+    // `avformat_open_input` frees the format context, and the I/O is freed here.
+    unsafe {
+        let mut context = ffi::avformat_alloc_context();
+        if context.is_null() {
+            io.free();
+            return Err(no_memory());
+        }
+        (*context).pb = io.avio;
+        (*context).flags |= ffi::AVFMT_FLAG_CUSTOM_IO;
+        let mut options = options.disown();
+        let opened = ffi::avformat_open_input(
+            &mut context,
+            core::ptr::null(),
+            core::ptr::null(),
+            &mut options,
+        );
+        drop(Dictionary::own(options));
+        if opened < 0 {
+            io.free();
+            return Err(ffmpeg::Error::from(opened));
+        }
+        let found = ffi::avformat_find_stream_info(context, core::ptr::null_mut());
+        if found < 0 {
+            ffi::avformat_close_input(&mut context);
+            io.free();
+            return Err(ffmpeg::Error::from(found));
+        }
+        Ok(IoInput {
+            input: ManuallyDrop::new(format::context::Input::wrap(context)),
+            io,
+        })
+    }
+}
+
+/// An output written to a writer of this process.
+pub(crate) struct IoOutput {
+    output: ManuallyDrop<format::context::Output>,
+    io: Io<Writing>,
+}
+
+// SAFETY: as `IoInput`.
+unsafe impl Send for IoOutput {}
+
+impl Deref for IoOutput {
+    type Target = format::context::Output;
+    fn deref(&self) -> &format::context::Output {
+        &self.output
+    }
+}
+
+impl DerefMut for IoOutput {
+    fn deref_mut(&mut self) -> &mut format::context::Output {
+        &mut self.output
+    }
+}
+
+impl Drop for IoOutput {
+    fn drop(&mut self) {
+        // SAFETY: the format context is told it has no I/O before it is freed (the bindings would close it as a
+        // file's), then the I/O is flushed and freed with the writer.
+        unsafe {
+            (*self.output.as_mut_ptr()).pb = core::ptr::null_mut();
+            ManuallyDrop::drop(&mut self.output);
+            self.io.free();
+        }
+    }
+}
+
+/// An output of the container the libraries name `format` (`mpegts`, `mp4`, `matroska`), written to `writer`.
+pub(crate) fn output_to(writer: Writing, format: &str) -> Result<IoOutput, ffmpeg::Error> {
+    let named = alloc::ffi::CString::new(format).map_err(|_| ffmpeg::Error::InvalidData)?;
+    let mut io = Io::new(writer, true, None, Some(write_shim))?;
+    // SAFETY: a format context of our own, given the I/O context, which it is told is a custom one.
+    unsafe {
+        let mut context = core::ptr::null_mut();
+        let made = ffi::avformat_alloc_output_context2(
+            &mut context,
+            core::ptr::null(),
+            named.as_ptr(),
+            core::ptr::null(),
+        );
+        if made < 0 || context.is_null() {
+            io.free();
+            return Err(ffmpeg::Error::from(made.min(-1)));
+        }
+        (*context).pb = io.avio;
+        (*context).flags |= ffi::AVFMT_FLAG_CUSTOM_IO;
+        Ok(IoOutput {
+            output: ManuallyDrop::new(format::context::Output::wrap(context)),
+            io,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The libraries' reference-counted packets and frames, as units: the unit holds a reference, `share` takes another,
+// and releasing it gives it back. Nothing is copied either way for what the libraries made.
+
+/// The owner of every unit over a packet: its token is the `AVPacket`.
+#[derive(Debug)]
+pub(crate) struct Packets;
+
+/// The owner of every unit over a frame: its token is a boxed [`HeldFrame`].
+#[derive(Debug)]
+pub(crate) struct Frames;
+
+/// A frame and the detail its unit points at.
+struct HeldFrame {
+    frame: *mut ffi::AVFrame,
+    detail: [u8; 16],
+}
+
+static PACKETS: LazyLock<Arc<Packets>> = LazyLock::new(|| Arc::new(Packets));
+static FRAMES: LazyLock<Arc<Frames>> = LazyLock::new(|| Arc::new(Frames));
+
+impl Owner for Packets {
+    fn release(&self, unit: &RawUnit) {
+        let mut packet = unit.token as *mut ffi::AVPacket;
+        // SAFETY: the token is the packet `packet_unit` or `share` allocated for this unit, freed once, here.
+        unsafe { ffi::av_packet_free(&mut packet) };
+    }
+
+    fn share(&self, unit: &RawUnit) -> Option<RawUnit> {
+        // SAFETY: the unit is held, so its packet is alive; a clone is a new reference on the same buffer.
+        let clone = unsafe { ffi::av_packet_clone(unit.token as *const ffi::AVPacket) };
+        if clone.is_null() {
+            return None;
+        }
+        let mut shared = *unit;
+        shared.token = clone as u64;
+        Some(shared)
+    }
+}
+
+impl Owner for Frames {
+    fn release(&self, unit: &RawUnit) {
+        // SAFETY: the token is the box `frame_unit` or `share` made for this unit, freed once, here.
+        let mut held = unsafe { Box::from_raw(unit.token as *mut HeldFrame) };
+        // SAFETY: the frame is the box's own reference.
+        unsafe { ffi::av_frame_free(&mut held.frame) };
+    }
+
+    fn share(&self, unit: &RawUnit) -> Option<RawUnit> {
+        // SAFETY: the unit is held, so its box and frame are alive.
+        let held = unsafe { &*(unit.token as *const HeldFrame) };
+        // SAFETY: a clone is a new reference on the same buffers (or the same surface).
+        let clone = unsafe { ffi::av_frame_clone(held.frame) };
+        if clone.is_null() {
+            return None;
+        }
+        let shared_held = Box::into_raw(Box::new(HeldFrame {
+            frame: clone,
+            detail: held.detail,
+        }));
+        let mut shared = *unit;
+        shared.token = shared_held as u64;
+        if !shared.detail.is_null() {
+            // SAFETY: the new box is alive until this unit is released.
+            shared.detail = unsafe { (*shared_held).detail.as_ptr() };
+        }
+        Some(shared)
+    }
+}
+
+fn is_ours<O>(unit: &Unit, owner: &Arc<O>) -> bool {
+    unit.raw().ctx.cast_const() == Arc::as_ptr(owner).cast::<c_void>()
+}
+
+/// `packet` as a unit: placed at its presentation time, handled in its decoding order, read-only. `packet` is left
+/// empty.
+pub(crate) fn packet_unit(packet: &mut ffmpeg::Packet) -> Option<Unit> {
+    // SAFETY: a new packet takes the reference `packet` held (made reference-counted first), leaving it empty.
+    unsafe {
+        let source = packet.as_mut_ptr();
+        if ffi::av_packet_make_refcounted(source) < 0 {
+            return None;
+        }
+        let held = ffi::av_packet_alloc();
+        if held.is_null() {
+            return None;
+        }
+        ffi::av_packet_move_ref(held, source);
+        let size = u64::try_from((*held).size).unwrap_or(0);
+        let mut raw = RawUnit::EMPTY;
+        raw.parts[0] = Part {
+            ptr: (*held).data,
+            offset: 0,
+            len: size,
+            capacity: size,
+            stride: 0,
+        };
+        raw.part_count = 1;
+        raw.buffer = buffer::MEMORY;
+        let pts = (*held).pts;
+        let dts = (*held).dts;
+        raw.start = if pts == ffi::AV_NOPTS_VALUE { dts } else { pts };
+        raw.order = if dts == ffi::AV_NOPTS_VALUE {
+            raw.start
+        } else {
+            dts
+        };
+        raw.length = u64::try_from((*held).duration).unwrap_or(0);
+        if (*held).flags & ffi::AV_PKT_FLAG_KEY != 0 {
+            raw.flags |= flags::BEGINS;
+        }
+        raw.token = held as u64;
+        // SAFETY: the packet's data is valid for `size` bytes while this reference is held, and is not written.
+        Some(Unit::owned_by(&PACKETS, raw))
+    }
+}
+
+/// The packet a unit holds, as a new reference when the unit is one of ours; a copy of its bytes (padded as the
+/// libraries want) otherwise. Placed where the unit says.
+pub(crate) fn packet_of(unit: &Unit) -> ffmpeg::Packet {
+    if is_ours(unit, &PACKETS) {
+        let mut packet = ffmpeg::Packet::empty();
+        // SAFETY: the unit is held, so its packet is alive; the new reference is the empty packet's.
+        let made = unsafe {
+            ffi::av_packet_ref(
+                packet.as_mut_ptr(),
+                unit.raw().token as *const ffi::AVPacket,
+            )
+        };
+        if made >= 0 {
+            return packet;
+        }
+    }
+    let mut packet = ffmpeg::Packet::copy(unit.bytes(0).unwrap_or(&[]));
+    packet.set_pts(Some(unit.start()));
+    packet.set_dts(Some(unit.order()));
+    packet.set_duration(i64::try_from(unit.length()).unwrap_or(0));
+    if unit.flags() & flags::BEGINS != 0 {
+        packet.set_flags(ffmpeg::packet::Flags::KEY);
+    }
+    packet
+}
+
+/// The rows of plane `at` of a picture of `format` and `height`.
+fn rows_of(format: ffi::AVPixelFormat, at: usize, height: c_int) -> c_int {
+    // SAFETY: a lookup in the libraries' static table; null for a format they do not know.
+    let described = unsafe { ffi::av_pix_fmt_desc_get(format) };
+    if described.is_null() || at == 0 || at == 3 {
+        return height;
+    }
+    // SAFETY: not null, a static entry.
+    let shift = c_int::from(unsafe { (*described).log2_chroma_h });
+    (height + (1 << shift) - 1) >> shift
+}
+
+/// Whether the frame is a device's surface.
+pub(crate) fn on_device(frame: &frame::Video) -> bool {
+    // SAFETY: a plain read of the frame's field.
+    unsafe { !(*frame.as_ptr()).hw_frames_ctx.is_null() }
+}
+
+/// What a frame says of itself, as a unit's detail.
+fn detail_of(frame: *const ffi::AVFrame) -> [u8; 16] {
+    // SAFETY: the caller's frame is alive; plain fields are read.
+    let (kind, frame_flags, repeat, duration) = unsafe {
+        (
+            (*frame).pict_type,
+            (*frame).flags,
+            (*frame).repeat_pict,
+            (*frame).duration,
+        )
+    };
+    let detail = PictureDetail {
+        kind: match kind {
+            ffi::AVPictureType::AV_PICTURE_TYPE_I => 1,
+            ffi::AVPictureType::AV_PICTURE_TYPE_P => 2,
+            ffi::AVPictureType::AV_PICTURE_TYPE_B => 3,
+            _ => 0,
+        },
+        interlaced: u8::from(frame_flags & ffi::AV_FRAME_FLAG_INTERLACED != 0),
+        top_first: u8::from(frame_flags & ffi::AV_FRAME_FLAG_TOP_FIELD_FIRST != 0),
+        repeat: u8::try_from(repeat.max(0)).unwrap_or(u8::MAX),
+        reserved: 0,
+        duration,
+    };
+    let mut bytes = [0u8; 16];
+    detail.write(&mut bytes);
+    bytes
+}
+
+/// The parts of a frame: a picture's planes (a surface: the device's texture and its index), or sound's channels
+/// when planar (at most four), else one part. Answers the buffer kind and the count; `None` when they do not fit.
+///
+/// # Safety
+///
+/// `frame` is a live frame.
+unsafe fn parts_of(
+    frame: *const ffi::AVFrame,
+    picture: bool,
+    parts: &mut [Part; 4],
+) -> Option<(u8, u8)> {
+    // SAFETY: by this function's contract; plain fields and the frame's own plane pointers are read.
+    unsafe {
+        if picture {
+            if !(*frame).hw_frames_ctx.is_null() {
+                parts[0] = Part {
+                    ptr: (*frame).data[0],
+                    offset: (*frame).data[1] as u64,
+                    ..Part::EMPTY
+                };
+                return Some((buffer::SURFACE, 1));
+            }
+            let format = pixel_of((*frame).format);
+            let mut count = 0u8;
+            for (at, part) in parts.iter_mut().enumerate() {
+                if (*frame).data[at].is_null() {
+                    break;
+                }
+                let stride = (*frame).linesize[at];
+                if stride <= 0 {
+                    return None;
+                }
+                let rows = rows_of(format, at, (*frame).height);
+                let len = u64::try_from(stride).ok()? * u64::try_from(rows).ok()?;
+                *part = Part {
+                    ptr: (*frame).data[at],
+                    offset: 0,
+                    len,
+                    capacity: len,
+                    stride: stride as u64,
+                };
+                count += 1;
+            }
+            return Some((buffer::MEMORY, count));
+        }
+        let format = sample_of((*frame).format);
+        let bytes = ffi::av_get_bytes_per_sample(format);
+        let channels = (*frame).ch_layout.nb_channels;
+        let samples = (*frame).nb_samples;
+        if ffi::av_sample_fmt_is_planar(format) != 0 {
+            if !(1..=4).contains(&channels) {
+                return None;
+            }
+            let len = u64::try_from(bytes * samples).ok()?;
+            for (at, part) in parts.iter_mut().enumerate().take(channels as usize) {
+                *part = Part {
+                    ptr: *(*frame).extended_data.add(at),
+                    offset: 0,
+                    len,
+                    capacity: len,
+                    stride: 0,
+                };
+            }
+            return Some((buffer::MEMORY, channels as u8));
+        }
+        let len = u64::try_from(bytes * samples * channels).ok()?;
+        parts[0] = Part {
+            ptr: (*frame).data[0],
+            offset: 0,
+            len,
+            capacity: len,
+            stride: 0,
+        };
+        Some((buffer::MEMORY, 1))
+    }
+}
+
+fn pixel_of(format: c_int) -> ffi::AVPixelFormat {
+    // SAFETY: a frame the libraries made names its format by a value of this enumeration (`NONE` included).
+    unsafe { core::mem::transmute::<c_int, ffi::AVPixelFormat>(format) }
+}
+
+fn sample_of(format: c_int) -> ffi::AVSampleFormat {
+    // SAFETY: as `pixel_of`, for the formats of samples the libraries made.
+    unsafe { core::mem::transmute::<c_int, ffi::AVSampleFormat>(format) }
+}
+
+/// Moves `frame`'s reference into a unit, leaving `frame` empty to be filled again. `None` when its parts do not
+/// fit a unit (a planar sound of more than four channels).
+fn frame_unit(frame: *mut ffi::AVFrame, picture: bool) -> Option<Unit> {
+    let mut raw = RawUnit::EMPTY;
+    // SAFETY: `frame` is a live frame of the caller's, borrowed mutably.
+    let (kind, count) = unsafe { parts_of(frame, picture, &mut raw.parts)? };
+    raw.buffer = kind;
+    raw.part_count = count;
+    if kind == buffer::SURFACE {
+        raw.surface = 1;
+    }
+    // SAFETY: the reference moves into a new frame of ours, kept in a box until the unit is released.
+    unsafe {
+        let held_frame = ffi::av_frame_alloc();
+        if held_frame.is_null() {
+            return None;
+        }
+        ffi::av_frame_move_ref(held_frame, frame);
+        let held = Box::into_raw(Box::new(HeldFrame {
+            frame: held_frame,
+            detail: if picture {
+                detail_of(held_frame)
+            } else {
+                [0; 16]
+            },
+        }));
+        let pts = (*held_frame).pts;
+        raw.start = if pts == ffi::AV_NOPTS_VALUE {
+            (*held_frame).best_effort_timestamp
+        } else {
+            pts
+        };
+        raw.order = raw.start;
+        raw.length = u64::try_from((*held_frame).duration).unwrap_or(0);
+        if picture {
+            raw.detail = (*held).detail.as_ptr();
+            raw.detail_len = 16;
+            if (*held_frame).flags & ffi::AV_FRAME_FLAG_KEY != 0 {
+                raw.flags |= flags::BEGINS;
+            }
+        } else {
+            raw.flags |= flags::BEGINS;
+        }
+        raw.token = held as u64;
+        // SAFETY: the planes and the detail are valid while the frame's reference and its box are held, and are
+        // not written (the unit is not writable).
+        Some(Unit::owned_by(&FRAMES, raw))
+    }
+}
+
+/// A decoded or filtered picture as a unit; `frame` is left empty.
+pub(crate) fn picture_unit(frame: &mut frame::Video) -> Option<Unit> {
+    // SAFETY: the frame is ours, borrowed mutably.
+    frame_unit(unsafe { frame.as_mut_ptr() }, true)
+}
+
+/// Decoded sound as a unit; `frame` is left empty.
+pub(crate) fn sound_unit(frame: &mut frame::Audio) -> Option<Unit> {
+    // SAFETY: the frame is ours, borrowed mutably.
+    frame_unit(unsafe { frame.as_mut_ptr() }, false)
+}
+
+/// # Safety
+///
+/// `opaque` is a `Box<Unit>` from `Box::into_raw` in [`wrap_planes`], freed once, when the libraries let go.
+unsafe extern "C" fn give_unit_back(opaque: *mut c_void, _data: *mut u8) {
+    // SAFETY: by this function's contract.
+    drop(unsafe { Box::from_raw(opaque.cast::<Unit>()) });
+}
+
+/// Points `frame`'s planes at a unit's memory parts and hands the unit to the frame's buffer, which gives it back
+/// when the libraries let go of the last reference. No copy.
+///
+/// # Safety
+///
+/// `frame` is a live, empty frame of the caller's.
+unsafe fn wrap_planes(frame: *mut ffi::AVFrame, unit: Unit, planes: usize) -> bool {
+    if unit.parts().len() < planes || unit.buffer() != buffer::MEMORY {
+        return false;
+    }
+    let mut parts = [Part::EMPTY; 4];
+    parts[..planes].copy_from_slice(&unit.parts()[..planes]);
+    let first = parts[0];
+    let boxed = Box::into_raw(Box::new(unit));
+    // SAFETY: the parts are the unit's memory, valid while it is held, which the buffer does until it is freed;
+    // the buffer is made read-only, so a filter that would write copies first.
+    unsafe {
+        let made = ffi::av_buffer_create(
+            first.ptr,
+            usize::try_from(first.len).unwrap_or(0),
+            Some(give_unit_back),
+            boxed.cast(),
+            ffi::AV_BUFFER_FLAG_READONLY,
+        );
+        if made.is_null() {
+            drop(Box::from_raw(boxed));
+            return false;
+        }
+        (*frame).buf[0] = made;
+        for (at, part) in parts.iter().take(planes).enumerate() {
+            (*frame).data[at] = part.ptr;
+            let stride = if part.stride == 0 {
+                part.len
+            } else {
+                part.stride
+            };
+            (*frame).linesize[at] = c_int::try_from(stride).unwrap_or(0);
+        }
+        (*frame).extended_data = (*frame).data.as_mut_ptr();
+    }
+    true
+}
+
+/// A new reference on the frame of a unit of ours.
+///
+/// # Safety
+///
+/// `unit` is one of [`FRAMES`]'s, and `into` a live empty frame.
+unsafe fn ref_of(unit: &Unit, into: *mut ffi::AVFrame) -> bool {
+    // SAFETY: by this function's contract the box and its frame are alive while the unit is held.
+    unsafe {
+        let held = &*(unit.raw().token as *const HeldFrame);
+        ffi::av_frame_ref(into, held.frame) >= 0
+    }
+}
+
+/// The picture a unit holds: a new reference when it is one of ours, else a frame over its memory planes (no copy)
+/// of `format` and size. Placed where the unit says.
+pub(crate) fn picture_of(
+    unit: Unit,
+    format: format::Pixel,
+    width: u32,
+    height: u32,
+) -> Option<frame::Video> {
+    let mut frame = frame::Video::empty();
+    if is_ours(&unit, &FRAMES) {
+        // SAFETY: the unit is one of ours; the frame is new.
+        return unsafe { ref_of(&unit, frame.as_mut_ptr()) }.then_some(frame);
+    }
+    let planes = match format {
+        format::Pixel::YUV420P | format::Pixel::YUVJ420P => 3,
+        format::Pixel::NV12 => 2,
+        _ => 1,
+    };
+    let start = unit.start();
+    // SAFETY: the empty frame is ours; its size, format and time are plain fields.
+    unsafe {
+        let raw = frame.as_mut_ptr();
+        (*raw).width = c_int::try_from(width).ok()?;
+        (*raw).height = c_int::try_from(height).ok()?;
+        (*raw).format = ffi::AVPixelFormat::from(format) as c_int;
+        (*raw).pts = start;
+        if !wrap_planes(raw, unit, planes) {
+            return None;
+        }
+    }
+    Some(frame)
+}
+
+/// The sound a unit holds: a new reference when it is one of ours, else a frame over its memory (no copy) of
+/// `format`, `channels`, `rate` and `samples`.
+pub(crate) fn sound_of(
+    unit: Unit,
+    format: format::Sample,
+    channels: u32,
+    rate: u32,
+    samples: usize,
+) -> Option<frame::Audio> {
+    let mut frame = frame::Audio::empty();
+    if is_ours(&unit, &FRAMES) {
+        // SAFETY: the unit is one of ours; the frame is new.
+        return unsafe { ref_of(&unit, frame.as_mut_ptr()) }.then_some(frame);
+    }
+    let planes = if format.is_planar() {
+        channels as usize
+    } else {
+        1
+    };
+    let start = unit.start();
+    // SAFETY: as in `picture_of`; the channel layout is the libraries' default for the count.
+    unsafe {
+        let raw = frame.as_mut_ptr();
+        (*raw).format = ffi::AVSampleFormat::from(format) as c_int;
+        (*raw).nb_samples = c_int::try_from(samples).ok()?;
+        (*raw).sample_rate = c_int::try_from(rate).ok()?;
+        ffi::av_channel_layout_default(&mut (*raw).ch_layout, c_int::try_from(channels).ok()?);
+        (*raw).pts = start;
+        if !wrap_planes(raw, unit, planes) {
+            return None;
+        }
+    }
+    Some(frame)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Devices: a device context of the libraries, a decoder told to use it, an encoder fed its surfaces, and the copy
+// back to memory.
+
+/// One device the libraries opened: D3D11, CUDA, VA-API, QSV, VideoToolbox, D3D12, MediaCodec, Vulkan.
+#[derive(Debug)]
+pub(crate) struct Device {
+    context: *mut ffi::AVBufferRef,
+    kind: ffi::AVHWDeviceType,
+}
+
+// SAFETY: a device context of the libraries is reference-counted and may be used from any thread (each API locks
+// what it must); this value only holds a reference.
+unsafe impl Send for Device {}
+// SAFETY: as above.
+unsafe impl Sync for Device {}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: our one reference, given back once.
+        unsafe { ffi::av_buffer_unref(&mut self.context) };
+    }
+}
+
+impl Device {
+    /// Opens the device the libraries name `kind` (`d3d11va`, `cuda`, `vaapi`, `qsv`, `videotoolbox`, `d3d12va`,
+    /// `mediacodec`, `vulkan`): the system's first, or the one `which` names.
+    pub(crate) fn open(kind: &str, which: Option<&str>) -> Result<Device, String> {
+        let named = alloc::ffi::CString::new(kind).map_err(|_| "a device kind with a NUL")?;
+        let which = which
+            .map(alloc::ffi::CString::new)
+            .transpose()
+            .map_err(|_| "a device name with a NUL")?;
+        // SAFETY: a lookup by a NUL-ended name, then a context made into our pointer.
+        unsafe {
+            let kind_of = ffi::av_hwdevice_find_type_by_name(named.as_ptr());
+            if kind_of == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+                return Err(format!("this build of the libraries has no `{kind}`"));
+            }
+            let mut context = core::ptr::null_mut();
+            let made = ffi::av_hwdevice_ctx_create(
+                &mut context,
+                kind_of,
+                which
+                    .as_ref()
+                    .map_or(core::ptr::null(), |which| which.as_ptr()),
+                core::ptr::null_mut(),
+                0,
+            );
+            if made < 0 {
+                return Err(format!(
+                    "`{kind}` did not open: {}",
+                    ffmpeg::Error::from(made)
+                ));
+            }
+            Ok(Device {
+                context,
+                kind: kind_of,
+            })
+        }
+    }
+
+    /// The surface format `codec` decodes to on this device, if it can.
+    pub(crate) fn decodes(&self, codec: &ffmpeg::Codec) -> Option<format::Pixel> {
+        // SAFETY: the codec's static table of hardware configurations, read until it ends.
+        unsafe {
+            let mut at = 0;
+            loop {
+                let config = ffi::avcodec_get_hw_config(codec.as_ptr(), at);
+                if config.is_null() {
+                    return None;
+                }
+                if (*config).device_type == self.kind
+                    && (*config).methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as c_int
+                        != 0
+                {
+                    return Some(format::Pixel::from((*config).pix_fmt));
+                }
+                at += 1;
+            }
+        }
+    }
+}
+
+/// # Safety
+///
+/// Called by the libraries with a decoder whose `opaque` holds the surface format wanted, and a list of formats
+/// ending in `NONE`.
+unsafe extern "C" fn pick_surface(
+    context: *mut ffi::AVCodecContext,
+    offered: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    // SAFETY: by this function's contract.
+    unsafe {
+        let wanted = (*context).opaque as isize as c_int;
+        let mut at = offered;
+        let mut first_in_memory = ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+        while *at != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+            if *at as c_int == wanted {
+                return *at;
+            }
+            let described = ffi::av_pix_fmt_desc_get(*at);
+            if first_in_memory == ffi::AVPixelFormat::AV_PIX_FMT_NONE
+                && !described.is_null()
+                && (*described).flags & ffi::AV_PIX_FMT_FLAG_HWACCEL as u64 == 0
+            {
+                first_in_memory = *at;
+            }
+            at = at.add(1);
+        }
+        // The device cannot take this stream: decode in memory, part way, rather than fail.
+        first_in_memory
+    }
+}
+
+/// Tells a decoder to decode on `device` to `surface`, keeping `extra` more surfaces than it needs itself, for the
+/// pictures held downstream. Before it is opened.
+pub(crate) fn decode_on(
+    decoder: &mut ffmpeg::decoder::Decoder,
+    device: &Device,
+    surface: format::Pixel,
+    extra: u32,
+) {
+    // SAFETY: the decoder's context is ours and not open yet; it takes a reference of the device, and the format
+    // wanted is kept in its `opaque`, which the bindings do not use.
+    unsafe {
+        let context = decoder.as_mut_ptr();
+        (*context).hw_device_ctx = ffi::av_buffer_ref(device.context);
+        (*context).opaque = ffi::AVPixelFormat::from(surface) as c_int as isize as *mut c_void;
+        (*context).get_format = Some(pick_surface);
+        (*context).extra_hw_frames = c_int::try_from(extra).unwrap_or(8);
+    }
+}
+
+/// Tells an encoder its pictures come as `like`'s surfaces: the same pool and device. Before it is opened.
+pub(crate) fn encode_from_surfaces(
+    encoder: &mut ffmpeg::encoder::video::Video,
+    like: &frame::Video,
+) {
+    // SAFETY: the encoder's context is ours and not open yet; it takes references of the frame's pool of surfaces
+    // and of its device.
+    unsafe {
+        let context = encoder.as_mut_ptr();
+        let frames = (*like.as_ptr()).hw_frames_ctx;
+        if frames.is_null() {
+            return;
+        }
+        (*context).hw_frames_ctx = ffi::av_buffer_ref(frames);
+        let pool = (*frames).data.cast::<ffi::AVHWFramesContext>();
+        (*context).hw_device_ctx = ffi::av_buffer_ref((*pool).device_ref);
+        (*context).pix_fmt = (*pool).format;
+        (*context).sw_pix_fmt = (*pool).sw_format;
+    }
+}
+
+/// A picture on a device, copied to memory: the one copy a chain that leaves the device makes.
+pub(crate) fn download(surface: &frame::Video) -> Result<frame::Video, ffmpeg::Error> {
+    let mut memory = frame::Video::empty();
+    // SAFETY: both frames are ours; the transfer allocates the memory frame's planes.
+    let done = unsafe { ffi::av_hwframe_transfer_data(memory.as_mut_ptr(), surface.as_ptr(), 0) };
+    if done < 0 {
+        return Err(ffmpeg::Error::from(done));
+    }
+    // SAFETY: as above; the times and flags are copied.
+    let copied = unsafe { ffi::av_frame_copy_props(memory.as_mut_ptr(), surface.as_ptr()) };
+    if copied < 0 {
+        return Err(ffmpeg::Error::from(copied));
+    }
+    Ok(memory)
+}
+
+/// Parameters describing a stream: its codec, its size or its sound, and the setup its decoder is given.
+pub(crate) fn parameters_of(
+    id: codec::Id,
+    picture: Option<(u32, u32)>,
+    sound: Option<(u32, u32)>,
+    setup: &[u8],
+) -> Result<codec::Parameters, String> {
+    let mut parameters = codec::Parameters::new();
+    // SAFETY: the parameters are ours alone; plain fields are written, and the layout by the libraries.
+    unsafe {
+        let raw = parameters.as_mut_ptr();
+        (*raw).codec_id = id.into();
+        if let Some((width, height)) = picture {
+            (*raw).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
+            (*raw).width = c_int::try_from(width).unwrap_or(0);
+            (*raw).height = c_int::try_from(height).unwrap_or(0);
+        }
+        if let Some((rate, channels)) = sound {
+            (*raw).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+            (*raw).sample_rate = c_int::try_from(rate).unwrap_or(0);
+            ffi::av_channel_layout_default(
+                &mut (*raw).ch_layout,
+                c_int::try_from(channels).unwrap_or(2),
+            );
+        }
+    }
+    if !setup.is_empty() {
+        describe(&mut parameters, setup)?;
+    }
+    Ok(parameters)
+}
+
+/// The setup bytes parameters carry (FFmpeg's extradata).
+pub(crate) fn setup_of(parameters: &codec::Parameters) -> Vec<u8> {
+    // SAFETY: the parameters are alive for the borrow; `extradata_size` bytes are read.
+    unsafe {
+        let raw = parameters.as_ptr();
+        if (*raw).extradata.is_null() || (*raw).extradata_size <= 0 {
+            return Vec::new();
+        }
+        core::slice::from_raw_parts((*raw).extradata, (*raw).extradata_size as usize).to_vec()
+    }
+}
+
+/// What parameters say of a stream: its size, its sound's rate and channels, and its bit rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub width: u32,
+    pub height: u32,
+    pub rate: u32,
+    pub channels: u32,
+    pub bit_rate: u64,
+}
+
+/// The shape parameters describe.
+pub(crate) fn shape_of(parameters: &codec::Parameters) -> Shape {
+    // SAFETY: the parameters are alive for the borrow; plain fields are read.
+    unsafe {
+        let raw = parameters.as_ptr();
+        Shape {
+            width: u32::try_from((*raw).width).unwrap_or(0),
+            height: u32::try_from((*raw).height).unwrap_or(0),
+            rate: u32::try_from((*raw).sample_rate).unwrap_or(0),
+            channels: u32::try_from((*raw).ch_layout.nb_channels).unwrap_or(0),
+            bit_rate: u64::try_from((*raw).bit_rate).unwrap_or(0),
+        }
+    }
+}
+
+/// The format in memory of a picture's surfaces: what it becomes when copied off the device.
+pub(crate) fn surface_layout(frame: &frame::Video) -> Option<format::Pixel> {
+    // SAFETY: the frame is alive for the borrow; its pool of surfaces is read when it has one.
+    unsafe {
+        let frames = (*frame.as_ptr()).hw_frames_ctx;
+        if frames.is_null() {
+            return None;
+        }
+        let pool = (*frames).data.cast::<ffi::AVHWFramesContext>();
+        Some(format::Pixel::from((*pool).sw_format))
+    }
+}
+
+/// Ends `output`. A muxer may answer how much it wrote last, which the bindings take for an error.
+pub(crate) fn write_trailer(output: &mut format::context::Output) -> Result<(), ffmpeg::Error> {
+    // SAFETY: the context is ours and begun; the libraries end it once.
+    let made = unsafe { ffi::av_write_trailer(output.as_mut_ptr()) };
+    if made < 0 {
+        Err(ffmpeg::Error::from(made))
+    } else {
+        Ok(())
+    }
+}
+
+/// Drops the first `count` bytes of `packet`'s data, without a copy: the reference stays on the same buffer.
+pub(crate) fn skip_front(packet: &mut ffmpeg::Packet, count: usize) -> bool {
+    let Ok(count) = c_int::try_from(count) else {
+        return false;
+    };
+    // SAFETY: the packet is ours; its data stays inside the buffer it references, which is not changed.
+    unsafe {
+        let raw = packet.as_mut_ptr();
+        if (*raw).data.is_null() || (*raw).size < count {
+            return false;
+        }
+        (*raw).data = (*raw).data.add(count as usize);
+        (*raw).size -= count;
+    }
+    true
+}
+
+/// The profile parameters name, as the libraries number it.
+pub(crate) fn profile_of(parameters: &codec::Parameters) -> i32 {
+    // SAFETY: the parameters are alive for the borrow; a plain field is read.
+    unsafe { (*parameters.as_ptr()).profile }
+}

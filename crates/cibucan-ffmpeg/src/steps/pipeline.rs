@@ -1,0 +1,473 @@
+//! A run of one or several of FFmpeg's steps joined: their parts in a line, each output handed to the next part's
+//! input by reference within one call, never through the runner. A run that begins with `split` and ends with a
+//! join of two tracks hands the container's main sound track to the join as it is.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use cibucan::Flow;
+use cibucan::guatiao::library::ProviderError;
+use cibucan::guatiao::{FromValue, Map};
+use cibucan::kinds::{moved, readiness};
+use cibucan::model::{Limit, Open, Progress, compare};
+use cibucan::unit::{Batch, Unit};
+
+use super::Library;
+use super::parts::{Asked, Decode, Download, Encode, Filter, Join, Part, Split, Timing, Wake};
+
+/// Units a run holds ready on each output.
+const READY: usize = 16;
+
+/// Where units go: from a part's output to another part's input.
+struct Route {
+    from: (usize, u32),
+    to: (usize, u32),
+    held: Option<Unit>,
+    described: bool,
+    ended: bool,
+}
+
+/// One or several steps of FFmpeg's, joined, as a run.
+pub struct Pipeline {
+    parts: Vec<Box<dyn Part>>,
+    routes: Vec<Route>,
+    /// Where each input of the run goes.
+    inputs: Vec<(usize, u32)>,
+    ready: Vec<VecDeque<Unit>>,
+    changed: Vec<bool>,
+    told: Vec<bool>,
+    failed: Option<ProviderError>,
+    wake: Wake,
+    taken: u64,
+    given: u64,
+    edges: Vec<String>,
+    /// Where its timings go when it is dropped, for a host that measures it.
+    report: Option<Arc<std::sync::Mutex<Vec<Timing>>>>,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        if let Some(report) = self.report.take() {
+            let timings = self.timings();
+            report
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(timings);
+        }
+    }
+}
+
+impl core::fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pipeline")
+            .field("edges", &self.edges)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A limit of `holds` on `property`, as a number.
+fn held_number(holds: &[Limit], property: &str) -> Option<u64> {
+    holds
+        .iter()
+        .find(|limit| {
+            limit.property == property
+                && (limit.compare == compare::AT_MOST || limit.compare == compare::EXACTLY)
+        })
+        .and_then(|limit| u64::from_value(&limit.value).ok())
+}
+
+impl Pipeline {
+    /// The parts of `open`'s edges, in a line, waking `wake` when a part has something or room.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported for an edge this build does not have.
+    pub fn open(library: &Library, open: &Open, wake: Wake) -> Result<Pipeline, ProviderError> {
+        let holds: Vec<Limit> = open.holds.iter().flatten().cloned().collect();
+        let last = open.edges.last().map(String::as_str).unwrap_or_default();
+        let global_header = ["join.", "join2."].iter().any(|prefix| {
+            last.strip_prefix(prefix)
+                .is_some_and(|essence| !essence.ends_with("mp2t"))
+        }) || open
+            .options
+            .get("global_header")
+            .and_then(|value| bool::from_value(value).ok())
+            .unwrap_or(false);
+        let asked = Asked {
+            bit_rate: held_number(&holds, "bit_rate").or_else(|| {
+                open.options
+                    .get("bit_rate")
+                    .and_then(|value| u64::from_value(value).ok())
+            }),
+            global_header,
+            keyframe_ms: open
+                .options
+                .get("keyframe_ms")
+                .and_then(|value| u64::from_value(value).ok())
+                .and_then(|ms| u32::try_from(ms).ok())
+                .unwrap_or(2000),
+        };
+        let mut parts: Vec<Box<dyn Part>> = Vec::new();
+        for edge in &open.edges {
+            parts.push(library.part(edge, &holds, &asked, Arc::clone(&wake))?);
+        }
+        if parts.is_empty() {
+            return Err(cibucan::error::bad_value("a run of no edges"));
+        }
+        let mut routes = Vec::new();
+        for at in 1..parts.len() {
+            routes.push(Route {
+                from: (at - 1, 0),
+                to: (at, 0),
+                held: None,
+                described: false,
+                ended: false,
+            });
+        }
+        let last = parts.len() - 1;
+        let mut inputs: Vec<(usize, u32)> =
+            (0..parts[0].inputs()).map(|input| (0, input)).collect();
+        if last > 0 && parts[last].inputs() > 1 {
+            if open.edges[0] == "split" {
+                routes.push(Route {
+                    from: (0, 1),
+                    to: (last, 1),
+                    held: None,
+                    described: false,
+                    ended: false,
+                });
+            } else {
+                inputs.push((last, 1));
+            }
+        }
+        let mut pipeline = Pipeline {
+            parts,
+            routes,
+            inputs,
+            ready: Vec::new(),
+            changed: Vec::new(),
+            told: Vec::new(),
+            failed: None,
+            wake,
+            taken: 0,
+            given: 0,
+            edges: open.edges.clone(),
+            report: None,
+        };
+        for (at, described) in open.inputs.iter().enumerate() {
+            if let Some(&(part, input)) = pipeline.inputs.get(at)
+                && !described.description.is_empty()
+            {
+                pipeline.parts[part].described(input, &described.description)?;
+            }
+        }
+        Ok(pipeline)
+    }
+
+    /// Hands its timings to `report` when it is dropped.
+    #[must_use]
+    pub fn reporting(mut self, report: Arc<std::sync::Mutex<Vec<Timing>>>) -> Pipeline {
+        self.report = Some(report);
+        self
+    }
+
+    /// The timings of every part, by what each timed.
+    pub fn timings(&self) -> Vec<Timing> {
+        self.parts.iter().flat_map(|part| part.timings()).collect()
+    }
+
+    fn last(&self) -> usize {
+        self.parts.len() - 1
+    }
+
+    /// Moves what can move between parts and into the run's outputs. Answers whether anything moved.
+    fn pump(&mut self) -> Result<bool, ProviderError> {
+        if let Some(error) = &self.failed {
+            return Err(ProviderError::new(error.status, error.message()));
+        }
+        let outcome = self.pump_inner();
+        if let Err(error) = &outcome {
+            self.failed = Some(ProviderError::new(error.status, error.message()));
+        }
+        outcome
+    }
+
+    fn pump_inner(&mut self) -> Result<bool, ProviderError> {
+        let mut any = false;
+        loop {
+            for part in &self.parts {
+                part.check()?;
+            }
+            let mut moved_now = false;
+            for route in &mut self.routes {
+                let (from, output) = route.from;
+                let (to, input) = route.to;
+                let (head, tail) = self.parts.split_at_mut(to);
+                let giver = &mut head[from];
+                let taker = &mut tail[0];
+                if !route.described {
+                    if let Some(described) = giver.describe(output) {
+                        taker.described(input, &described)?;
+                        route.described = true;
+                        moved_now = true;
+                    } else if !route.ended && giver.ended(output) {
+                        taker.end(input)?;
+                        route.ended = true;
+                        moved_now = true;
+                    }
+                    if !route.described {
+                        continue;
+                    }
+                }
+                loop {
+                    let unit = match route.held.take() {
+                        Some(unit) => unit,
+                        None => match giver.take(output)? {
+                            Some(unit) => unit,
+                            None => break,
+                        },
+                    };
+                    match taker.put(input, unit)? {
+                        None => moved_now = true,
+                        Some(back) => {
+                            route.held = Some(back);
+                            break;
+                        }
+                    }
+                }
+                if route.held.is_none() && !route.ended && giver.ended(output) {
+                    taker.end(input)?;
+                    route.ended = true;
+                    moved_now = true;
+                }
+            }
+            // A split's tracks that nothing in the run takes are given back as they come.
+            let last = self.last();
+            if last > 0 {
+                let routed: Vec<u32> = self
+                    .routes
+                    .iter()
+                    .filter(|route| route.from.0 == 0)
+                    .map(|route| route.from.1)
+                    .collect();
+                for output in 0..self.parts[0].outputs() {
+                    if routed.contains(&output) {
+                        continue;
+                    }
+                    while let Some(unit) = self.parts[0].take(output)? {
+                        drop(unit);
+                        moved_now = true;
+                    }
+                }
+            }
+            // What the last part gives waits in the run's outputs.
+            let outputs = self.parts[last].outputs() as usize;
+            while self.ready.len() < outputs {
+                self.ready.push(VecDeque::with_capacity(READY));
+                self.changed.push(false);
+                self.told.push(false);
+            }
+            for output in 0..outputs {
+                if !self.told[output] && self.parts[last].describe(output as u32).is_some() {
+                    self.told[output] = true;
+                    self.changed[output] = true;
+                    moved_now = true;
+                }
+                if !self.told[output] {
+                    continue;
+                }
+                while self.ready[output].len() < READY {
+                    match self.parts[last].take(output as u32)? {
+                        Some(unit) => {
+                            self.ready[output].push_back(unit);
+                            moved_now = true;
+                        }
+                        None => break,
+                    }
+                }
+            }
+            if !moved_now {
+                return Ok(any);
+            }
+            any = true;
+        }
+    }
+}
+
+impl Flow for Pipeline {
+    fn poll(&mut self) -> u32 {
+        if self.pump().is_err() {
+            return readiness::OUTPUT;
+        }
+        let last = self.last();
+        let mut bits = readiness::ROOM;
+        let mut all_ended = !self.ready.is_empty();
+        for (output, ready) in self.ready.iter().enumerate() {
+            let ended = ready.is_empty() && self.parts[last].ended(output as u32);
+            if !ready.is_empty() || ended || self.changed[output] {
+                bits |= readiness::OUTPUT;
+            }
+            if self.changed[output] {
+                bits |= readiness::CHANGED;
+            }
+            all_ended &= ended;
+        }
+        if all_ended {
+            bits |= readiness::ENDED;
+        }
+        bits
+    }
+
+    fn offer(&mut self, input: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
+        self.pump()?;
+        let &(part, into) = self
+            .inputs
+            .get(input as usize)
+            .ok_or_else(|| cibucan::error::not_found("no such input"))?;
+        let mut count = 0u64;
+        let mut full = 0;
+        for at in 0..units.capacity() {
+            let Some(unit) = units.take(at) else {
+                continue;
+            };
+            match self.parts[part].put(into, unit) {
+                Ok(None) => count += 1,
+                Ok(Some(back)) => {
+                    let _ = units.put_at(at, back);
+                    full = moved::FULL;
+                    break;
+                }
+                Err(error) => {
+                    self.failed = Some(ProviderError::new(error.status, error.message()));
+                    return Err(error);
+                }
+            }
+        }
+        self.taken += count;
+        self.pump()?;
+        Ok(count | full)
+    }
+
+    fn pull(&mut self, output: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
+        self.pump()?;
+        let at = output as usize;
+        let Some(ready) = self.ready.get_mut(at) else {
+            return Ok(0);
+        };
+        let mut count = 0u64;
+        for slot in 0..units.capacity() {
+            if units.is_filled(slot) {
+                continue;
+            }
+            let Some(unit) = ready.pop_front() else {
+                break;
+            };
+            if let Err(unit) = units.put_at(slot, unit) {
+                ready.push_front(unit);
+                break;
+            }
+            count += 1;
+        }
+        self.given += count;
+        let mut answer = count;
+        if core::mem::take(&mut self.changed[at]) {
+            answer |= moved::CHANGED;
+        }
+        if self.ready[at].is_empty() && self.parts[self.last()].ended(output) {
+            answer |= moved::ENDED;
+        }
+        if count > 0 {
+            // Room was made: what waited behind it may move now.
+            self.pump()?;
+        }
+        Ok(answer)
+    }
+
+    fn end(&mut self, input: u32) -> Result<(), ProviderError> {
+        let &(part, into) = self
+            .inputs
+            .get(input as usize)
+            .ok_or_else(|| cibucan::error::not_found("no such input"))?;
+        self.parts[part].end(into)?;
+        self.pump()?;
+        (self.wake)();
+        Ok(())
+    }
+
+    fn outputs(&mut self) -> u32 {
+        let _ = self.pump();
+        u32::try_from(self.ready.len()).unwrap_or(u32::MAX)
+    }
+
+    fn describe(&mut self, output: u32) -> Result<Map, ProviderError> {
+        self.parts[self.last()]
+            .describe(output)
+            .ok_or_else(|| cibucan::error::not_found("that output is not described yet"))
+    }
+
+    fn progress(&mut self) -> Progress {
+        Progress {
+            taken: self.taken,
+            given: self.given,
+            ..Progress::default()
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.ready.clear();
+        for route in &mut self.routes {
+            route.held = None;
+        }
+        // Dropping the parts gives back every unit they hold and stops a split's thread; an empty copy stands in
+        // for the last, so the run still answers.
+        self.routes.clear();
+        self.inputs.clear();
+        self.parts.clear();
+        self.parts.push(Box::new(Download::new()));
+        self.failed = Some(cibucan::error::gone("cancelled"));
+    }
+}
+
+/// The parts this build makes for an edge's name.
+pub(crate) fn part_of(
+    library: &Library,
+    edge: &str,
+    holds: &[Limit],
+    asked: &Asked,
+    wake: Wake,
+) -> Result<Box<dyn Part>, ProviderError> {
+    let unknown = || cibucan::error::unsupported(&format!("no edge `{edge}` here"));
+    if edge == "split" {
+        return Ok(Box::new(Split::start(wake)?));
+    }
+    if edge == "decode" || edge == "decode.sound" {
+        return Ok(Box::new(Decode::new(None)));
+    }
+    if let Some(kind) = edge.strip_prefix("decode.") {
+        let device = library.device(kind).ok_or_else(unknown)?;
+        return Ok(Box::new(Decode::new(Some((device, kind.to_string())))));
+    }
+    if edge.starts_with("download.") {
+        return Ok(Box::new(Download::new()));
+    }
+    if edge == "filter.picture" {
+        return Ok(Box::new(Filter::new(true, holds.to_vec())));
+    }
+    if edge == "filter.sound" {
+        return Ok(Box::new(Filter::new(false, holds.to_vec())));
+    }
+    if let Some(name) = edge.strip_prefix("encode.") {
+        let picture = library.encodes_pictures(name).ok_or_else(unknown)?;
+        return Ok(Box::new(Encode::new(name, picture, asked.clone())));
+    }
+    if let Some(essence) = edge.strip_prefix("join2.") {
+        return Ok(Box::new(Join::new(essence, 2, wake)?));
+    }
+    if let Some(essence) = edge.strip_prefix("join.") {
+        return Ok(Box::new(Join::new(essence, 1, wake)?));
+    }
+    Err(unknown())
+}

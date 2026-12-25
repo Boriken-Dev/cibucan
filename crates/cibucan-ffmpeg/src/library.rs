@@ -24,7 +24,7 @@ use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use ffmpeg_next as ffmpeg;
 
 use crate::media::{Codec, ProcessSpec, TranscoderCapabilities, audio, container, video};
-use ffmpeg::format::context::Output;
+
 use ffmpeg::format::stream::Disposition;
 use ffmpeg::util::error::EAGAIN;
 use ffmpeg::{
@@ -71,10 +71,6 @@ const HANDED_ON: usize = 4;
 /// How many times in a row the input may fail to give a frame before it
 /// is given up on.
 const FAILED_READS: u32 = 64;
-
-/// A program's standard input and standard output, as FFmpeg names them.
-const INPUT: &str = "pipe:0";
-const OUTPUT: &str = "pipe:1";
 
 /// The worker's program, by the name it is installed with.
 pub const WORKER: &str = "cibucan-ffmpeg-worker";
@@ -126,6 +122,16 @@ fn started() -> Result<(), String> {
     }
 }
 
+/// The processor's encoder of a picture codec this build has: the one the command uses when there, else an
+/// LGPL one. A build of the libraries need not have the GPL ones.
+pub(crate) fn own_encoder(codec: &str) -> Option<&'static str> {
+    let all = crate::arguments::video_encoders(codec);
+    all.iter()
+        .copied()
+        .find(|name| encodes(name))
+        .or(all.first().copied())
+}
+
 /// Whether the libraries this process loaded have an encoder, by
 /// FFmpeg's name for it.
 pub fn encodes(encoder: &str) -> bool {
@@ -149,7 +155,7 @@ pub fn capabilities() -> Result<TranscoderCapabilities, String> {
     let audio = AUDIO_CODECS.iter().map(|codec| ("audio", *codec));
     let codecs: Vec<(&str, &str)> = video.chain(audio).collect();
     let encoders = codecs.iter().filter_map(|(media, codec)| {
-        let name = video_encoder(codec).or_else(|| audio_encoder(codec))?;
+        let name = own_encoder(codec).or_else(|| audio_encoder(codec))?;
         listed(media, codec, encoder::find_by_name(name))
     });
     let decoders = codecs
@@ -275,6 +281,8 @@ pub enum Sound {
         codec: String,
         /// The bitrate, in kilobits per second.
         kbps: u32,
+        /// At most this many channels: more are mixed down, to two or one.
+        channels: Option<u16>,
     },
 }
 
@@ -324,11 +332,16 @@ impl Conversion {
         if !CONTAINERS.contains(&to.as_str()) {
             return None;
         }
-        // Sound mixed or resampled, and a constant quality, are the command's.
-        let shaped = spec.stereo || spec.max_channels.is_some() || spec.max_sample_rate.is_some();
+        // Sound mixed down is mixed here when it is encoded; resampled, or a constant quality, is the command's.
+        let mixed = spec.stereo || spec.max_channels.is_some();
+        let shaped = (mixed && spec.audio_codec.is_none()) || spec.max_sample_rate.is_some();
         if shaped || spec.quality.is_some() {
             return None;
         }
+        let channels = match spec.max_channels {
+            Some(most) => Some(u16::try_from(most.clamp(1, 2)).unwrap_or(2)),
+            None => spec.stereo.then_some(2),
+        };
         let keep_clock = spec.keep_clock == Some(true);
         let encoding = |codec: String, keyframes: Keyframes| {
             // On the processor, with an encoder there is a name for.
@@ -369,6 +382,7 @@ impl Conversion {
             Some(codec) => Sound::Encoded {
                 codec: audio_encoder(codec).map(|_| codec.clone())?,
                 kbps: settings.audio_kbps,
+                channels,
             },
             None => Sound::AsItIs,
         };
@@ -407,7 +421,7 @@ impl Conversion {
     /// The encoders the conversion needs, by FFmpeg's names.
     pub fn encoders(&self) -> Vec<&'static str> {
         let picture = match &self.picture {
-            Picture::Encoded(encoding) | Picture::Blank(encoding) => video_encoder(&encoding.codec),
+            Picture::Encoded(encoding) | Picture::Blank(encoding) => own_encoder(&encoding.codec),
             _ => None,
         };
         let sound = match &self.sound {
@@ -423,7 +437,7 @@ impl Conversion {
     pub fn can_be_made(&self) -> bool {
         let picture = match &self.picture {
             Picture::Encoded(encoding) | Picture::Blank(encoding) => {
-                let own = video_encoder(&encoding.codec).into_iter();
+                let own = own_encoder(&encoding.codec).into_iter();
                 let systems = system_encoders(&encoding.codec).iter().copied();
                 own.chain(systems.filter(|_| encoding.system)).any(encodes)
             }
@@ -487,7 +501,16 @@ impl Conversion {
             "sound",
             Some(match &self.sound {
                 Sound::AsItIs => "copy".to_string(),
-                Sound::Encoded { codec, kbps } => format!("{codec}:{kbps}"),
+                Sound::Encoded {
+                    codec,
+                    kbps,
+                    channels: None,
+                } => format!("{codec}:{kbps}"),
+                Sound::Encoded {
+                    codec,
+                    kbps,
+                    channels: Some(most),
+                } => format!("{codec}:{kbps}:{most}"),
             }),
         );
         say("sounds", self.every_sound.then(|| "all".to_string()));
@@ -577,13 +600,27 @@ impl Conversion {
                 "codecs" => return Err(format!("`{word}` names no codecs there are")),
                 "sound" if value == "copy" => conversion.sound = Sound::AsItIs,
                 "sound" => {
+                    let (value, channels) = match value.splitn(3, ':').nth(2) {
+                        Some(most) => (
+                            value.rsplit_once(':').map_or(value, |(rest, _)| rest),
+                            Some(
+                                most.parse::<u16>()
+                                    .map_err(|_| format!("`{word}` names no channels"))?,
+                            ),
+                        ),
+                        None => (value, None),
+                    };
                     let encoded = value.split_once(':').and_then(|(codec, kbps)| {
                         audio_encoder(codec)?;
                         Some((codec.to_string(), kbps.parse().ok()?))
                     });
                     let (codec, kbps) =
                         encoded.ok_or_else(|| format!("`{word}` names no sound encoded here"))?;
-                    conversion.sound = Sound::Encoded { codec, kbps };
+                    conversion.sound = Sound::Encoded {
+                        codec,
+                        kbps,
+                        channels,
+                    };
                 }
                 "sounds" => conversion.every_sound = true,
                 "clock" => conversion.keep_clock = true,
@@ -651,7 +688,11 @@ impl Conversion {
     /// Converts `input` into `output`, both named as FFmpeg names what
     /// it opens, until the input is over. Returns then, or with why it
     /// could not go on.
-    pub fn run(&self, input: &str, output: &str) -> Result<(), String> {
+    pub fn run(
+        &self,
+        input: impl std::io::Read + Send + 'static,
+        output: impl std::io::Write + Send + 'static,
+    ) -> Result<(), String> {
         started()?;
         let mut options = Dictionary::new();
         // Broadcast streams arrive with errors and without a clean
@@ -671,9 +712,9 @@ impl Conversion {
         options.set("fflags", "+genpts+discardcorrupt");
         options.set("analyzeduration", look);
         options.set("probesize", look);
-        let mut read = format::input_with_dictionary(input, options)
+        let mut read = raw::input_from(Box::new(input), options)
             .map_err(|why| format!("the input could not be read: {why}"))?;
-        let written = format::output_as(output, &self.container)
+        let written = raw::output_to(Box::new(output), &self.container)
             .map_err(|why| format!("the output could not be opened: {why}"))?;
         // Where a container says once, up front, what its streams are,
         // the encoders say it there and not in every frame.
@@ -885,7 +926,8 @@ where
     W: IntoIterator<Item = String>,
 {
     say(Said::Errors);
-    let went = Conversion::from_words(words).and_then(|conversion| conversion.run(INPUT, OUTPUT));
+    let went = Conversion::from_words(words)
+        .and_then(|conversion| conversion.run(std::io::stdin(), std::io::stdout()));
     match went {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(why) => {
@@ -1045,7 +1087,7 @@ struct Slot {
 
 /// What the output is written to, and what waits for it to begin.
 struct Written {
-    output: Output,
+    output: raw::IoOutput,
     options: Vec<(&'static str, String)>,
     /// Whether the container names codecs its own way, so that what
     /// another called a stream handed on is to be forgotten.
@@ -1062,7 +1104,7 @@ struct Written {
 }
 
 impl Written {
-    fn new(output: Output, options: Vec<(&'static str, String)>, streams: usize) -> Written {
+    fn new(output: raw::IoOutput, options: Vec<(&'static str, String)>, streams: usize) -> Written {
         let slot = || Slot {
             wanted: true,
             described: None,
@@ -1648,6 +1690,8 @@ fn opened(
         }
         // The fastest presets of SVT-AV1; real time needs them.
         "libsvtav1" => options.set("preset", "10"),
+        // It drops pictures to keep to its rate unless told not to.
+        "libopenh264" => options.set("allow_skip_frames", "0"),
         // The system's own: each as soon as it has a picture, with none
         // held back to look ahead, and a picture marked as one a
         // decoder can begin at made one.
@@ -1807,7 +1851,7 @@ impl EncodedPicture {
         filtered: &frame::Video,
         base: Rational,
     ) -> Result<encoder::Video, String> {
-        let own = video_encoder(&self.encoding.codec).unwrap_or_default();
+        let own = own_encoder(&self.encoding.codec).unwrap_or_default();
         let mut why = format!("FFmpeg's libraries here have no `{own}` encoder");
         let like = Like {
             width: filtered.width(),
@@ -2052,6 +2096,8 @@ struct EncodedSound {
     /// FFmpeg's name for the encoder, and its bitrate.
     name: &'static str,
     kbps: u32,
+    /// At most this many channels.
+    channels: Option<u16>,
     described_first: bool,
     decoder: decoder::Audio,
     /// The filters, made for the sound as it is now.
@@ -2079,13 +2125,18 @@ impl Heard {
                     false => How::AsItIs(described),
                 }
             }
-            Sound::Encoded { codec, kbps } => {
+            Sound::Encoded {
+                codec,
+                kbps,
+                channels,
+            } => {
                 let decoder = codec::Context::from_parameters(stream.parameters())
                     .and_then(|context| context.decoder().audio())
                     .map_err(said("the sound cannot be decoded"))?;
                 How::Encoded(Box::new(EncodedSound {
                     name: audio_encoder(codec).ok_or("there is no encoder for the sound")?,
                     kbps: *kbps,
+                    channels: *channels,
                     described_first,
                     decoder,
                     graph: None,
@@ -2259,7 +2310,11 @@ impl EncodedSound {
             .flatten()
             .map(|layout| layout.bits())
             .collect();
-        let layout = layouts_for(sounding.channels)
+        let most = self
+            .channels
+            .unwrap_or(sounding.channels)
+            .min(sounding.channels.max(1));
+        let layout = layouts_for(most)
             .into_iter()
             .find(|layout| has.is_empty() || has.contains(&layout.bits()))
             .unwrap_or(ChannelLayout::STEREO);
@@ -2477,6 +2532,7 @@ mod tests {
         let aac = Sound::Encoded {
             codec: audio::AAC.to_string(),
             kbps: settings.audio_kbps,
+            channels: None,
         };
         assert_eq!(
             made,
@@ -2490,7 +2546,10 @@ mod tests {
                 tracks: Tracks::default(),
             }
         );
-        assert_eq!(made.encoders(), ["libx264", "aac"]);
+        assert_eq!(
+            made.encoders(),
+            [own_encoder("h264").expect("an encoder of H.264"), "aac"]
+        );
         // Sound that is not asked to be anything else is handed on.
         let handed_on = asked(|spec| spec.audio_codec = None);
         let made = Conversion::of(&handed_on, &settings).expect("the libraries make it");
@@ -2565,7 +2624,10 @@ mod tests {
             spec.audio_codec = Some(audio::OPUS.to_string());
             spec.max_fps_milli = Some(25_000);
         }));
-        assert_eq!(other.encoders(), ["libx265", "libopus"]);
+        assert_eq!(
+            other.encoders(),
+            [own_encoder("hevc").expect("an encoder of HEVC"), "libopus"]
+        );
         assert!(matches!(
             &other.picture,
             Picture::Encoded(Encoding {
@@ -2766,7 +2828,10 @@ mod tests {
             tracks: Tracks::default(),
         };
         conversion
-            .run(&path(&framed), &path(&boxed))
+            .run(
+                std::fs::File::open(path(&framed)).expect("the input"),
+                std::fs::File::create(path(&boxed)).expect("the output"),
+            )
             .expect("handed on");
 
         let read = format::input(&path(&boxed)).expect("an MP4");
@@ -2897,6 +2962,7 @@ mod tests {
             sound: Sound::Encoded {
                 codec: audio::MP3.to_string(),
                 kbps: 128,
+                channels: None,
             },
             ..plain.clone()
         };

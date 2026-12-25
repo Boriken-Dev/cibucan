@@ -5,8 +5,9 @@
 //! CIBUCAN_TEST_FFMPEG=/usr/bin/ffmpeg cargo test -p cibucan-ffmpeg --test real_ffmpeg -- --ignored
 //! ```
 //!
-//! Their inputs are made by that FFmpeg: a test picture and a tone, an interlaced MPEG-2 broadcast with AC-3 5.1,
-//! H.264 whose decoding times are not its presentation times, and a Matroska file.
+//! Their inputs are made by that FFmpeg with what it has, an LGPL build as well: a test picture and a tone, an
+//! interlaced MPEG-2 broadcast with AC-3 5.1, H.264 (with its pictures out of order where the encoder makes them so),
+//! and a Matroska file.
 
 use core::time::Duration;
 use std::io::{Read, Write};
@@ -24,6 +25,13 @@ use cibucan_media::{ByteConverter, Session, Spec, StreamSpec, downmix, readiness
 
 const TS: &str = "video/mp2t";
 
+/// One test at a time: one counts the processes this one started, and the others start some.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn ffmpeg() -> String {
     std::env::var("CIBUCAN_TEST_FFMPEG").expect("CIBUCAN_TEST_FFMPEG names ffmpeg")
 }
@@ -33,14 +41,14 @@ fn ffprobe() -> PathBuf {
     ffmpeg.with_file_name(format!("ffprobe{}", std::env::consts::EXE_SUFFIX))
 }
 
-/// The ways there are to run a conversion in this build.
+/// The ways there are to run a conversion in this build; `CIBUCAN_TEST_MODES` (a list, by commas) keeps some.
 fn modes() -> Vec<&'static str> {
     let mut modes = vec!["command"];
     if cfg!(feature = "library") {
-        modes.push("worker");
+        modes.extend(["worker", "library"]);
     }
-    if cfg!(all(feature = "library", unix)) {
-        modes.push("library");
+    if let Ok(kept) = std::env::var("CIBUCAN_TEST_MODES") {
+        modes.retain(|mode| kept.split(',').any(|named| named == *mode));
     }
     modes
 }
@@ -80,7 +88,32 @@ fn made(arguments: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-/// An interlaced MPEG-2 broadcast at 29.97 with AC-3 in 5.1, as a transport stream.
+/// The encoder of H.264 the build has, with what makes its pictures out of order where it can.
+fn h264() -> Vec<&'static str> {
+    let listed = Command::new(ffmpeg())
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .expect("ffmpeg runs");
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let has = |name: &str| listed.split_whitespace().any(|word| word == name);
+    if has("libx264") {
+        vec!["-c:v", "libx264", "-bf", "2"]
+    } else if has("libopenh264") {
+        vec![
+            "-c:v",
+            "libopenh264",
+            "-allow_skip_frames",
+            "0",
+            "-b:v",
+            "1M",
+        ]
+    } else {
+        panic!("this FFmpeg encodes no H.264")
+    }
+}
+
+/// An interlaced MPEG-2 broadcast at 29.97 with AC-3 in 5.1, as a transport stream: its fields are said top first
+/// and coded as fields.
 fn broadcast(seconds: u32) -> Vec<u8> {
     let picture = format!("testsrc=s=720x480:r=30000/1001:d={seconds}");
     let sound = format!("sine=f=440:d={seconds}");
@@ -94,11 +127,13 @@ fn broadcast(seconds: u32) -> Vec<u8> {
         "-i",
         &sound,
         "-vf",
-        "interlace=scan=tff",
+        "setfield=tff",
         "-c:v",
         "mpeg2video",
         "-flags",
         "+ilme+ildct",
+        "-top",
+        "1",
         "-b:v",
         "4M",
         "-af",
@@ -114,10 +149,10 @@ fn broadcast(seconds: u32) -> Vec<u8> {
 fn reordered(seconds: u32) -> Vec<u8> {
     let picture = format!("testsrc2=s=640x360:r=25:d={seconds}");
     let sound = format!("sine=d={seconds}");
-    made(&[
-        "-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &sound, "-c:v", "libx264", "-bf", "2",
-        "-g", "50", "-c:a", "aac", "-f", "mpegts",
-    ])
+    let mut arguments = vec!["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &sound];
+    arguments.extend(h264());
+    arguments.extend(["-g", "50", "-c:a", "aac", "-f", "mpegts"]);
+    made(&arguments)
 }
 
 /// A Matroska file with a keyframe a second, written where it can have cues.
@@ -140,9 +175,8 @@ fn matroska(seconds: u32) -> PathBuf {
             "-i",
             &sound,
         ])
+        .args(h264())
         .args([
-            "-c:v",
-            "libx264",
             "-g",
             "25",
             "-keyint_min",
@@ -193,8 +227,9 @@ fn probed(entries: &str, streams: &str, stream: &[u8]) -> Vec<String> {
         .expect("read");
     child.wait().expect("ended");
     writer.join().expect("written");
+    // A packet with side data ends its line with an empty field.
     said.lines()
-        .map(str::to_string)
+        .map(|line| line.trim_end_matches(',').to_string())
         .filter(|line| !line.is_empty())
         .collect()
 }
@@ -229,6 +264,7 @@ fn cut_at(stream: &[u8]) -> Vec<u64> {
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn the_engine_on_ffmpeg_passes_the_contract_suite_each_way() {
+    let _alone = alone();
     for mode in modes() {
         let case = Case {
             spec: spec(
@@ -247,6 +283,7 @@ fn the_engine_on_ffmpeg_passes_the_contract_suite_each_way() {
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_broadcast_comes_out_as_avc1_and_aac_and_its_first_bytes_within_seconds_each_way() {
+    let _alone = alone();
     let input = broadcast(8);
     for mode in modes() {
         let engine = engine(mode);
@@ -311,6 +348,7 @@ fn a_broadcast_comes_out_as_avc1_and_aac_and_its_first_bytes_within_seconds_each
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_conversion_begun_at_a_time_is_stamped_there_and_cut_like_one_begun_at_the_start_each_way() {
+    let _alone = alone();
     let file = matroska(20);
     let whole = std::fs::read(&file).expect("the file");
     let from = "video/x-matroska; codecs=\"avc1, mp4a.40.2\"";
@@ -344,13 +382,27 @@ fn a_conversion_begun_at_a_time_is_stamped_there_and_cut_like_one_begun_at_the_s
             later[0].abs_diff(begins) <= FRAME_MS,
             "{mode}: {later:?} from {begins}"
         );
-        // After its first piece, it is cut where the conversion from the start is.
+        // After its first piece, it is cut where the conversion from the start is. The command counts an input
+        // from its earliest track, which is sound primed ahead of the picture here: within a frame of it, then.
         let after: Vec<u64> = from_the_start
             .iter()
             .copied()
             .filter(|time| *time > later[0])
             .collect();
-        assert_eq!(&later[1..], &after[..], "{mode}");
+        assert_eq!(
+            later.len() - 1,
+            after.len(),
+            "{mode}: {later:?} and {from_the_start:?}"
+        );
+        for (cut, whole) in later[1..].iter().zip(&after) {
+            match mode {
+                "command" => assert!(
+                    cut.abs_diff(*whole) <= FRAME_MS,
+                    "{mode}: {later:?} and {after:?}"
+                ),
+                _ => assert_eq!(cut, whole, "{mode}: {later:?} and {after:?}"),
+            }
+        }
     }
     let _ = std::fs::remove_file(file);
 }
@@ -358,6 +410,7 @@ fn a_conversion_begun_at_a_time_is_stamped_there_and_cut_like_one_begun_at_the_s
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_picture_already_h264_is_copied_not_encoded_again_each_way() {
+    let _alone = alone();
     let input = reordered(6);
     for mode in modes() {
         let output = convert(
@@ -376,6 +429,7 @@ fn a_picture_already_h264_is_copied_not_encoded_again_each_way() {
 }
 
 /// The processes this one started that are still there.
+#[cfg(target_os = "linux")]
 fn children() -> Vec<String> {
     let mut found = Vec::new();
     for task in std::fs::read_dir("/proc/self/task").expect("tasks") {
@@ -386,9 +440,32 @@ fn children() -> Vec<String> {
     found
 }
 
+/// The processes this one started that are still there, as the system's own tool lists them.
+#[cfg(not(target_os = "linux"))]
+fn children() -> Vec<String> {
+    let parent = std::process::id().to_string();
+    let listed = if cfg!(windows) {
+        let filter = format!("ParentProcessId={parent}");
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "Get-CimInstance Win32_Process -Filter '{filter}' | Where-Object ProcessId -ne $PID | ForEach-Object ProcessId"
+            ))
+            .output()
+    } else {
+        Command::new("pgrep").args(["-P", &parent]).output()
+    }
+    .expect("the processes listed");
+    String::from_utf8_lossy(&listed.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_session_dropped_part_way_leaves_no_process_behind() {
+    let _alone = alone();
     let input = broadcast(4);
     for mode in modes().into_iter().filter(|mode| *mode != "library") {
         let engine = engine(mode);
@@ -419,6 +496,7 @@ fn a_session_dropped_part_way_leaves_no_process_behind() {
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_session_nobody_reads_stops_taking_input() {
+    let _alone = alone();
     let input = broadcast(60);
     for mode in modes() {
         let engine = engine(mode);
