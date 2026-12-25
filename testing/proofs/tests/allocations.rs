@@ -125,20 +125,26 @@ fn a_running_flow_allocates_nothing_per_unit_by_hand_in_memory_and_in_batches() 
     }
 }
 
-/// Runs `units` units through two pass-through stages on the runner's threads; answers the allocations made.
-fn on_threads(units: u64) -> u64 {
+/// Runs `units` units through two pass-through stages on the runner's threads, the first changing its description
+/// after 50 units (the same place in every run: what a change costs depends on where it lands, never on the units
+/// after it), in a flow of units that stand alone, `live` or not; answers the allocations made.
+fn on_threads(units: u64, live: bool) -> u64 {
     let before = allocations();
     let feed = PoolFeed::new(32, 64, units);
     let out = feed.out();
     let mut chain = Chain::new(Options {
         depth: 8,
         batch: 8,
-        live: false,
+        live,
     });
-    let fed = chain.feed(Box::new(feed));
+    let mut alone = Map::new();
+    alone.set(cibucan::model::property::ALONE, true);
+    let mut changed = alone.clone();
+    changed.set(cibucan::testing::TURN, 1_u64);
+    let fed = chain.described_feed(Box::new(feed), alone.clone());
     let (a, b) = (Waker::new(), Waker::new());
     let first = chain.stage(
-        into_run(PassFlow::new(Map::new(), 16, a.signal())),
+        into_run(PassFlow::new(alone.clone(), 16, a.signal()).changing(50, changed)),
         vec![Source {
             stage: None,
             at: fed,
@@ -146,7 +152,7 @@ fn on_threads(units: u64) -> u64 {
         a,
     );
     let second = chain.stage(
-        into_run(PassFlow::new(Map::new(), 16, b.signal())),
+        into_run(PassFlow::new(alone, 16, b.signal())),
         vec![Source {
             stage: Some(first),
             at: 0,
@@ -162,9 +168,11 @@ fn on_threads(units: u64) -> u64 {
         Box::new(drain.clone()),
         0,
     );
-    let ended = chain.start().expect("starts").wait();
+    let running = chain.start().expect("starts");
+    let drops = running.drops();
+    let ended = running.wait();
     assert!(matches!(ended, Ended::Finished), "{ended:?}");
-    assert_eq!(drain.units.load(Ordering::Acquire), units);
+    assert_eq!(drain.units.load(Ordering::Acquire) + drops.total(), units);
     assert_eq!(out(), 0, "every buffer is back");
     allocations() - before
 }
@@ -175,13 +183,18 @@ fn a_chain_on_threads_allocates_the_same_for_a_hundred_units_as_for_twenty_thous
         let _alone = ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Setting up a chain allocates (threads, queues, slots): that much, and not one more for each unit.
-        let _ = on_threads(100);
-        let few = on_threads(100);
-        let many = on_threads(20_000);
-        assert!(
-            many <= few + 8,
-            "{few} allocations for 100 units against {many} for 20000: allocation per unit"
-        );
+        // Setting up a chain allocates (threads, queues, slots), and so does a change of description, once: that
+        // much, and not one more for each unit, whether a live chain drops or not.
+        for live in [false, true] {
+            // The count is the process's: the harness may allocate meanwhile (another test's report), which only
+            // adds. The least of three runs is the chain's own.
+            let _ = on_threads(100, live);
+            let few = (0..3).map(|_| on_threads(100, live)).min().unwrap_or(0);
+            let many = (0..3).map(|_| on_threads(20_000, live)).min().unwrap_or(0);
+            assert!(
+                many <= few + 8,
+                "{few} allocations for 100 units against {many} for 20000, live {live}: allocation per unit"
+            );
+        }
     });
 }

@@ -118,6 +118,7 @@ dependencies = [
  "cibucan-ffmpeg",
  "cibucan-kit",
  "cibucan-media",
+ "cibucan-text",
 ]
 
 [[package]]

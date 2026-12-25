@@ -13,6 +13,12 @@ cibucan = { workspace = true }
 cibucan-media = { workspace = true }
 cibucan-kit = { workspace = true }
 cibucan-ffmpeg = { workspace = true }
+cibucan-text = { workspace = true }
+
+# Its test runs with the workspace's: a host driving a run on its own thread.
+[[example]]
+name = "on_this_thread"
+test = true
 
 [lints]
 workspace = true

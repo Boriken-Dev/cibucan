@@ -251,11 +251,13 @@ impl Flow for PassFlow {
     }
 
     fn pull(&mut self, _output: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
-        // A change whose first unit is next is given now, before it.
+        // A change whose first unit is next is given now, before it; once everything was given, every change left
+        // is (a live chain may have dropped the units it was to come before).
+        let over = self.queue.poll() & readiness::ENDED != 0;
         while self
             .changes
             .front()
-            .is_some_and(|(from, _)| *from <= self.queue.given())
+            .is_some_and(|(from, _)| over || *from <= self.queue.given())
         {
             if let Some((_, description)) = self.changes.pop_front() {
                 self.description = description;
