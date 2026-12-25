@@ -23,12 +23,12 @@ pub mod unit;
 pub mod testing;
 
 pub use flow::{Flow, Moved, RunHandle, into_run};
-pub use kinds::{Run, Signal, Step, moved, readiness};
+pub use kinds::{Run, Signal, Step, Target, moved, readiness};
 pub use model::{
-    Described, Edge, Edges, Input, Limit, Need, Notice, Obeys, Open, Output, Progress,
+    Ask, Described, Edge, Edges, Input, Limit, Need, Notice, Obeys, Open, Output, Progress,
 };
 pub use plan::{NoWay, Plan, Request, Source, Stage, Want, plan};
-pub use run::{Chain, Drain, Ended, Feed, Options, Running, Waker};
+pub use run::{Chain, Drain, Drops, Ended, Feed, Options, Running, Taker, Waker};
 pub use unit::{Batch, Pool, Slots, Unit};
 
 /// The prefix of every kind here, and of every crate of the family: a host scanning a directory keeps the libraries
@@ -45,4 +45,5 @@ pub const KINDS: &[guatiao::library::kind::Describe] = &[
     <dyn Step as guatiao::library::Kind>::describe,
     <dyn Run as guatiao::library::Kind>::describe,
     <dyn Signal as guatiao::library::Kind>::describe,
+    <dyn Target as guatiao::library::Kind>::describe,
 ];

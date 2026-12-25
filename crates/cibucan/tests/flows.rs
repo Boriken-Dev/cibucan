@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use cibucan::guatiao::library::Kind;
 use cibucan::guatiao::library::kind::{kind_document, undescribed_kinds};
 use cibucan::guatiao::{Alloc, Map, Schema, Value};
-use cibucan::{KINDS, Run, Signal, Step};
+use cibucan::{KINDS, Run, Signal, Step, Target};
 use guatiao_serde::Presentation;
 use guatiao_serde::text::json;
 
@@ -134,6 +134,7 @@ fn every_kind_has_the_table_built_steps_were_built_against() {
         table::<dyn Step>(),
         table::<dyn Run>(),
         table::<dyn Signal>(),
+        table::<dyn Target>(),
     ];
     assert_eq!(
         tables, PINNED,
@@ -141,10 +142,11 @@ fn every_kind_has_the_table_built_steps_were_built_against() {
     );
 }
 
-const PINNED: [(&str, bool, u32); 3] = [
-    ("cibucan_converter", false, 2_247_534_507),
-    ("cibucan_run", true, 1_724_230_820),
+const PINNED: [(&str, bool, u32); 4] = [
+    ("cibucan_converter", false, 2_246_187_106),
+    ("cibucan_run", true, 2_210_935_257),
     ("cibucan_signal", true, 285_977_336),
+    ("cibucan_target", true, 1_993_324_860),
 ];
 
 fn required<T: Schema>() -> Vec<String> {

@@ -54,7 +54,7 @@ impl Part {
 
 /// What holds a unit's buffers, and how it gives them back. `release` is called exactly once for every unit, from
 /// whichever thread holds it last; `ready` answers whether a surface may be read now, and never sleeps; `share`
-/// makes another unit on the same buffers.
+/// makes another unit on the same buffers; `present` shows it and gives it back in one call.
 #[repr(C)]
 #[derive(Debug)]
 pub struct OwnerTable {
@@ -73,6 +73,10 @@ pub struct OwnerTable {
     pub share: Option<
         unsafe extern "C" fn(ctx: *mut c_void, unit: *const RawUnit, out: *mut RawUnit) -> i32,
     >,
+    /// Shows the unit where its surface kind shows units (the target its run was opened with) and gives it back:
+    /// 0 when it did, and `release` is then never called for it; negative when it cannot, and the unit is still
+    /// held. Null: this owner's units are not shown, only read. From any thread, like `release`.
+    pub present: Option<unsafe extern "C" fn(ctx: *mut c_void, unit: *mut RawUnit) -> i32>,
 }
 
 /// One unit as it crosses: fixed size, no name, no map, no text. Valid for any bit pattern; a slot whose `owner` is
@@ -136,8 +140,9 @@ const _: () = assert!(core::mem::offset_of!(RawUnit, detail_len) == 216);
 const _: () = assert!(core::mem::offset_of!(RawUnit, owner) == 224);
 const _: () = assert!(core::mem::offset_of!(RawUnit, token) == 240);
 const _: () = assert!(align_of::<RawUnit>() == 8);
-const _: () = assert!(size_of::<OwnerTable>() == 32);
+const _: () = assert!(size_of::<OwnerTable>() == 40);
 const _: () = assert!(core::mem::offset_of!(OwnerTable, share) == 24);
+const _: () = assert!(core::mem::offset_of!(OwnerTable, present) == 32);
 
 impl RawUnit {
     /// An empty slot.
@@ -191,6 +196,13 @@ pub trait Owner: Send + Sync + 'static {
         let _ = unit;
         None
     }
+
+    /// Shows `unit` and gives its buffers back, as [`release`](Owner::release) would, which is then not called:
+    /// `true` when it did. `false`, the default, leaves the unit held.
+    fn present(&self, unit: &RawUnit) -> bool {
+        let _ = unit;
+        false
+    }
 }
 
 struct Tables<O>(PhantomData<O>);
@@ -202,7 +214,26 @@ impl<O: Owner> Tables<O> {
         release: release_shim::<O>,
         ready: Some(ready_shim::<O>),
         share: Some(share_shim::<O>),
+        present: Some(present_shim::<O>),
     };
+}
+
+/// # Safety
+///
+/// As [`release_shim`]: on 0 the count taken for this unit is given back here, and `release` is never called for it.
+unsafe extern "C" fn present_shim<O: Owner>(ctx: *mut c_void, unit: *mut RawUnit) -> i32 {
+    // SAFETY: the unit holds a count on the owner until it is released or shown, so the pointer is live.
+    let owner = unsafe { &*ctx.cast_const().cast::<O>() };
+    // SAFETY: `unit` is valid for reading by this function's contract.
+    let raw = unsafe { &*unit };
+    let shown = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| owner.present(raw)))
+        .unwrap_or(false);
+    if !shown {
+        return -1;
+    }
+    // SAFETY: shown, the unit is given back: the count taken for it in `owned_by` or `share_shim` goes, once.
+    drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<O>()) });
+    0
 }
 
 /// # Safety
@@ -397,6 +428,29 @@ impl Unit {
         out.flags &= !crate::unit::flags::WRITABLE;
         // SAFETY: the owner made `out` a unit of its own, to be released once, by its table's contract.
         unsafe { Unit::from_raw(out) }
+    }
+
+    /// Shows it where its surface kind shows units, and gives it back: what a receiver does with a unit that is
+    /// shown rather than read (one still inside a device, shown on the target its run was opened with). Handed back
+    /// in `Err` when its owner shows nothing, or could not now.
+    pub fn present(self) -> Result<(), Unit> {
+        // SAFETY: a held unit's owner table is live until it is released.
+        let table = unsafe { &*self.raw.owner };
+        if (table.size as usize) < core::mem::offset_of!(OwnerTable, present) + size_of::<usize>() {
+            return Err(self);
+        }
+        let Some(present) = table.present else {
+            return Err(self);
+        };
+        let mut raw = self.raw;
+        // SAFETY: the table's contract: `present` may be called on a held unit from any thread; on 0 it was given
+        // back, so the record is forgotten without a release.
+        let answer = unsafe { present(raw.ctx, &mut raw) };
+        if answer < 0 {
+            return Err(self);
+        }
+        core::mem::forget(self);
+        Ok(())
     }
 
     /// A copy of a unit in memory, its parts and detail in memory of its own, writable: what a tee does for an
@@ -797,6 +851,66 @@ pub fn unit_of_handle<O: Owner>(
     unsafe { Unit::owned_by(owner, raw) }
 }
 
+/// The owner of a unit [`counted`]: the unit it stands for, given back with it.
+struct Counted {
+    inner: RawUnit,
+    out: Arc<core::sync::atomic::AtomicI64>,
+}
+
+// SAFETY: `inner` is a unit held, which may be given back from any thread (its owner's contract).
+unsafe impl Send for Counted {}
+// SAFETY: as above; through `&Counted` only the owner's `ready` and `present`, callable from any thread, are reached.
+unsafe impl Sync for Counted {}
+
+impl Counted {
+    /// The unit it stands for, to be given back or shown once.
+    fn take(&self) -> core::mem::ManuallyDrop<Unit> {
+        core::mem::ManuallyDrop::new(Unit { raw: self.inner })
+    }
+}
+
+impl Owner for Counted {
+    fn release(&self, _unit: &RawUnit) {
+        self.out.fetch_sub(1, Ordering::AcqRel);
+        drop(core::mem::ManuallyDrop::into_inner(self.take()));
+    }
+
+    fn ready(&self, _unit: &RawUnit) -> i32 {
+        self.take().ready()
+    }
+
+    fn present(&self, _unit: &RawUnit) -> bool {
+        let inner = core::mem::ManuallyDrop::into_inner(self.take());
+        match inner.present() {
+            Ok(()) => {
+                self.out.fetch_sub(1, Ordering::AcqRel);
+                true
+            }
+            Err(inner) => {
+                core::mem::forget(inner);
+                false
+            }
+        }
+    }
+}
+
+/// `unit` on the same buffers, counted: `out` goes up by one now and down by one when it is given back or shown,
+/// whoever does it and from whatever thread. For a suite that checks a step gives back every unit it was offered.
+/// Allocates; it is never shared.
+pub fn counted(unit: Unit, out: &Arc<core::sync::atomic::AtomicI64>) -> Unit {
+    out.fetch_add(1, Ordering::AcqRel);
+    let inner = unit.into_raw();
+    let owner = Arc::new(Counted {
+        inner,
+        out: Arc::clone(out),
+    });
+    let mut raw = inner;
+    raw.flags &= !crate::unit::flags::WRITABLE;
+    // SAFETY: the parts and detail are the inner unit's, valid while it is held, which is until this unit is given
+    // back; not writable, so nothing writes them through this one.
+    unsafe { Unit::owned_by(&owner, raw) }
+}
+
 /// Units a caller owns, in slots made once: what it offers a run, or the room a run fills. Dropping it gives back
 /// every unit still in it.
 pub struct Slots {
@@ -1180,6 +1294,7 @@ mod tests {
             release,
             ready: None,
             share: None,
+            present: None,
         };
         let mut raw = RawUnit::EMPTY;
         raw.owner = &OLD;
@@ -1188,6 +1303,55 @@ mod tests {
         assert!(unit.share().is_none());
         assert_eq!(unit.ready(), 1);
         assert!(unit.detail().is_empty());
+        let unit = unit
+            .present()
+            .expect_err("a table of 24 bytes shows nothing");
+        drop(unit);
+    }
+
+    #[test]
+    fn a_unit_shown_is_given_back_once_by_its_owner_and_never_released() {
+        #[derive(Default)]
+        struct Shows {
+            shown: AtomicUsize,
+            released: AtomicUsize,
+            refuse: core::sync::atomic::AtomicBool,
+        }
+        impl Owner for Shows {
+            fn release(&self, _: &RawUnit) {
+                self.released.fetch_add(1, Ordering::AcqRel);
+            }
+            fn present(&self, _: &RawUnit) -> bool {
+                if self.refuse.load(Ordering::Acquire) {
+                    return false;
+                }
+                self.shown.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+        }
+        let owner = Arc::new(Shows::default());
+        let unit = unit_of_handle(&owner, crate::unit::buffer::SURFACE, &[Part::EMPTY], 1, 0);
+        unit.present().expect("shown");
+        assert_eq!(owner.shown.load(Ordering::Acquire), 1);
+        assert_eq!(owner.released.load(Ordering::Acquire), 0);
+        assert_eq!(
+            Arc::strong_count(&owner),
+            1,
+            "the unit's count went with it"
+        );
+        owner.refuse.store(true, Ordering::Release);
+        let unit = unit_of_handle(&owner, crate::unit::buffer::SURFACE, &[Part::EMPTY], 1, 1);
+        let back = unit.present().expect_err("not shown");
+        // Given back unshown from another thread, after whatever made it is gone.
+        std::thread::spawn(move || drop(back))
+            .join()
+            .expect("joined");
+        assert_eq!(owner.released.load(Ordering::Acquire), 1);
+        assert_eq!(Arc::strong_count(&owner), 1);
+        // Unshown units of a pool cannot be shown.
+        let pool = Pool::new(1, 4);
+        let unit = pool.take().expect("a unit");
+        assert!(unit.present().is_err());
     }
 
     #[test]

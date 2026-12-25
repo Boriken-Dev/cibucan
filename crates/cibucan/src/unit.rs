@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub use crate::raw::{
-    Batch, MAX_PARTS, NotABatch, Owner, OwnerTable, Part, Pool, RawUnit, Slots, Unit,
+    Batch, MAX_PARTS, NotABatch, Owner, OwnerTable, Part, Pool, RawUnit, Slots, Unit, counted,
     unit_of_handle, unit_of_vec,
 };
 
@@ -30,6 +30,8 @@ pub mod flags {
     pub const WRITABLE: u32 = 1 << 3;
     /// Memory its lender wants filled: put in the room a run fills, written there, and handed back to the lender.
     pub const LENT: u32 = 1 << 4;
+    /// The first unit after its flow's description changed: it and every unit after it are read by the new one.
+    pub const CHANGED: u32 = 1 << 5;
 }
 
 /// What a unit's parts are.

@@ -51,6 +51,22 @@ pub mod seek {
     pub const BY_POSITION: &str = "by_position";
 }
 
+/// The properties the core itself reads in any flow's description, whatever its form. There is one.
+pub mod property {
+    /// `true` when every unit of the flow stands alone: losing one harms no other. A live chain drops the oldest
+    /// unit of a full queue only for such a flow, and makes the producer of any other wait. Absent, or anything but
+    /// `true`: they do not.
+    pub const ALONE: &str = "alone";
+}
+
+/// Whether a flow described by `description` has units that stand alone ([`property::ALONE`]).
+pub fn stands_alone(description: &Map) -> bool {
+    description
+        .get(property::ALONE)
+        .and_then(|value| bool::from_value(value).ok())
+        .unwrap_or(false)
+}
+
 /// The properties of the core's own form, [`BYTES`](crate::BYTES).
 pub mod bytes {
     /// What the bytes are: an open name the type's owner gives. Text.
@@ -196,6 +212,10 @@ pub struct Obeys {
     /// The comparisons it can be held to: [`compare`].
     #[map(default)]
     pub compare: Vec<String>,
+    /// Whether the limit may also change while it runs ([`Run::hold`](crate::kinds::Run::hold)), not only when it
+    /// opens.
+    #[map(default)]
+    pub changes: bool,
 }
 
 impl Obeys {
@@ -204,7 +224,15 @@ impl Obeys {
         Obeys {
             property: property.to_string(),
             compare: compare.iter().map(ToString::to_string).collect(),
+            changes: false,
         }
+    }
+
+    /// The same, the limit also changed while it runs.
+    #[must_use]
+    pub fn changing(mut self) -> Obeys {
+        self.changes = true;
+        self
     }
 
     /// Whether it can hold `limit`.
@@ -305,6 +333,13 @@ impl Output {
     #[must_use]
     pub fn obeying(mut self, property: &str, compare: &[&str]) -> Output {
         self.obeys.push(Obeys::new(property, compare));
+        self
+    }
+
+    /// The same, obeying limits on `property` when it opens and as they change while it runs.
+    #[must_use]
+    pub fn obeying_changes(mut self, property: &str, compare: &[&str]) -> Output {
+        self.obeys.push(Obeys::new(property, compare).changing());
         self
     }
 
@@ -409,6 +444,32 @@ pub struct Open {
     /// The step's own options, under its own schema.
     #[map(default)]
     pub options: Map,
+}
+
+/// A request a step makes of what feeds it ([`Run::asking`](crate::kinds::Run::asking)), by an open name its
+/// form's owner declares: a runner hands it to the step before, as [`Run::ask`](crate::kinds::Run::ask) on the
+/// output that feeds `input`.
+#[derive(Debug, Clone, Default, PartialEq, ToValue, FromValue, Schema)]
+pub struct Ask {
+    /// The input it is about.
+    #[map(default)]
+    pub input: u32,
+    /// What it asks.
+    pub name: String,
+    /// What it needs with it; null when nothing.
+    #[map(default)]
+    pub value: Value,
+}
+
+impl Ask {
+    /// `name` of what feeds `input`, with nothing more.
+    pub fn new(input: u32, name: &str) -> Ask {
+        Ask {
+            input,
+            name: name.to_string(),
+            value: Value::null(),
+        }
+    }
 }
 
 /// How far a run is.

@@ -7,12 +7,13 @@
 #![forbid(unsafe_code)]
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
-use guatiao::Map;
 use guatiao::library::{Object, ProviderError};
+use guatiao::{Map, Value};
 
 use crate::kinds::{Run, Signal, moved};
-use crate::model::Progress;
+use crate::model::{Ask, Limit, Progress};
 use crate::unit::{Batch, Slots};
 
 /// A run, as a step writes it in Rust. Every method answers at once; `signal`, given at open, is what it calls when
@@ -60,6 +61,46 @@ pub trait Flow: Send + 'static {
 
     /// Ends it now, giving back what it holds.
     fn cancel(&mut self) {}
+
+    /// Input `input`'s description is now `description`, for every unit offered after this: see
+    /// [`Run::described`]. Unsupported by default: a flow that reads its input's description says what it does.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported when it cannot go on with it.
+    fn described(&mut self, input: u32, description: &Map) -> Result<(), ProviderError> {
+        let _ = (input, description);
+        Err(crate::error::unsupported(
+            "this run takes no change of its input",
+        ))
+    }
+
+    /// Holds output `output` to `limit` from now on: see [`Run::hold`].
+    ///
+    /// # Errors
+    ///
+    /// Unsupported, the default, for a property it cannot change while it runs.
+    fn hold(&mut self, output: u32, limit: Limit) -> Result<(), ProviderError> {
+        let _ = (output, limit);
+        Err(crate::error::unsupported(
+            "this run takes no limit while it runs",
+        ))
+    }
+
+    /// A request about output `output`: see [`Run::ask`].
+    ///
+    /// # Errors
+    ///
+    /// Unsupported, the default, for a name it does not know.
+    fn ask(&mut self, output: u32, name: &str, value: &Value) -> Result<(), ProviderError> {
+        let _ = (output, name, value);
+        Err(crate::error::unsupported("this run knows no request"))
+    }
+
+    /// What it asks of what feeds it, each given once: see [`Run::asking`].
+    fn asking(&mut self) -> Vec<Ask> {
+        Vec::new()
+    }
 }
 
 /// `flow` as the run a step's `open` answers.
@@ -113,6 +154,22 @@ impl<F: Flow> Run for Adapter<F> {
         self.0.cancel();
         Ok(())
     }
+
+    fn described(&mut self, input: u32, description: &Map) -> Result<(), ProviderError> {
+        self.0.described(input, description)
+    }
+
+    fn hold(&mut self, output: u32, limit: Limit) -> Result<(), ProviderError> {
+        self.0.hold(output, limit)
+    }
+
+    fn ask(&mut self, output: u32, name: &str, value: &Value) -> Result<(), ProviderError> {
+        self.0.ask(output, name, value)
+    }
+
+    fn asking(&mut self) -> Result<Vec<Ask>, ProviderError> {
+        Ok(self.0.asking())
+    }
 }
 
 /// A run a caller drives, moving its own [`Slots`].
@@ -137,6 +194,8 @@ pub struct Moved {
     pub changed: bool,
     /// The input takes nothing more now.
     pub full: bool,
+    /// It asks something of what feeds it: take it with [`RunHandle::asking`].
+    pub asks: bool,
 }
 
 impl Moved {
@@ -146,6 +205,7 @@ impl Moved {
             ended: answer & moved::ENDED != 0,
             changed: answer & moved::CHANGED != 0,
             full: answer & moved::FULL != 0,
+            asks: answer & moved::ASKS != 0,
         }
     }
 }
@@ -232,6 +292,42 @@ impl RunHandle {
     /// The run failed while ending.
     pub fn cancel(&mut self) -> Result<(), ProviderError> {
         self.run.cancel()
+    }
+
+    /// Input `input`'s description is now `description`, for every unit offered after this.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported when the run cannot go on with it: plan anew.
+    pub fn described(&mut self, input: u32, description: &Map) -> Result<(), ProviderError> {
+        self.run.described(input, description)
+    }
+
+    /// Holds output `output` to `limit` from now on.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported for a property it cannot change while it runs; bad value for a limit it cannot hold.
+    pub fn hold(&mut self, output: u32, limit: Limit) -> Result<(), ProviderError> {
+        self.run.hold(output, limit)
+    }
+
+    /// Asks `name` of output `output`, with `value`.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported for a name it does not know.
+    pub fn ask(&mut self, output: u32, name: &str, value: &Value) -> Result<(), ProviderError> {
+        self.run.ask(output, name, value)
+    }
+
+    /// What it asks of what feeds it, each once.
+    ///
+    /// # Errors
+    ///
+    /// The run failed.
+    pub fn asking(&mut self) -> Result<Vec<Ask>, ProviderError> {
+        self.run.asking()
     }
 }
 

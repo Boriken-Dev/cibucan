@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use guatiao::library::{Object, ProviderError};
 use guatiao::{Map, Value};
 
-use crate::model::{Edges, Notice, Open, Progress};
+use crate::model::{Ask, Edges, Limit, Notice, Open, Progress};
 
 /// What [`Run::poll`] answers: a bit for each state that holds now.
 pub mod readiness {
@@ -23,6 +23,8 @@ pub mod readiness {
     pub const ENDED: u32 = 1 << 2;
     /// An output's description changed, or an output was added: ask the run's `describe` and `outputs`.
     pub const CHANGED: u32 = 1 << 3;
+    /// It asks something of what feeds it: take its requests with [`Run::asking`](super::Run::asking).
+    pub const ASKS: u32 = 1 << 4;
 }
 
 /// What [`Run::pull`] and [`Run::offer`] answer: the count of units moved in the low 32 bits, these in the high.
@@ -33,6 +35,8 @@ pub mod moved {
     pub const CHANGED: u64 = 1 << 33;
     /// The input takes nothing more now.
     pub const FULL: u64 = 1 << 34;
+    /// It asks something of what feeds it: take its requests with [`Run::asking`](super::Run::asking).
+    pub const ASKS: u64 = 1 << 35;
 
     /// The count of units of an answer.
     pub const fn count(answer: u64) -> u32 {
@@ -58,6 +62,22 @@ pub trait Step: Send + Sync {
         open: Open,
         signal: Object<dyn Signal>,
     ) -> Result<Object<dyn Run>, ProviderError>;
+
+    /// Starts a run as [`open`](Step::open) does, its units shown on `target`: a surface of the application's,
+    /// held by reference for the run and let go when the run is dropped. Only a step whose output's surface kind
+    /// shows units somewhere ([`Unit::present`](crate::unit::Unit::present)) takes one; any other answers
+    /// unsupported, which is the default.
+    fn open_to(
+        &self,
+        open: Open,
+        signal: Object<dyn Signal>,
+        target: Object<dyn Target>,
+    ) -> Result<Object<dyn Run>, ProviderError> {
+        let _ = (open, signal, target);
+        Err(crate::error::unsupported(
+            "this step shows nothing on a target",
+        ))
+    }
 
     /// What it uses that is somebody else's, for a host to show.
     fn notices(&self) -> Result<Vec<Notice>, ProviderError> {
@@ -110,6 +130,52 @@ pub trait Run: Send {
 
     /// Ends it now: what it holds is given back, nothing more moves.
     fn cancel(&mut self) -> Result<(), ProviderError>;
+
+    /// Input `input`'s description is now `description`: it holds for every unit offered after this call and for
+    /// none offered before. Given when it changes, and before the first unit when the run was opened with less
+    /// than the flow turned out to say. A run that cannot go on with it answers unsupported, and its runner ends
+    /// the chain naming it, so a host can plan anew. The default answers unsupported.
+    fn described(&mut self, input: u32, description: &Map) -> Result<(), ProviderError> {
+        let _ = (input, description);
+        Err(crate::error::unsupported(
+            "this run takes no change of its input",
+        ))
+    }
+
+    /// Holds output `output` to `limit` from now on, while it runs: only a property its edge's output
+    /// [obeys](crate::model::Obeys::changes) as one that may change. Unsupported otherwise, which is the default;
+    /// bad value for a limit it obeys and cannot hold.
+    fn hold(&mut self, output: u32, limit: Limit) -> Result<(), ProviderError> {
+        let _ = (output, limit);
+        Err(crate::error::unsupported(
+            "this run takes no limit while it runs",
+        ))
+    }
+
+    /// A request about output `output`, by an open name its form's owner declares, with what it needs (null when
+    /// nothing). Unsupported for a name it does not know, which is the default: a runner then hands a request that
+    /// came from a later step on to what feeds this one.
+    fn ask(&mut self, output: u32, name: &str, value: &Value) -> Result<(), ProviderError> {
+        let _ = (output, name, value);
+        Err(crate::error::unsupported("this run knows no request"))
+    }
+
+    /// What it asks of what feeds it, each given once: said by [`readiness::ASKS`] and [`moved::ASKS`], and by its
+    /// signal. Empty by default.
+    fn asking(&mut self) -> Result<Vec<Ask>, ProviderError> {
+        Ok(Vec::new())
+    }
+}
+
+/// A surface of the application's that a run shows units on ([`Step::open_to`]): a window, a view, a texture it
+/// draws. Held by reference; dropping the last holder lets the application's own go.
+#[guatiao::kind(object, name = "cibucan_target")]
+pub trait Target: Send + Sync {
+    /// Its kind, an open name the surface kind's owner declares beside the units it shows.
+    fn kind(&self) -> String;
+
+    /// The system's own handle of it, as the kind says (a pointer, a number).
+    fn handle(&self) -> u64;
 }
 
 /// What a run calls when it may move again. May be called from any thread, as often as it likes; never waits.

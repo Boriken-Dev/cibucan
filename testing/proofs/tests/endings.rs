@@ -5,7 +5,6 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
-use core::time::Duration;
 
 use cibucan::guatiao::Map;
 use cibucan::guatiao::library::ProviderError;
@@ -14,7 +13,7 @@ use cibucan::testing::{CountingDrain, MockDevice, PassFlow, PoolFeed, Queue};
 use cibucan::unit::{Batch, Slots};
 use cibucan::{Flow, Source, into_run};
 
-/// A pass-through that fails after `after` units.
+/// A pass-through that fails after `after` units, or at its end if fewer came.
 struct FailAfter {
     queue: Queue,
     after: u64,
@@ -40,8 +39,8 @@ impl Flow for FailAfter {
     }
 
     fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
-        self.queue.end();
-        Ok(())
+        // A live chain may drop so many that fewer than `after` came: it fails all the same.
+        Err(cibucan::error::gone("the device went away"))
     }
 
     fn outputs(&mut self) -> u32 {
@@ -83,69 +82,69 @@ enum How {
     ReaderGone,
 }
 
-/// Runs a chain of two stages that ends `how`, from memory or from surfaces, and answers what is still out.
-fn ends(how: &How, surfaces: bool) -> (i64, Ended) {
+/// Runs a chain of `stages` pass-throughs (the second fails when `how` says so) that ends `how`, from memory or from
+/// surfaces, under `options`; with `alone`, its flow says its units stand alone, so a live chain may drop them.
+/// Answers what is still out and how it ended.
+fn ends(how: &How, surfaces: bool, options: Options, stages: usize, alone: bool) -> (i64, Ended) {
     let device = MockDevice::new(0);
     let units = 2_000;
-    let mut chain = Chain::new(Options {
-        depth: 4,
-        batch: 4,
-        live: false,
-    });
+    let mut chain = Chain::new(options);
+    let description = if alone {
+        let mut map = Map::new();
+        map.set(cibucan::model::property::ALONE, true);
+        map
+    } else {
+        Map::new()
+    };
     let (fed, out): (u32, Box<dyn Fn() -> i64>) = if surfaces {
         let owner = device.surfaces(64);
         let counted = Arc::clone(&device);
-        let fed = chain.feed(Box::new(Surfaces {
-            device: Arc::clone(&device),
-            owner,
-            sent: 0,
-            count: units,
-        }));
+        let fed = chain.described_feed(
+            Box::new(Surfaces {
+                device: Arc::clone(&device),
+                owner,
+                sent: 0,
+                count: units,
+            }),
+            description.clone(),
+        );
         (fed, Box::new(move || counted.out.load(Ordering::Acquire)))
     } else {
         let feed = PoolFeed::new(16, 64, units);
         let out = feed.out();
-        (chain.feed(Box::new(feed)), Box::new(move || out() as i64))
+        (
+            chain.described_feed(Box::new(feed), description.clone()),
+            Box::new(move || out() as i64),
+        )
     };
-    let (a, b) = (Waker::new(), Waker::new());
-    let first = chain.stage(
-        into_run(PassFlow::new(Map::new(), 8, a.signal())),
-        vec![Source {
-            stage: None,
-            at: fed,
-        }],
-        a,
-    );
-    let second_run = match how {
-        How::Failed => into_run(FailAfter {
-            queue: Queue::new(8, b.signal()),
-            after: 100,
-            seen: 0,
-        }),
-        _ => into_run(PassFlow::new(Map::new(), 8, b.signal())),
+    let mut source = Source {
+        stage: None,
+        at: fed,
     };
-    let second = chain.stage(
-        second_run,
-        vec![Source {
-            stage: Some(first),
+    for at in 0..stages {
+        let waker = Waker::new();
+        let run = if at == 1 && matches!(how, How::Failed) {
+            into_run(FailAfter {
+                queue: Queue::new(8, waker.signal()),
+                after: 100,
+                seen: 0,
+            })
+        } else {
+            into_run(PassFlow::new(description.clone(), 8, waker.signal()))
+        };
+        let stage = chain.stage(run, vec![source], waker);
+        source = Source {
+            stage: Some(stage),
             at: 0,
-        }],
-        b,
-    );
+        };
+    }
     let drain = CountingDrain {
         stop_after: matches!(how, How::ReaderGone).then_some(50),
         ..CountingDrain::default()
     };
-    // A cancelled chain's reader is slow, so the chain is mid-way when it is cancelled.
-    chain.drain(
-        Source {
-            stage: Some(second),
-            at: 0,
-        },
-        Box::new(drain.clone()),
-        0,
-    );
+    chain.drain(source, Box::new(drain.clone()), 0);
     let running = chain.start().expect("starts");
+    let drops = running.drops();
     if matches!(how, How::Cancelled) {
         while drain.units.load(Ordering::Acquire) < 10 {
             std::thread::yield_now();
@@ -154,36 +153,96 @@ fn ends(how: &How, surfaces: bool) -> (i64, Ended) {
     }
     let ended = running.wait();
     if matches!(how, How::Finished) {
-        assert_eq!(drain.units.load(Ordering::Acquire), units);
+        assert_eq!(
+            drain.units.load(Ordering::Acquire) + drops.total(),
+            units,
+            "every unit is taken, or dropped once"
+        );
+        if !(options.live && alone) {
+            assert_eq!(
+                drops.total(),
+                0,
+                "only a live flow of units that stand alone drops"
+            );
+        }
     }
-    let _ = Duration::ZERO;
     (out(), ended)
 }
 
 #[test]
 fn every_way_of_ending_gives_back_every_buffer_and_surface() {
-    for surfaces in [false, true] {
-        let (out, ended) = ends(&How::Finished, surfaces);
-        assert!(matches!(ended, Ended::Finished), "{ended:?}");
-        assert_eq!(out, 0, "finished, surfaces {surfaces}");
+    let shapes = [
+        (
+            Options {
+                depth: 4,
+                batch: 4,
+                live: false,
+            },
+            2,
+            false,
+        ),
+        (
+            Options {
+                depth: 1,
+                batch: 1,
+                live: false,
+            },
+            3,
+            false,
+        ),
+        (
+            Options {
+                depth: 1,
+                batch: 1,
+                live: true,
+            },
+            3,
+            false,
+        ),
+        (
+            Options {
+                depth: 1,
+                batch: 1,
+                live: true,
+            },
+            3,
+            true,
+        ),
+        (
+            Options {
+                depth: 2,
+                batch: 3,
+                live: true,
+            },
+            3,
+            true,
+        ),
+    ];
+    for (options, stages, alone) in shapes {
+        for surfaces in [false, true] {
+            let what = format!("{options:?}, {stages} stages, alone {alone}, surfaces {surfaces}");
+            let (out, ended) = ends(&How::Finished, surfaces, options, stages, alone);
+            assert!(matches!(ended, Ended::Finished), "{ended:?}");
+            assert_eq!(out, 0, "finished, {what}");
 
-        let (out, ended) = ends(&How::Cancelled, surfaces);
-        assert!(matches!(ended, Ended::Cancelled), "{ended:?}");
-        assert_eq!(out, 0, "cancelled, surfaces {surfaces}");
+            let (out, ended) = ends(&How::Cancelled, surfaces, options, stages, alone);
+            assert!(matches!(ended, Ended::Cancelled), "{ended:?}");
+            assert_eq!(out, 0, "cancelled, {what}");
 
-        let (out, ended) = ends(&How::Failed, surfaces);
-        match ended {
-            Ended::Failed { stage, again, .. } => {
-                assert_eq!(stage, Some(1));
-                assert!(again, "a device gone may be tried again");
+            let (out, ended) = ends(&How::Failed, surfaces, options, stages, alone);
+            match ended {
+                Ended::Failed { stage, again, .. } => {
+                    assert_eq!(stage, Some(1));
+                    assert!(again, "a device gone may be tried again");
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(out, 0, "failed, surfaces {surfaces}");
+            assert_eq!(out, 0, "failed, {what}");
 
-        let (out, ended) = ends(&How::ReaderGone, surfaces);
-        assert!(matches!(ended, Ended::ReaderGone), "{ended:?}");
-        assert_eq!(out, 0, "reader gone, surfaces {surfaces}");
+            let (out, ended) = ends(&How::ReaderGone, surfaces, options, stages, alone);
+            assert!(matches!(ended, Ended::ReaderGone), "{ended:?}");
+            assert_eq!(out, 0, "reader gone, {what}");
+        }
     }
 }
 
@@ -298,10 +357,12 @@ fn a_live_chain_drops_the_oldest_and_marks_the_gap() {
         batch: 2,
         live: true,
     });
-    let fed = chain.feed(Box::new(feed));
+    let mut alone = Map::new();
+    alone.set(cibucan::model::property::ALONE, true);
+    let fed = chain.described_feed(Box::new(feed), alone.clone());
     let a = Waker::new();
     let first = chain.stage(
-        into_run(PassFlow::new(Map::new(), 4, a.signal())),
+        into_run(PassFlow::new(alone, 4, a.signal())),
         vec![Source {
             stage: None,
             at: fed,

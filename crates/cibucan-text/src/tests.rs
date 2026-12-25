@@ -126,5 +126,6 @@ fn it_passes_the_contract_suite() {
         inputs: vec![text_flow()],
         ..Open::default()
     };
-    cibucan::testing::suite(&step, open, vec![unit_of_vec(b"x\ny\n".to_vec())]).expect("passes");
+    cibucan::testing::suite(&step, &open, &|| vec![unit_of_vec(b"x\ny\n".to_vec())])
+        .expect("passes");
 }

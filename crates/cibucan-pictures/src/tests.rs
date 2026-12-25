@@ -142,5 +142,5 @@ fn it_passes_the_contract_suite() {
         inputs: vec![png_flow()],
         ..Open::default()
     };
-    cibucan::testing::suite(&step, open, vec![unit_of_vec(png(2, 2))]).expect("passes");
+    cibucan::testing::suite(&step, &open, &|| vec![unit_of_vec(png(2, 2))]).expect("passes");
 }

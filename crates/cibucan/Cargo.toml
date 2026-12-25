@@ -25,6 +25,10 @@ guatiao-serde = { workspace = true }
 name = "flows"
 required-features = ["testing"]
 
+[[test]]
+name = "runner"
+required-features = ["testing"]
+
 # The one module that holds `unsafe` is allowed it there; everything else forbids it.
 [lints.rust]
 unsafe_code = "deny"
