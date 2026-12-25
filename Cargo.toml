@@ -33,6 +33,8 @@ matroska-demuxer = { version = "0.8", default-features = false }
 ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "filter"] }
 # Still pictures read and written in Rust (MIT or Apache-2.0), only the formats the pictures engine names.
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+# A process's processor time and memory, read by the FFmpeg engine's bench alone (MIT).
+sysinfo = { version = "=0.38.4", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

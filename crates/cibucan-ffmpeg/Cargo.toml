@@ -37,6 +37,14 @@ ffmpeg-next = { workspace = true, optional = true }
 [dev-dependencies]
 cibucan = { workspace = true, features = ["testing"] }
 cibucan-media = { workspace = true, features = ["testing"] }
+sysinfo = { workspace = true }
+
+# How fast a chain of the steps runs, in this process and in the worker, against the `ffmpeg` program itself: inputs
+# made by the bench, results printed as tables.
+[[bench]]
+name = "speed"
+harness = false
+required-features = ["library"]
 
 [[test]]
 name = "real_ffmpeg"
