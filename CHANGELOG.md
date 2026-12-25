@@ -29,3 +29,20 @@ All notable changes to this project are documented here. The format is based on
   clock from `starts_at_ms` in every mode; hardware on NVIDIA, Quick Sync, VA-API, VideoToolbox, Media Foundation
   and MediaCodec, each device proved first and falling back to the next and the processor; track choice, stereo
   downmix by ITU-R BS.775, `max_rate_kbps` with a matching buffer.
+- `cibucan`: a unit's `order` (decode order beside `start`) and `detail` (bytes that change per unit, named by the
+  flow's description); `share` gives another reference to the same buffers, and a plan's `tees` give one output to
+  several stages by share or by copy.
+- `cibucan-media`: `TimeBase`, `PacketDescription`, `PictureDetail`; pictures and sound say their time base, a
+  picture its surface, sound its sample format. `Session::signal`, for sessions that tell when they are ready.
+- `cibucan-kit`: sessions tell the pump when they are ready instead of being polled with a wait; a process session
+  takes at most 64 KiB per write.
+- `cibucan-ffmpeg`: FFmpeg as steps on its libraries (`steps`): split, decode in memory or on a proven device,
+  download, filter pictures and sound, encode, join, run as one pipeline in the host's process or as a whole chain
+  in one worker; offered by what the build and the machine proved at run time. Encoders chosen from what the build
+  has, so an LGPL build works; stereo downmix on the libraries; the libraries' modes in process on every platform; a
+  speed bench against the `ffmpeg` program.
+
+### Changed
+
+- `cibucan-media`: the session kind gained the `signal` slot, so its table's hash changed: an engine built before
+  is refused at load.
