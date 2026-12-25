@@ -41,8 +41,34 @@ All notable changes to this project are documented here. The format is based on
   in one worker; offered by what the build and the machine proved at run time. Encoders chosen from what the build
   has, so an LGPL build works; stereo downmix on the libraries; the libraries' modes in process on every platform; a
   speed bench against the `ffmpeg` program.
+- `cibucan`: the contract for live flows. A change of an input's description travels in its place between units
+  (`Run::described`, `Drain::described`, `flags::CHANGED`); a stage that cannot take one ends the chain with
+  `Ended::Changed`. A flow says whether its units stand alone (`property::ALONE`); live, only such a flow loses its
+  oldest unit to a full queue, counted per link (`Running::drops`). Requests to a run (`hold`, `ask`), from a run
+  (`asking`, `ASKS`), handed back to the stage before or the feed, and from a host (`Running::{hold, ask}`);
+  `request::GIVE_HELD`. A unit shown rather than read (`Unit::present`, the owner table's `present`) on a `Target`
+  a run is opened with (`Step::open_to`). `testing::suite`, the rules any engine is accepted by, and
+  `testing::within`, a test failing with words rather than hanging. An example of a run driven on the caller's own
+  thread; the bench measures feed to drain through `Chain` and inline.
+- `cibucan-media`: pictures described well enough to show: `bgra8`, 4:2:2, 4:4:4 and 10-bit layouts; matrix, range,
+  primaries and transfer; the visible part; the device, readers and how many units may be held. `surface` names the
+  surface kinds (`d3d11`, `cvpixelbuffer`, `ahardwarebuffer`, `mediacodec_output`) and fences once.
+  `PacketDescription` says when packets stand alone, how H.264 and HEVC are framed, and their colour;
+  `property::BIT_RATE`, `request::KEY_FRAME`; `TimeBase::{millis, place}`.
+- `cibucan-ffmpeg`: the live contract: colour both ways, a filter to RGB by what is stated or the host's options, a
+  bit rate held while an encoder runs, a key frame asked, a decoder that lost its place asking for one, `give_held`
+  in decode and encode, packets' framing and colour; a D3D11 device multithread protected, its pictures naming the
+  adapter's LUID, readers, how many may be held and the part shown.
 
 ### Changed
 
 - `cibucan-media`: the session kind gained the `signal` slot, so its table's hash changed: an engine built before
   is refused at load.
+- `cibucan`: the step and run kinds gained `open_to`, `described`, `hold`, `ask` and `asking`, and the owner table
+  `present` (40 bytes): their hashes changed, and an engine built before is refused at load.
+
+### Fixed
+
+- `cibucan`: a change of an output's description in mid-stream was told to nobody; it now passes through the chain.
+- `cibucan`: a live chain dropped the oldest unit of any full queue, encoded data's included; it now drops only
+  units that stand alone.
