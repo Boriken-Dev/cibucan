@@ -1,7 +1,7 @@
 //! Runs a chain of opened runs on threads: one executor of the kind among others.
 //!
 //! The kind is the contract: a [`Run`] never waits, so a host may drive one itself through
-//! [`RunHandle`](crate::flow::RunHandle) on any thread it likes, and [`Chain`] is one way to drive several. Each run,
+//! [`RunHandle`] on any thread it likes, and [`Chain`] is one way to drive several. Each run,
 //! each [`Feed`] and each [`Drain`] here has a thread. Units pass between them through bounded queues made once, so a
 //! running chain allocates nothing. A thread with nothing to do waits on its own [`Waker`], which a run's [`Signal`], a
 //! neighbour taking from or giving to a queue, a request, or a pool given a buffer back wakes: nothing polls on a

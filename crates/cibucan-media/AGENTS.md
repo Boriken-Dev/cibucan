@@ -81,12 +81,12 @@ before it is refused at load.
 - Forms: `forms::PICTURE = "picture.frame"`, `SAMPLES = "sound.samples"`, `PACKETS = "media.packets"`; the core's
   `bytes` form carries `type` (a format's essence), `top` and `format`.
 - `PictureDescription { width, height, layout, frame_rate, interlaced, surface, time_base, detail, matrix, range,
-  primaries, transfer, visible, device, readers, held }` (`to_map`, `of`); layouts `RGBA8`, `BGRA8`, `RGB8`,
-  `LUMA8`, `YUV420P`, `YUV422P`, `YUV444P`, `NV12`, and in 16-bit little-endian words `P010` (10 bits high, as
-  `NV12`) and `YUV420P10`, `YUV422P10`, `YUV444P10` (10 bits low); each layout's planes, the fewest bytes of a row and
-  the rows, are `PictureLayout::plane(at)`, a part's `stride` being at least the row. Every optional field absent means "not stated", and nothing here or in an engine
-  guesses it. A picture on a device names its `surface` (`d3d11`, see `surface`): its unit holds no plane the
-  processor reads.
+  primaries, transfer, visible, device, readers, held }` (`to_map`, `of`); layouts `RGBA8`, `BGRA8`, `RGB8`, `LUMA8`,
+  `YUV420P`, `YUV422P`, `YUV444P`, `NV12`, and in 16-bit little-endian words `P010` (10 bits high, as `NV12`) and
+  `YUV420P10`, `YUV422P10`, `YUV444P10` (10 bits low); each layout's planes, the fewest bytes of a row and the rows, are
+  `PictureLayout::plane(at)`, a part's `stride` being at least the row. Every optional field absent means "not stated",
+  and nothing here or in an engine guesses it. A picture on a device names its `surface` (`d3d11`, see `surface`): its
+  unit holds no plane the processor reads.
   - `matrix`, `range`, `primaries`, `transfer`: open names, with constants in `colour::{matrix, range, primaries,
     transfer}`: BT.601 of 625 and 525 lines, BT.709, BT.2020 (and constant luminance), sRGB, PQ, HLG, Display P3,
     linear, RGB; `range::{FULL, LIMITED}`. A step converting to RGB uses what is stated, and when nothing is, an

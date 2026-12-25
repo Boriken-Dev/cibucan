@@ -4,7 +4,7 @@
 //! needs it declares; opening one rebuilds the [`Spec`](cibucan_media::Spec) from the open
 //! ([`cibucan_media::edges::spec_of`]) and runs the session on a thread of its own, which writes the units offered
 //! and reads the output into units of a pool made once. A session that takes a signal
-//! ([`Session::signal`](cibucan_media::kinds::Session::signal)) wakes that thread when it has output or room, as the
+//! ([`Session::signal`]) wakes that thread when it has output or room, as the
 //! run does when units are offered or taken and the pool when a unit comes back: the thread then waits on nothing
 //! but those. A session that does not is waited on in its own poll, at most [`WAIT_MS`] at a time. The run's signal
 //! is called whenever units move: the run itself never waits.

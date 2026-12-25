@@ -77,7 +77,8 @@ pub mod layout {
 /// How a picture's colours are to be read: absent means "not stated", and nothing here ever guesses. Each is an open
 /// name; these are the usual ones, as FFmpeg and the ITU name them.
 pub mod colour {
-    /// The matrix from red, green and blue to light and colour difference ([`PictureDescription::matrix`]).
+    /// The matrix from red, green and blue to light and colour difference
+    /// ([`PictureDescription::matrix`](crate::PictureDescription::matrix)).
     pub mod matrix {
         /// ITU-R BT.601 for 625 lines (FFmpeg's `bt470bg`).
         pub const BT601_625: &str = "bt601-625";
@@ -94,7 +95,7 @@ pub mod colour {
         pub const RGB: &str = "rgb";
     }
 
-    /// The range of the values ([`PictureDescription::range`]).
+    /// The range of the values ([`PictureDescription::range`](crate::PictureDescription::range)).
     pub mod range {
         /// Every value from 0 to the most (JPEG's, a computer's).
         pub const FULL: &str = "full";
@@ -102,7 +103,8 @@ pub mod colour {
         pub const LIMITED: &str = "limited";
     }
 
-    /// The primaries and white the colours are measured against ([`PictureDescription::primaries`]).
+    /// The primaries and white the colours are measured against
+    /// ([`PictureDescription::primaries`](crate::PictureDescription::primaries)).
     pub mod primaries {
         /// ITU-R BT.601 for 625 lines (EBU, FFmpeg's `bt470bg`).
         pub const BT601_625: &str = "bt601-625";
@@ -116,7 +118,7 @@ pub mod colour {
         pub const DISPLAY_P3: &str = "display-p3";
     }
 
-    /// The transfer from light to values ([`PictureDescription::transfer`]).
+    /// The transfer from light to values ([`PictureDescription::transfer`](crate::PictureDescription::transfer)).
     pub mod transfer {
         /// ITU-R BT.709, also BT.601's and BT.2020's at 10 bits.
         pub const BT709: &str = "bt709";
