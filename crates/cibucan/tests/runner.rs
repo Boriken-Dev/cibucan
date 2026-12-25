@@ -648,9 +648,11 @@ fn map_with(key: &str, value: impl Into<Value>) -> Map {
 
 /// Waits until `done` answers true, failing the test after a minute rather than hanging it.
 fn spin(done: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(60);
+    // Under Miri, time passes by instructions run: a minute of it is much longer.
+    let minute = if cfg!(miri) { 6_000 } else { 60 };
+    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(minute);
     while !done() {
-        assert!(std::time::Instant::now() < deadline, "waited a minute");
+        assert!(std::time::Instant::now() < deadline, "waited too long");
         std::thread::yield_now();
     }
 }

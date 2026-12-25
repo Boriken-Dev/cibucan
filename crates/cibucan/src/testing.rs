@@ -849,14 +849,20 @@ pub fn within(seconds: u64, body: impl FnOnce() + Send + 'static) {
         body();
         let _ = done.send(());
     });
-    match finished.recv_timeout(core::time::Duration::from_secs(seconds)) {
+    // Under Miri, time passes by instructions run, a hundred times slower or more: the deadline is that much later.
+    let limit = if cfg!(miri) {
+        seconds.saturating_mul(100)
+    } else {
+        seconds
+    };
+    match finished.recv_timeout(core::time::Duration::from_secs(limit)) {
         Ok(()) => thread.join().expect("the test's body"),
         Err(RecvTimeoutError::Disconnected) => match thread.join() {
             Err(panic) => std::panic::resume_unwind(panic),
             Ok(()) => panic!("the test's body ended without saying so"),
         },
         Err(RecvTimeoutError::Timeout) => {
-            panic!("hung: not finished within {seconds} s")
+            panic!("hung: not finished within {limit} s")
         }
     }
 }
