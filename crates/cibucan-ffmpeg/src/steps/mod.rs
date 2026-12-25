@@ -7,6 +7,7 @@
 //! only after it encoded or decoded a few pictures here ([`Library::found`]). Every edge joins with the engine's
 //! other edges (`joins = "ffmpeg"`), so neighbours the planner hands over as one stage run as one [`Pipeline`].
 
+mod colour;
 mod parts;
 mod pipeline;
 pub mod sample;
@@ -184,6 +185,7 @@ fn test_description(width: u32, height: u32) -> Map {
         surface: None,
         time_base: Some(TimeBase::of(1, 25)),
         detail: None,
+        ..PictureDescription::default()
     }
     .to_map()
 }
@@ -711,7 +713,7 @@ fn edges_of(found: &Found) -> Vec<Edge> {
         } else {
             (Input::of(SAMPLES), 0.3)
         };
-        let gives = Output::of(PACKETS)
+        let mut gives = Output::of(PACKETS)
             .setting("codec", proven.codec.as_str())
             .setting(
                 "medium",
@@ -721,8 +723,14 @@ fn edges_of(found: &Found) -> Vec<Edge> {
                     medium::SOUND
                 },
             )
-            .sharing()
-            .obeying(BIT_RATE, &[compare::AT_MOST, compare::EXACTLY]);
+            .sharing();
+        // A picture encoder's bit rate may also change while it runs: it is opened anew at the next picture
+        // (refused when its setup was said once for a container).
+        gives = if proven.picture {
+            gives.obeying_changes(BIT_RATE, &[compare::AT_MOST, compare::EXACTLY])
+        } else {
+            gives.obeying(BIT_RATE, &[compare::AT_MOST, compare::EXACTLY])
+        };
         edges.push(edge(
             &format!("encode.{}", proven.name),
             alloc::vec![takes],

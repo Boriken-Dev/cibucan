@@ -3,17 +3,21 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
-use cibucan::guatiao::Map;
 use cibucan::guatiao::library::ProviderError;
+use cibucan::guatiao::{Map, Value};
 use cibucan::model::{Described, Limit, Open, compare};
 use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
 use cibucan::unit::{Slots, Unit, unit_of_vec};
 use cibucan::{BYTES, Source, into_run};
-use cibucan_media::forms::{PICTURE, PacketDescription, PictureDescription};
+use cibucan_media::forms::{
+    PICTURE, PacketDescription, PictureDescription, colour, property, request,
+};
 
-use super::parts::{Part, Split};
+use super::colour::Colour;
+use super::parts::{Asked, Encode, Part, Split};
 use super::sample::{self, Sample};
 use super::{Library, Pipeline};
+use crate::raw;
 
 fn library() -> &'static Library {
     static LIBRARY: std::sync::OnceLock<Library> = std::sync::OnceLock::new();
@@ -193,232 +197,617 @@ fn h264_encoder() -> String {
 
 #[test]
 fn what_this_build_has_is_found_by_running_it() {
-    let found = library().found().expect("the libraries are here");
-    eprintln!("decodes {:?}", found.decodes);
-    eprintln!("writes {:?}", found.writes);
-    for proven in &found.encoders {
-        eprintln!(
-            "encoder {} ({}{}) surfaces {:?}",
-            proven.name,
-            proven.codec,
-            if proven.hardware { ", on a device" } else { "" },
-            proven.surfaces
+    cibucan::testing::within(600, || {
+        let found = library().found().expect("the libraries are here");
+        eprintln!("decodes {:?}", found.decodes);
+        eprintln!("writes {:?}", found.writes);
+        for proven in &found.encoders {
+            eprintln!(
+                "encoder {} ({}{}) surfaces {:?}",
+                proven.name,
+                proven.codec,
+                if proven.hardware { ", on a device" } else { "" },
+                proven.surfaces
+            );
+        }
+        for device in &found.devices {
+            eprintln!(
+                "device {} on {} decodes {:?}",
+                device.kind, device.surface, device.decodes
+            );
+        }
+        for failed in &found.failed {
+            eprintln!("failed: {failed}");
+        }
+        assert!(found.decodes.iter().any(|codec| codec == "h264"));
+        assert!(found.writes.iter().any(|essence| essence == "video/mp4"));
+        assert!(found.encoders.iter().any(|proven| proven.codec == "h264"));
+        let edges = library().edges().expect("edges").edges;
+        assert!(edges.iter().any(|edge| edge.name == "split"));
+        assert!(
+            edges
+                .iter()
+                .all(|edge| edge.joins.as_deref() == Some(super::JOINS))
         );
-    }
-    for device in &found.devices {
-        eprintln!(
-            "device {} on {} decodes {:?}",
-            device.kind, device.surface, device.decodes
-        );
-    }
-    for failed in &found.failed {
-        eprintln!("failed: {failed}");
-    }
-    assert!(found.decodes.iter().any(|codec| codec == "h264"));
-    assert!(found.writes.iter().any(|essence| essence == "video/mp4"));
-    assert!(found.encoders.iter().any(|proven| proven.codec == "h264"));
-    let edges = library().edges().expect("edges").edges;
-    assert!(edges.iter().any(|edge| edge.name == "split"));
-    assert!(
-        edges
-            .iter()
-            .all(|edge| edge.joins.as_deref() == Some(super::JOINS))
-    );
+    });
 }
 
 #[test]
 fn a_made_sample_splits_back_into_its_two_tracks() {
-    for container in ["video/mp2t", "video/mp4", "video/x-matroska"] {
-        let made = sample::make(library(), &Sample::new(container, 320, 240)).expect("a sample");
-        let found = tracks(&made);
-        assert_eq!(found.len(), 2, "{container}: {found:?}");
-        assert_eq!(found[0].0.codec, "h264");
-        assert_eq!(found[0].0.width, Some(320));
-        assert!(found[0].1 >= 48, "{container}: {} pictures", found[0].1);
-        assert_eq!(found[1].0.codec, "aac");
-        assert!(found[1].1 > 0);
-    }
+    cibucan::testing::within(600, || {
+        for container in ["video/mp2t", "video/mp4", "video/x-matroska"] {
+            let made =
+                sample::make(library(), &Sample::new(container, 320, 240)).expect("a sample");
+            let found = tracks(&made);
+            assert_eq!(found.len(), 2, "{container}: {found:?}");
+            assert_eq!(found[0].0.codec, "h264");
+            assert_eq!(found[0].0.width, Some(320));
+            assert!(found[0].1 >= 48, "{container}: {} pictures", found[0].1);
+            assert_eq!(found[1].0.codec, "aac");
+            assert!(found[1].1 > 0);
+        }
+    });
 }
 
 #[test]
 fn a_whole_chain_scales_and_encodes_and_keeps_the_sound_as_it_is() {
-    let made = sample::make(library(), &Sample::new("video/mp2t", 640, 360)).expect("a sample");
-    let encode = format!("encode.{}", h264_encoder());
-    let edges = [
-        "split",
-        "decode",
-        "filter.picture",
-        encode.as_str(),
-        "join2.video/mp4",
-    ];
-    let holds = alloc::vec![
-        Limit::new("width", compare::AT_MOST, 320_u64),
-        Limit::new("bit_rate", compare::AT_MOST, 400_000_u64),
-    ];
-    let kept = through(&open(&edges, holds), &made).expect("converted");
-    let found = tracks(&kept.bytes);
-    assert_eq!(found.len(), 2, "{found:?}");
-    assert_eq!(found[0].0.width, Some(320));
-    assert_eq!(found[0].0.height, Some(180));
-    assert!(found[0].1 >= 48, "{} pictures", found[0].1);
-    assert_eq!(found[1].0.codec, "aac");
+    cibucan::testing::within(600, || {
+        let made = sample::make(library(), &Sample::new("video/mp2t", 640, 360)).expect("a sample");
+        let encode = format!("encode.{}", h264_encoder());
+        let edges = [
+            "split",
+            "decode",
+            "filter.picture",
+            encode.as_str(),
+            "join2.video/mp4",
+        ];
+        let holds = alloc::vec![
+            Limit::new("width", compare::AT_MOST, 320_u64),
+            Limit::new("bit_rate", compare::AT_MOST, 400_000_u64),
+        ];
+        let kept = through(&open(&edges, holds), &made).expect("converted");
+        let found = tracks(&kept.bytes);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].0.width, Some(320));
+        assert_eq!(found[0].0.height, Some(180));
+        assert!(found[0].1 >= 48, "{} pictures", found[0].1);
+        assert_eq!(found[1].0.codec, "aac");
+    });
 }
 
 #[test]
 fn a_copy_hands_packets_on_without_decoding() {
-    let made = sample::make(library(), &Sample::new("video/mp2t", 320, 240)).expect("a sample");
-    let kept = through(
-        &open(&["split", "join2.video/x-matroska"], Vec::new()),
-        &made,
-    )
-    .expect("copied");
-    let found = tracks(&kept.bytes);
-    assert_eq!(found.len(), 2, "{found:?}");
-    assert_eq!(found[0].0.codec, "h264");
-    assert!(found[0].1 >= 48);
+    cibucan::testing::within(600, || {
+        let made = sample::make(library(), &Sample::new("video/mp2t", 320, 240)).expect("a sample");
+        let kept = through(
+            &open(&["split", "join2.video/x-matroska"], Vec::new()),
+            &made,
+        )
+        .expect("copied");
+        let found = tracks(&kept.bytes);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].0.codec, "h264");
+        assert!(found[0].1 >= 48);
+    });
 }
 
 #[test]
 fn decoded_pictures_are_described_and_counted() {
-    let made = sample::make(library(), &Sample::new("video/mp4", 320, 240)).expect("a sample");
-    let kept = through(&open(&["split", "decode"], Vec::new()), &made).expect("decoded");
-    assert_eq!(kept.units, 50);
+    cibucan::testing::within(600, || {
+        let made = sample::make(library(), &Sample::new("video/mp4", 320, 240)).expect("a sample");
+        let kept = through(&open(&["split", "decode"], Vec::new()), &made).expect("decoded");
+        assert_eq!(kept.units, 50);
+    });
 }
 
 #[test]
 fn an_edge_this_build_has_not_is_refused() {
-    let refused = Pipeline::open(
-        library(),
-        &open(&["encode.no_such_encoder"], Vec::new()),
-        Arc::new(|| {}),
-    );
-    assert!(refused.is_err());
+    cibucan::testing::within(600, || {
+        let refused = Pipeline::open(
+            library(),
+            &open(&["encode.no_such_encoder"], Vec::new()),
+            Arc::new(|| {}),
+        );
+        assert!(refused.is_err());
+    });
 }
 
 /// One decode handed to three encodes through a tee: every picture shared, none copied.
 #[test]
 fn one_decode_feeds_three_encodes_through_shares() {
-    let made = sample::make(library(), &Sample::new("video/mp4", 320, 240)).expect("a sample");
-    let encode = format!("encode.{}", h264_encoder());
-    let mut chain = Chain::new(Options::default());
-    let fed = chain.feed(Box::new(Bytes::of(&made)));
-    let waker = Waker::new();
-    let wake = {
-        let waker = waker.clone();
-        Arc::new(move || waker.wake())
-    };
-    let decode =
-        Pipeline::open(library(), &open(&["split", "decode"], Vec::new()), wake).expect("a decode");
-    let decoded = chain.stage(
-        into_run(decode),
-        alloc::vec![Source {
-            stage: None,
-            at: fed
-        }],
-        waker,
-    );
-    let picture = PictureDescription {
-        width: 320,
-        height: 240,
-        layout: cibucan_media::forms::layout::YUV420P.to_string(),
-        frame_rate: Some(25_000),
-        interlaced: Some(false),
-        surface: None,
-        time_base: Some(cibucan_media::forms::TimeBase::of(1, 25)),
-        detail: None,
-    };
-    let mut kept = Vec::new();
-    for _ in 0..3 {
+    cibucan::testing::within(600, || {
+        let made = sample::make(library(), &Sample::new("video/mp4", 320, 240)).expect("a sample");
+        let encode = format!("encode.{}", h264_encoder());
+        let mut chain = Chain::new(Options::default());
+        let fed = chain.feed(Box::new(Bytes::of(&made)));
         let waker = Waker::new();
         let wake = {
             let waker = waker.clone();
             Arc::new(move || waker.wake())
         };
-        let mut described = Described::new(PICTURE);
-        described.description = picture.to_map();
-        let encodes = Open {
-            edges: alloc::vec![encode.clone(), "join.video/mp2t".to_string()],
-            inputs: alloc::vec![described],
-            ..Open::default()
-        };
-        let stage = chain.stage(
-            into_run(Pipeline::open(library(), &encodes, wake).expect("an encode")),
+        let decode = Pipeline::open(library(), &open(&["split", "decode"], Vec::new()), wake)
+            .expect("a decode");
+        let decoded = chain.stage(
+            into_run(decode),
             alloc::vec![Source {
-                stage: Some(decoded),
-                at: 0
+                stage: None,
+                at: fed
             }],
             waker,
         );
-        let into = Arc::new(Mutex::new(Kept::default()));
-        chain.drain(
-            Source {
-                stage: Some(stage),
-                at: 0,
-            },
-            Box::new(Keep(Arc::clone(&into))),
-            0,
-        );
-        kept.push(into);
-    }
-    let ended = chain.start().expect("started").wait();
-    assert!(matches!(ended, Ended::Finished), "{ended:?}");
-    for into in kept {
-        let found = tracks(&into.lock().unwrap().bytes);
-        assert_eq!(found.len(), 1);
-        assert!(found[0].1 >= 48, "{} pictures", found[0].1);
-    }
+        let picture = PictureDescription {
+            width: 320,
+            height: 240,
+            layout: cibucan_media::forms::layout::YUV420P.to_string(),
+            frame_rate: Some(25_000),
+            interlaced: Some(false),
+            surface: None,
+            time_base: Some(cibucan_media::forms::TimeBase::of(1, 25)),
+            detail: None,
+            ..PictureDescription::default()
+        };
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            let waker = Waker::new();
+            let wake = {
+                let waker = waker.clone();
+                Arc::new(move || waker.wake())
+            };
+            let mut described = Described::new(PICTURE);
+            described.description = picture.to_map();
+            let encodes = Open {
+                edges: alloc::vec![encode.clone(), "join.video/mp2t".to_string()],
+                inputs: alloc::vec![described],
+                ..Open::default()
+            };
+            let stage = chain.stage(
+                into_run(Pipeline::open(library(), &encodes, wake).expect("an encode")),
+                alloc::vec![Source {
+                    stage: Some(decoded),
+                    at: 0
+                }],
+                waker,
+            );
+            let into = Arc::new(Mutex::new(Kept::default()));
+            chain.drain(
+                Source {
+                    stage: Some(stage),
+                    at: 0,
+                },
+                Box::new(Keep(Arc::clone(&into))),
+                0,
+            );
+            kept.push(into);
+        }
+        let ended = chain.start().expect("started").wait();
+        assert!(matches!(ended, Ended::Finished), "{ended:?}");
+        for into in kept {
+            let found = tracks(&into.lock().unwrap().bytes);
+            assert_eq!(found.len(), 1);
+            assert!(found[0].1 >= 48, "{} pictures", found[0].1);
+        }
+    });
 }
 
 /// A device that proved itself decodes on its surfaces, and an encoder that takes them encodes from them.
 #[test]
 fn a_proven_device_decodes_onto_its_surfaces() {
-    let found = library().found().expect("found");
-    let Some(device) = found.devices.first() else {
-        eprintln!("no device proved itself here: {:?}", found.failed);
-        assert!(
-            std::env::var("CIBUCAN_TEST_DEVICE").is_err(),
-            "a device was asked for"
-        );
-        return;
-    };
-    let made = sample::make(library(), &Sample::new("video/mp4", 640, 360)).expect("a sample");
-    let decode = format!("decode.{}", device.kind);
-    let kept = through(&open(&["split", decode.as_str()], Vec::new()), &made).expect("decoded");
-    assert_eq!(kept.units, 50);
-    assert_eq!(kept.on_device, 50);
-    let download = format!("download.{}", device.surface);
-    let kept = through(
-        &open(&["split", decode.as_str(), download.as_str()], Vec::new()),
-        &made,
-    )
-    .expect("downloaded");
-    assert_eq!((kept.units, kept.on_device), (50, 0));
-    if let Some(encoder) = found
-        .encoders
-        .iter()
-        .find(|proven| proven.surfaces.contains(&device.surface))
-    {
-        let encode = format!("encode.{}", encoder.name);
-        let edges = ["split", decode.as_str(), encode.as_str(), "join2.video/mp4"];
-        let kept = through(&open(&edges, Vec::new()), &made).expect("encoded from surfaces");
-        let found = tracks(&kept.bytes);
-        assert!(found[0].1 >= 48, "{} pictures", found[0].1);
-    }
+    cibucan::testing::within(600, || {
+        let found = library().found().expect("found");
+        let Some(device) = found.devices.first() else {
+            eprintln!("no device proved itself here: {:?}", found.failed);
+            assert!(
+                std::env::var("CIBUCAN_TEST_DEVICE").is_err(),
+                "a device was asked for"
+            );
+            return;
+        };
+        let made = sample::make(library(), &Sample::new("video/mp4", 640, 360)).expect("a sample");
+        let decode = format!("decode.{}", device.kind);
+        let kept = through(&open(&["split", decode.as_str()], Vec::new()), &made).expect("decoded");
+        assert_eq!(kept.units, 50);
+        assert_eq!(kept.on_device, 50);
+        let download = format!("download.{}", device.surface);
+        let kept = through(
+            &open(&["split", decode.as_str(), download.as_str()], Vec::new()),
+            &made,
+        )
+        .expect("downloaded");
+        assert_eq!((kept.units, kept.on_device), (50, 0));
+        if let Some(encoder) = found
+            .encoders
+            .iter()
+            .find(|proven| proven.surfaces.contains(&device.surface))
+        {
+            let encode = format!("encode.{}", encoder.name);
+            let edges = ["split", decode.as_str(), encode.as_str(), "join2.video/mp4"];
+            let kept = through(&open(&edges, Vec::new()), &made).expect("encoded from surfaces");
+            let found = tracks(&kept.bytes);
+            assert!(found[0].1 >= 48, "{} pictures", found[0].1);
+        }
+    });
 }
 
 #[test]
 fn units_of_the_libraries_share_without_a_copy() {
-    let mut units: Vec<Unit> = (0..4)
-        .filter_map(|at| super::test_picture(64, 48, at))
-        .collect();
-    assert_eq!(units.len(), 4);
-    for unit in &mut units {
-        let first = unit.bytes(0).map(<[u8]>::as_ptr);
-        let shared = unit.share().expect("a frame shares");
-        assert_eq!(shared.bytes(0).map(<[u8]>::as_ptr), first);
-        let writable = cibucan::unit::flags::WRITABLE;
-        assert!(unit.flags() & writable == 0 && shared.flags() & writable == 0);
+    cibucan::testing::within(600, || {
+        let mut units: Vec<Unit> = (0..4)
+            .filter_map(|at| super::test_picture(64, 48, at))
+            .collect();
+        assert_eq!(units.len(), 4);
+        for unit in &mut units {
+            let first = unit.bytes(0).map(<[u8]>::as_ptr);
+            let shared = unit.share().expect("a frame shares");
+            assert_eq!(shared.bytes(0).map(<[u8]>::as_ptr), first);
+            let writable = cibucan::unit::flags::WRITABLE;
+            assert!(unit.flags() & writable == 0 && shared.flags() & writable == 0);
+        }
+        let feed = Units(units);
+        drop(feed);
+    });
+}
+
+/// The library's steps as one step of the core's kind, as the engine's own step opens them.
+struct LibraryStep;
+
+impl cibucan::Step for LibraryStep {
+    fn edges(&self) -> Result<cibucan::Edges, ProviderError> {
+        library().edges()
     }
-    let feed = Units(units);
-    drop(feed);
+
+    fn open(
+        &self,
+        open: Open,
+        signal: cibucan::guatiao::library::Object<dyn cibucan::Signal>,
+    ) -> Result<cibucan::guatiao::library::Object<dyn cibucan::Run>, ProviderError> {
+        library().open(&open, Arc::new(move || signal.wake()))
+    }
+}
+
+fn pictures(count: i64) -> Vec<Unit> {
+    (0..count)
+        .filter_map(|at| super::test_picture(64, 48, at))
+        .collect()
+}
+
+fn picture_open(edge: &str, description: Map) -> Open {
+    Open {
+        edges: alloc::vec![edge.to_string()],
+        inputs: alloc::vec![Described {
+            form: PICTURE.to_string(),
+            description,
+        }],
+        ..Open::default()
+    }
+}
+
+#[test]
+fn the_steps_pass_the_contract_suite() {
+    cibucan::testing::within(600, || {
+        let made = sample::make(library(), &Sample::new("video/mp4", 160, 120)).expect("a sample");
+        let bytes = || {
+            made.chunks(16 * 1024)
+                .map(|chunk| unit_of_vec(chunk.to_vec()))
+                .collect()
+        };
+        cibucan::testing::suite(
+            &LibraryStep,
+            &open(&["split", "decode"], Vec::new()),
+            &bytes,
+        )
+        .expect("split and decode pass");
+        let encode = picture_open("encode.mpeg2video", super::test_description(64, 48));
+        cibucan::testing::suite(&LibraryStep, &encode, &|| pictures(12)).expect("encode passes");
+    });
+}
+
+fn asked(b_frames: u32, global_header: bool) -> Asked {
+    Asked {
+        bit_rate: Some(300_000),
+        global_header,
+        keyframe_ms: 100_000,
+        b_frames: Some(b_frames),
+        colour: Colour::default(),
+    }
+}
+
+/// Puts `units` into `part`, doing `before(part, at)` before each, then ends it and takes everything: what came out,
+/// with every unit taken before the part said it ended, and nothing after.
+fn put_all(
+    part: &mut dyn Part,
+    units: Vec<Unit>,
+    before: &mut dyn FnMut(&mut dyn Part, usize),
+) -> Vec<Unit> {
+    let mut given = Vec::new();
+    for (at, unit) in units.into_iter().enumerate() {
+        before(part, at);
+        let back = part.put(0, unit).expect("put");
+        assert!(
+            back.is_none(),
+            "an encoder of this test takes every picture"
+        );
+        while let Some(made) = part.take(0).expect("taken") {
+            given.push(made);
+        }
+    }
+    part.end(0).expect("ended");
+    let mut rounds = 0;
+    while !part.ended(0) {
+        match part.take(0).expect("taken") {
+            Some(made) => given.push(made),
+            None => {
+                rounds += 1;
+                assert!(rounds < 10_000, "it never ended");
+                std::thread::yield_now();
+            }
+        }
+    }
+    assert!(
+        part.take(0).expect("taken").is_none(),
+        "nothing after its end"
+    );
+    given
+}
+
+fn key_frames(packets: &[Unit]) -> Vec<i64> {
+    let mut keys: Vec<i64> = packets
+        .iter()
+        .filter(|packet| packet.flags() & cibucan::unit::flags::BEGINS != 0)
+        .map(Unit::start)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn an_encoder_codes_a_picture_by_itself_when_asked() {
+    cibucan::testing::within(600, || {
+        let mut encode = Encode::new("mpeg2video", true, asked(0, false));
+        encode
+            .described(0, &super::test_description(64, 48))
+            .expect("described");
+        let packets = put_all(&mut encode, pictures(20), &mut |part, at| {
+            if at == 10 {
+                part.ask(0, request::KEY_FRAME, &Value::null())
+                    .expect("a picture encoder knows it");
+            }
+        });
+        assert_eq!(packets.len(), 20);
+        assert_eq!(key_frames(&packets), [0, 10]);
+        let unknown = encode
+            .ask(0, "acme.unknown", &Value::null())
+            .expect_err("unknown");
+        assert!(cibucan::error::is_unsupported(&unknown));
+    });
+}
+
+#[test]
+fn a_bit_rate_held_while_it_runs_opens_the_encoder_anew_and_tells_the_change() {
+    cibucan::testing::within(600, || {
+        let mut encode = Encode::new("mpeg2video", true, asked(0, false));
+        encode
+            .described(0, &super::test_description(64, 48))
+            .expect("described");
+        let mut first = None;
+        let packets = put_all(&mut encode, pictures(20), &mut |part, at| {
+            if at == 10 {
+                first = part.describe(0);
+                part.hold(0, &Limit::at_most(property::BIT_RATE, 2_000_000))
+                    .expect("a bit rate changes while it runs");
+            }
+        });
+        assert_eq!(packets.len(), 20);
+        assert_eq!(
+            encode.changes(0),
+            1,
+            "one change, told after the units before it"
+        );
+        assert_eq!(
+            key_frames(&packets),
+            [0, 10],
+            "the encoder opened anew begins anew"
+        );
+        assert_ne!(
+            first,
+            encode.describe(0),
+            "the description says the new rate"
+        );
+        let refused = encode
+            .hold(0, &Limit::at_most("width", 32))
+            .expect_err("not the size");
+        assert!(cibucan::error::is_unsupported(&refused));
+
+        let mut contained = Encode::new("mpeg2video", true, asked(0, true));
+        let refused = contained
+            .hold(0, &Limit::at_most(property::BIT_RATE, 2_000_000))
+            .expect_err("a setup said once up front cannot change");
+        assert!(cibucan::error::is_unsupported(&refused));
+    });
+}
+
+#[test]
+fn reordered_pictures_all_come_out_before_the_end_with_their_colour() {
+    cibucan::testing::within(600, || {
+        let mut picture =
+            PictureDescription::of(&super::test_description(64, 48)).expect("pictures");
+        picture.matrix = Some(colour::matrix::BT709.to_string());
+        picture.range = Some(colour::range::LIMITED.to_string());
+        picture.primaries = Some(colour::primaries::BT709.to_string());
+        picture.transfer = Some(colour::transfer::BT709.to_string());
+        let mut encode = Encode::new("mpeg2video", true, asked(2, false));
+        encode.described(0, &picture.to_map()).expect("described");
+        let packets = put_all(&mut encode, pictures(24), &mut |_, _| {});
+        assert_eq!(packets.len(), 24);
+        let starts: Vec<i64> = packets.iter().map(Unit::start).collect();
+        assert!(
+            starts.windows(2).any(|pair| pair[1] < pair[0]),
+            "B pictures come after the pictures they are coded from: {starts:?}"
+        );
+        let described = encode.describe(0).expect("packets described");
+
+        let mut decode = super::parts::Decode::new(None);
+        decode.described(0, &described).expect("described");
+        let decoded = put_all(&mut decode, packets, &mut |_, _| {});
+        let starts: Vec<i64> = decoded.iter().map(Unit::start).collect();
+        assert_eq!(
+            starts,
+            (0..24).collect::<Vec<_>>(),
+            "in order, every one, before the end"
+        );
+        let back =
+            PictureDescription::of(&decode.describe(0).expect("described")).expect("pictures");
+        assert_eq!(
+            (back.matrix, back.range, back.primaries, back.transfer),
+            (
+                picture.matrix,
+                picture.range,
+                picture.primaries,
+                picture.transfer
+            ),
+            "what was stated is read back"
+        );
+    });
+}
+
+/// A filter to RGB converts by what the pictures state, and by the host's colour only when they state none.
+#[test]
+fn a_filter_to_rgb_uses_the_stated_colour_else_the_hosts() {
+    cibucan::testing::within(600, || {
+        let to_rgb = |stated: Option<&str>, hosts: &str| -> Vec<u8> {
+            let mut picture =
+                PictureDescription::of(&super::test_description(64, 48)).expect("pictures");
+            picture.range = stated.map(ToString::to_string);
+            let mut filter = super::parts::Filter::new(
+                true,
+                alloc::vec![Limit::new(
+                    property::LAYOUT,
+                    compare::EXACTLY,
+                    cibucan_media::forms::layout::BGRA8
+                )],
+                Colour {
+                    matrix: Some(colour::matrix::BT709.to_string()),
+                    range: Some(hosts.to_string()),
+                    ..Colour::default()
+                },
+            );
+            filter.described(0, &picture.to_map()).expect("described");
+            let made = put_all(&mut filter, pictures(1), &mut |_, _| {});
+            let out =
+                PictureDescription::of(&filter.describe(0).expect("described")).expect("pictures");
+            assert_eq!(out.layout, cibucan_media::forms::layout::BGRA8);
+            // Light of 60 at the 61st pixel of the first row: limited and full range read it apart.
+            made[0].bytes(0).expect("in memory")[60 * 4..61 * 4].to_vec()
+        };
+        let limited = to_rgb(None, colour::range::LIMITED);
+        let full = to_rgb(None, colour::range::FULL);
+        assert_ne!(
+            limited, full,
+            "the host's range is used when none is stated"
+        );
+        assert_eq!(
+            to_rgb(Some(colour::range::FULL), colour::range::LIMITED),
+            full,
+            "what is stated wins"
+        );
+        assert_eq!(
+            to_rgb(Some(colour::range::LIMITED), colour::range::FULL),
+            limited,
+            "what is stated wins"
+        );
+    });
+}
+
+/// A run driven on this thread over `units`: what came out of output 0, and its description.
+fn drive(
+    run: cibucan::guatiao::library::Object<dyn cibucan::Run>,
+    units: Vec<Unit>,
+) -> (Vec<Unit>, Option<Map>) {
+    let mut run = cibucan::RunHandle::new(run);
+    let mut given = Vec::new();
+    let mut slots = Slots::new(4);
+    let mut out = Slots::new(4);
+    let mut take = |run: &mut cibucan::RunHandle, given: &mut Vec<Unit>| {
+        let moved = run.pull(0, &mut out).expect("pulled");
+        while let Some(unit) = out.take() {
+            given.push(unit);
+        }
+        moved
+    };
+    for unit in units {
+        let _ = slots.put(unit);
+        while !slots.is_empty() {
+            run.offer(0, &mut slots).expect("offered");
+            take(&mut run, &mut given);
+        }
+    }
+    run.end(0).expect("ended");
+    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(60);
+    while !take(&mut run, &mut given).ended {
+        assert!(std::time::Instant::now() < deadline, "it never ended");
+        std::thread::yield_now();
+    }
+    let description = run.describe(0).ok();
+    (given, description)
+}
+
+/// A D3D11 device is protected for other threads, and its pictures say their device, who may read them, how many may
+/// be held and the part shown of a padded texture; they are given back from another thread.
+#[test]
+fn d3d11_pictures_say_what_a_receiver_needs() {
+    cibucan::testing::within(600, || {
+        let device = match raw::Device::open("d3d11va", None) {
+            Ok(device) => device,
+            Err(why) => {
+                eprintln!("no D3D11 here: {why}");
+                assert!(
+                    std::env::var("CIBUCAN_TEST_DEVICE").is_err(),
+                    "a device was asked for"
+                );
+                return;
+            }
+        };
+        assert_eq!(device.protected(), Some(true));
+        let luid = device.named().expect("a D3D11 device has an adapter");
+        assert!(luid.starts_with("luid:") && luid.len() == 21, "{luid}");
+        let found = library().found().expect("found");
+        if !found.devices.iter().any(|found| found.kind == "d3d11va") {
+            eprintln!("D3D11 did not prove itself here: {:?}", found.failed);
+            return;
+        }
+        // 360 lines, not whole blocks of 16: a texture of more lines says the part shown.
+        let made = sample::make(library(), &Sample::new("video/mp4", 640, 360)).expect("a sample");
+        let run = library()
+            .open(
+                &open(&["split", "decode.d3d11va"], Vec::new()),
+                Arc::new(|| {}),
+            )
+            .expect("opens");
+        let (pictures, description) = drive(run, Bytes::of(&made).0.into_iter().rev().collect());
+        assert_eq!(pictures.len(), 50);
+        let picture = PictureDescription::of(&description.expect("described")).expect("pictures");
+        assert_eq!(picture.surface.as_deref(), Some("d3d11"));
+        assert_eq!(picture.device.as_deref(), Some(luid.as_str()));
+        assert_eq!(picture.held, Some(super::parts::SPARE));
+        let readers = picture.readers.expect("who may read it");
+        assert!(
+            readers
+                .iter()
+                .any(|reader| reader == cibucan_media::surface::reader::VIDEO_PROCESSOR),
+            "{readers:?}"
+        );
+        if picture.height > 360 {
+            assert_eq!(
+                picture.visible,
+                Some(cibucan_media::forms::Visible {
+                    left: 0,
+                    top: 0,
+                    width: 640,
+                    height: 360
+                })
+            );
+        }
+        std::thread::spawn(move || drop(pictures))
+            .join()
+            .expect("given back from another thread");
+    });
 }

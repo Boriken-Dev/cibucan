@@ -13,18 +13,23 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use cibucan::guatiao::library::ProviderError;
-use cibucan::guatiao::{Bytes, FromValue, Map};
-use cibucan::model::Limit;
+use cibucan::guatiao::{Bytes, FromValue, Map, Value};
+use cibucan::model::{Ask, Limit};
 use cibucan::unit::{Pool, Unit, unit_of_vec};
 use cibucan_media::formats::medium;
 use cibucan_media::forms::{
-    PacketDescription, PictureDescription, SoundDescription, TimeBase, detail, layout,
+    PacketDescription, PictureDescription, SoundDescription, TimeBase, Visible, detail, layout,
+    property, request,
 };
 use ffmpeg::util::error::EAGAIN;
 use ffmpeg::{Dictionary, Packet, Rational, codec, decoder, encoder, filter, format, frame, media};
 use ffmpeg_next as ffmpeg;
 
+use super::colour::Colour;
 use crate::raw;
+
+/// Surfaces a decoder on a device keeps beyond what it needs itself: what may be held downstream at once.
+pub(crate) const SPARE: u32 = 16;
 
 /// What a part calls when it has something or room: the run's signal.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -108,6 +113,70 @@ pub(crate) trait Part: Send {
     fn check(&self) -> Result<(), ProviderError> {
         Ok(())
     }
+
+    /// Holds output `output` to `limit` from now on; unsupported by default.
+    fn hold(&mut self, output: u32, limit: &Limit) -> Result<(), ProviderError> {
+        let _ = (output, limit);
+        Err(cibucan::error::unsupported(
+            "this part takes no limit while it runs",
+        ))
+    }
+
+    /// A request about output `output`; unsupported by default.
+    fn ask(&mut self, output: u32, name: &str, value: &Value) -> Result<(), ProviderError> {
+        let _ = (output, name, value);
+        Err(cibucan::error::unsupported("this part knows no request"))
+    }
+
+    /// What it asks of what feeds it, each once.
+    fn asking(&mut self) -> Vec<Ask> {
+        Vec::new()
+    }
+
+    /// How many times output `output`'s description changed after its first: counted when the first unit read by
+    /// the new one is next to be taken, so a run tells the change in its place.
+    fn changes(&self, output: u32) -> u64 {
+        let _ = output;
+        0
+    }
+}
+
+/// The size a picture of `picture` is made at: what is shown, when its surfaces are larger.
+pub(crate) fn shown(picture: &PictureDescription) -> (u32, u32) {
+    picture
+        .visible
+        .map_or((picture.width, picture.height), |visible| {
+            (visible.width, visible.height)
+        })
+}
+
+/// Whether `new` is the same flow of pictures as `old` as far as a frame made from its units goes: size, layout,
+/// surface and time base. What changes nothing of that (colour, rate) may change while a part runs.
+pub(crate) fn same_pictures(old: &Map, new: &Map) -> bool {
+    match (PictureDescription::of(old), PictureDescription::of(new)) {
+        (Some(old), Some(new)) => {
+            shown(&old) == shown(&new)
+                && old.layout == new.layout
+                && old.surface == new.surface
+                && old.time_base == new.time_base
+        }
+        _ => false,
+    }
+}
+
+/// As [`same_pictures`], for sound: rate, channels and samples.
+pub(crate) fn same_sound(old: &Map, new: &Map) -> bool {
+    match (read_sound(old), read_sound(new)) {
+        (Some(old), Some(new)) => {
+            old.sample_rate == new.sample_rate
+                && old.channels == new.channels
+                && old.bytes == new.bytes
+                && old.planar == new.planar
+                && old.format == new.format
+                && old.time_base == new.time_base
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -143,6 +212,7 @@ pub(crate) fn layout_of(pixel: format::Pixel) -> String {
         format::Pixel::YUV420P => layout::YUV420P.to_string(),
         format::Pixel::NV12 => layout::NV12.to_string(),
         format::Pixel::RGBA => layout::RGBA8.to_string(),
+        format::Pixel::BGRA => layout::BGRA8.to_string(),
         format::Pixel::RGB24 => layout::RGB8.to_string(),
         format::Pixel::GRAY8 => layout::LUMA8.to_string(),
         other => other.descriptor().map_or_else(
@@ -158,6 +228,7 @@ pub(crate) fn pixel_of(name: &str) -> Option<format::Pixel> {
         layout::YUV420P => format::Pixel::YUV420P,
         layout::NV12 => format::Pixel::NV12,
         layout::RGBA8 => format::Pixel::RGBA,
+        layout::BGRA8 => format::Pixel::BGRA,
         layout::RGB8 => format::Pixel::RGB24,
         layout::LUMA8 => format::Pixel::GRAY8,
         other => other.parse::<format::Pixel>().ok()?,
@@ -210,37 +281,52 @@ fn picture_description(
 ) -> Map {
     let layout = raw::surface_layout(frame).unwrap_or(frame.format());
     let interlaced = frame.is_interlaced();
-    PictureDescription {
-        width: frame.width(),
-        height: frame.height(),
+    let surface = surface.filter(|_| raw::on_device(frame));
+    let facts = surface.and_then(|_| raw::surface_facts(frame, SPARE));
+    let (width, height) = (frame.width(), frame.height());
+    let mut picture = PictureDescription {
+        width,
+        height,
         layout: layout_of(layout),
         frame_rate,
         interlaced: Some(interlaced),
-        surface: surface
-            .filter(|_| raw::on_device(frame))
-            .map(str::to_string),
+        surface: surface.map(str::to_string),
         time_base: Some(time_base_of(time_base)),
         detail: Some(detail::PICTURE.to_string()),
+        ..PictureDescription::default()
+    };
+    if let Some(facts) = facts {
+        // A surface is padded to whole blocks: the picture is the surface, the part shown is the frame.
+        if facts.width > width || facts.height > height {
+            picture.width = facts.width.max(width);
+            picture.height = facts.height.max(height);
+            picture.visible = Some(Visible {
+                left: 0,
+                top: 0,
+                width,
+                height,
+            });
+        }
+        picture.device = facts.device;
+        picture.readers = (!facts.readers.is_empty())
+            .then(|| facts.readers.iter().map(ToString::to_string).collect());
+        picture.held = Some(facts.spare);
     }
-    .to_map()
+    Colour::of_frame(frame).into_description(&mut picture);
+    picture.to_map()
 }
 
 fn sound_description(frame: &frame::Audio, time_base: Rational) -> Map {
     let sample = frame.format();
-    let description = SoundDescription {
+    SoundDescription {
         sample_rate: frame.rate(),
         channels: u32::from(frame.channels()),
         bytes: u32::try_from(sample.bytes()).unwrap_or(2),
         planar: sample.is_planar(),
         format: Some(sample_name(sample).to_string()),
         time_base: Some(time_base_of(time_base)),
-    };
-    use cibucan::guatiao::ToValue;
-    description
-        .to_value()
-        .ok()
-        .and_then(|value| Map::try_from(value).ok())
-        .unwrap_or_default()
+    }
+    .to_map()
 }
 
 fn read_sound(description: &Map) -> Option<SoundDescription> {
@@ -535,6 +621,7 @@ fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
         channels: (!picture && shape.channels > 0).then_some(shape.channels),
         bit_rate: (shape.bit_rate > 0).then_some(shape.bit_rate),
         language: stream.metadata().get("language").map(str::to_string),
+        alone: raw::intra_only(parameters.id()).then_some(true),
     }
     .to_map()
 }
@@ -670,6 +757,9 @@ pub(crate) struct Decode {
     eof: bool,
     finished: bool,
     description: Option<Map>,
+    /// Packets were lost before this place: what comes is dropped until a packet it can begin at.
+    lost: bool,
+    asks: Vec<Ask>,
     timing: Timing,
     copying: Timing,
 }
@@ -691,6 +781,8 @@ impl Decode {
             eof: false,
             finished: false,
             description: None,
+            lost: false,
+            asks: Vec::new(),
             timing: Timing::new("decode"),
             copying: Timing::new("copy"),
         }
@@ -852,11 +944,23 @@ impl Decode {
 
 impl Part for Decode {
     fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
-        if self.decoder.is_some() {
-            return Ok(());
-        }
         let packets = PacketDescription::of(description)
             .ok_or_else(|| cibucan::error::bad_value("a decoder takes packets"))?;
+        if self.decoder.is_some() {
+            // Open already: it goes on only with the same codec, set up the same way, on the same clock.
+            let same = self.packets.as_ref().is_some_and(|now| {
+                now.codec == packets.codec
+                    && now.setup == packets.setup
+                    && now.time_base == packets.time_base
+            });
+            return if same {
+                Ok(())
+            } else {
+                Err(cibucan::error::unsupported(
+                    "a decoder open on one codec's setup takes no other",
+                ))
+            };
+        }
         self.time_base = rational_of(packets.time_base);
         self.packets = Some(packets);
         let on_device = self.device.is_some();
@@ -873,6 +977,19 @@ impl Part for Decode {
         self.drain()?;
         if self.out.len() >= ROOM {
             return Ok(Some(unit));
+        }
+        let begins = unit.flags() & cibucan::unit::flags::BEGINS != 0;
+        if unit.flags() & cibucan::unit::flags::GAP != 0 && !begins && !self.lost {
+            // It lost its place: it asks what feeds it for a packet it can begin at, and waits for one.
+            self.lost = true;
+            self.asks.push(Ask::new(0, request::KEY_FRAME));
+        }
+        if self.lost {
+            if !begins {
+                drop(unit);
+                return Ok(None);
+            }
+            self.lost = false;
         }
         let packet = raw::packet_of(&unit);
         if !self.send(&packet)? {
@@ -923,6 +1040,10 @@ impl Part for Decode {
         self.description.clone()
     }
 
+    fn asking(&mut self) -> Vec<Ask> {
+        core::mem::take(&mut self.asks)
+    }
+
     fn timings(&self) -> Vec<Timing> {
         alloc::vec![self.timing.clone(), self.copying.clone()]
     }
@@ -956,8 +1077,23 @@ impl Part for Download {
     fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
         let mut picture = PictureDescription::of(description)
             .ok_or_else(|| cibucan::error::bad_value("a copy off a device takes pictures"))?;
+        if let Some(now) = &self.input
+            && !same_pictures(&now.to_map(), description)
+        {
+            return Err(cibucan::error::unsupported(
+                "a copy off a device takes pictures of one size",
+            ));
+        }
         self.input = Some(picture.clone());
+        // In memory the picture is what is shown, and is no device's.
+        let (width, height) = shown(&picture);
+        picture.width = width;
+        picture.height = height;
+        picture.visible = None;
         picture.surface = None;
+        picture.device = None;
+        picture.readers = None;
+        picture.held = None;
         self.description = Some(picture.to_map());
         Ok(())
     }
@@ -976,7 +1112,8 @@ impl Part for Download {
             return Ok(None);
         }
         let format = pixel_of(&input.layout).unwrap_or(format::Pixel::NV12);
-        let surface = raw::picture_of(unit, format, input.width, input.height)
+        let (width, height) = shown(input);
+        let surface = raw::picture_of(unit, format, width, height)
             .ok_or_else(|| cibucan::error::bad_value("not a picture of this flow"))?;
         let mut memory = self
             .timing
@@ -1161,6 +1298,8 @@ pub(crate) fn sound_graph(holds: &[Limit]) -> String {
 pub(crate) struct Filter {
     picture: bool,
     holds: Vec<Limit>,
+    /// The host's colour, for pictures that state none.
+    fallback: Colour,
     input: Option<Map>,
     graph: Option<filter::Graph>,
     out: VecDeque<Unit>,
@@ -1174,10 +1313,11 @@ pub(crate) struct Filter {
 }
 
 impl Filter {
-    pub(crate) fn new(picture: bool, holds: Vec<Limit>) -> Filter {
+    pub(crate) fn new(picture: bool, holds: Vec<Limit>, fallback: Colour) -> Filter {
         Filter {
             picture,
             holds,
+            fallback,
             input: None,
             graph: None,
             out: VecDeque::with_capacity(ROOM),
@@ -1313,6 +1453,20 @@ fn graph_of(
 
 impl Part for Filter {
     fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
+        if self.graph.is_some()
+            && let Some(now) = &self.input
+        {
+            let same = if self.picture {
+                same_pictures(now, description)
+            } else {
+                same_sound(now, description)
+            };
+            if !same {
+                return Err(cibucan::error::unsupported(
+                    "filters made for one size or rate take no other",
+                ));
+            }
+        }
         self.input = Some(description.clone());
         Ok(())
     }
@@ -1332,7 +1486,8 @@ impl Part for Filter {
             let picture = PictureDescription::of(&input)
                 .ok_or_else(|| cibucan::error::bad_value("a picture filter takes pictures"))?;
             let format = pixel_of(&picture.layout).unwrap_or(format::Pixel::YUV420P);
-            let mut frame = raw::picture_of(unit, format, picture.width, picture.height)
+            let (width, height) = shown(&picture);
+            let mut frame = raw::picture_of(unit, format, width, height)
                 .ok_or_else(|| cibucan::error::bad_value("not a picture of this flow"))?;
             if raw::on_device(&frame) {
                 frame = self
@@ -1340,6 +1495,8 @@ impl Part for Filter {
                     .time(|| raw::download(&frame))
                     .map_err(|why| failed("a picture could not leave its device", why))?;
             }
+            // What the flow states, else what the host said: the filters convert by it, never by a guess.
+            Colour::of(&picture).or(&self.fallback).onto(&mut frame);
             if self.graph.is_none() {
                 self.graph = Some(
                     self.graph_for_picture(&frame, time_base)
@@ -1444,6 +1601,10 @@ pub(crate) struct Asked {
     pub global_header: bool,
     /// Milliseconds between places a decoder can begin at.
     pub keyframe_ms: u32,
+    /// Pictures coded from both sides at most in a row; the encoder's own choice when absent.
+    pub b_frames: Option<u32>,
+    /// The host's colour, for pictures that state none (a filter to RGB reads it).
+    pub colour: Colour,
 }
 
 enum Encoder {
@@ -1471,6 +1632,16 @@ pub(crate) struct Encode {
     /// The description waits for the first packet: the setup was asked for once, up front, and the encoder did not
     /// say it when it opened (the system's encoders say it with their first output).
     setup_later: bool,
+    /// The next picture is coded by itself: asked of it.
+    key_next: bool,
+    /// The bit rate the encoder is opened anew with at the next picture: held while it runs.
+    bit_rate_next: Option<u64>,
+    /// Units given, units made, the changes of description told and the one to tell when the units before it
+    /// are given.
+    taken: u64,
+    made: u64,
+    changes: u64,
+    change_at: Option<u64>,
     timing: Timing,
     converting: Timing,
 }
@@ -1530,6 +1701,12 @@ impl Encode {
             finished: false,
             description: None,
             setup_later: false,
+            key_next: false,
+            bit_rate_next: None,
+            taken: 0,
+            made: 0,
+            changes: 0,
+            change_at: None,
             timing: Timing::new("encode"),
             converting: Timing::new("copy"),
         }
@@ -1616,6 +1793,11 @@ impl Encode {
         if self.asked.global_header {
             made.set_flags(codec::flag::Flags::GLOBAL_HEADER);
         }
+        if let Some(b_frames) = self.asked.b_frames {
+            made.set_max_b_frames(usize::try_from(b_frames).unwrap_or(0));
+        }
+        // What the pictures state is what the stream says of itself.
+        raw::encode_colour(&mut made, frame);
         let mut options = Dictionary::new();
         // As many threads as the encoder makes good use of, as the `ffmpeg` program asks.
         options.set("threads", "auto");
@@ -1645,6 +1827,7 @@ impl Encode {
                 height: Some(frame.height()),
                 frame_rate: Some(rate),
                 bit_rate: Some(bit_rate),
+                alone: raw::intra_only(codec.id()).then_some(true),
                 ..PacketDescription::default()
             }
             .to_map(),
@@ -1713,6 +1896,7 @@ impl Encode {
                 sample_rate: Some(frame.rate()),
                 channels: Some(u32::from(frame.channels())),
                 bit_rate: self.asked.bit_rate.or(Some(160_000)),
+                alone: raw::intra_only(codec.id()).then_some(true),
                 ..PacketDescription::default()
             }
             .to_map(),
@@ -1721,8 +1905,47 @@ impl Encode {
         Ok(())
     }
 
+    /// Ends the encoder open now, keeping what it still held, and opens it anew on `frame` at the bit rate held:
+    /// the change of description is told after the last unit of the old one.
+    fn reopen(&mut self, frame: &frame::Video, bit_rate: u64) -> Result<(), ProviderError> {
+        if let Some(Encoder::Picture(encoder)) = self.encoder.as_mut() {
+            encoder
+                .send_eof()
+                .map_err(|why| failed("the encoder's end", why))?;
+            loop {
+                match encoder.receive_packet(&mut self.packet) {
+                    Ok(()) => {
+                        let unit = raw::packet_unit(&mut self.packet).ok_or_else(|| {
+                            cibucan::error::internal("a packet does not fit a unit")
+                        })?;
+                        self.out.push_back(unit);
+                        self.made += 1;
+                    }
+                    Err(ffmpeg::Error::Eof) => break,
+                    Err(error) if again(&error) => break,
+                    Err(error) => return Err(failed("encoding", error)),
+                }
+            }
+        }
+        self.encoder = None;
+        self.convert = None;
+        self.asked.bit_rate = Some(bit_rate);
+        if let Some(at) = self.change_at.take() {
+            // A change not yet told is told now: the one after it replaces it.
+            self.changes += u64::from(self.taken >= at);
+        }
+        self.change_at = Some(self.made);
+        self.open_picture(frame)
+    }
+
     /// Sends what the conversion has, or `frame` itself, to the encoder. Answers whether it was taken.
     fn send_picture(&mut self, frame: &frame::Video) -> Result<bool, ProviderError> {
+        let key = core::mem::take(&mut self.key_next);
+        let kind = if key {
+            ffmpeg::picture::Type::I
+        } else {
+            ffmpeg::picture::Type::None
+        };
         let Some(Encoder::Picture(encoder)) = self.encoder.as_mut() else {
             return Err(cibucan::error::internal("no encoder"));
         };
@@ -1741,6 +1964,7 @@ impl Encode {
                 .time(|| sink.sink().frame(&mut self.converted_picture))
                 .is_ok()
             {
+                self.converted_picture.set_kind(kind);
                 let sent = self
                     .timing
                     .time(|| encoder.send_frame(&self.converted_picture));
@@ -1751,9 +1975,19 @@ impl Encode {
             }
             return Ok(true);
         }
-        match self.timing.time(|| encoder.send_frame(frame)) {
+        let sent = if key {
+            let mut forced = frame.clone();
+            forced.set_kind(kind);
+            self.timing.time(|| encoder.send_frame(&forced))
+        } else {
+            self.timing.time(|| encoder.send_frame(frame))
+        };
+        match sent {
             Ok(()) => Ok(true),
-            Err(error) if again(&error) => Ok(false),
+            Err(error) if again(&error) => {
+                self.key_next |= key;
+                Ok(false)
+            }
             Err(error) => Err(failed("encoding", error)),
         }
     }
@@ -1824,6 +2058,7 @@ impl Encode {
             let unit = raw::packet_unit(&mut self.packet)
                 .ok_or_else(|| cibucan::error::internal("a packet does not fit a unit"))?;
             self.out.push_back(unit);
+            self.made += 1;
         }
         Ok(())
     }
@@ -1851,6 +2086,20 @@ impl Encode {
 
 impl Part for Encode {
     fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
+        if self.encoder.is_some()
+            && let Some(now) = &self.input
+        {
+            let same = if self.picture {
+                same_pictures(now, description)
+            } else {
+                same_sound(now, description)
+            };
+            if !same {
+                return Err(cibucan::error::unsupported(
+                    "an encoder open on one size or rate takes no other",
+                ));
+            }
+        }
         let time_base = if self.picture {
             PictureDescription::of(description).and_then(|picture| picture.time_base)
         } else {
@@ -1875,10 +2124,17 @@ impl Part for Encode {
             let picture = PictureDescription::of(&input)
                 .ok_or_else(|| cibucan::error::bad_value("a picture encoder takes pictures"))?;
             let format = pixel_of(&picture.layout).unwrap_or(format::Pixel::YUV420P);
-            let mut frame = raw::picture_of(unit, format, picture.width, picture.height)
+            let (width, height) = shown(&picture);
+            let mut frame = raw::picture_of(unit, format, width, height)
                 .ok_or_else(|| cibucan::error::bad_value("not a picture of this flow"))?;
             // What the decoder said of a picture is not what an encoder is to make of it.
             frame.set_kind(ffmpeg::picture::Type::None);
+            Colour::of(&picture).onto(&mut frame);
+            if let Some(bit_rate) = self.bit_rate_next.take()
+                && self.encoder.is_some()
+            {
+                self.reopen(&frame, bit_rate)?;
+            }
             if self.encoder.is_none() {
                 self.open_picture(&frame)?;
             }
@@ -1950,7 +2206,11 @@ impl Part for Encode {
         if self.out.is_empty() {
             self.drain()?;
         }
-        Ok(self.out.pop_front())
+        let unit = self.out.pop_front();
+        if unit.is_some() {
+            self.taken += 1;
+        }
+        Ok(unit)
     }
 
     fn ended(&self, _output: u32) -> bool {
@@ -1962,6 +2222,42 @@ impl Part for Encode {
             return None;
         }
         self.description.clone()
+    }
+
+    fn changes(&self, _output: u32) -> u64 {
+        self.changes + u64::from(self.change_at.is_some_and(|at| self.taken >= at))
+    }
+
+    fn hold(&mut self, _output: u32, limit: &Limit) -> Result<(), ProviderError> {
+        use cibucan::model::compare;
+        if limit.property != property::BIT_RATE
+            || !(limit.compare == compare::AT_MOST || limit.compare == compare::EXACTLY)
+        {
+            return Err(cibucan::error::unsupported(
+                "an encoder changes its bit rate alone while it runs",
+            ));
+        }
+        if !self.picture || self.asked.global_header {
+            // Sound, or a setup said once up front for a container: a new encoder would need a new container.
+            return Err(cibucan::error::unsupported(
+                "this encoder's bit rate cannot change while it runs",
+            ));
+        }
+        let rate = number(limit)
+            .filter(|rate| *rate > 0)
+            .ok_or_else(|| cibucan::error::bad_value("a bit rate is a number above 0"))?;
+        self.bit_rate_next = Some(rate);
+        Ok(())
+    }
+
+    fn ask(&mut self, _output: u32, name: &str, _value: &Value) -> Result<(), ProviderError> {
+        if name != request::KEY_FRAME || !self.picture {
+            return Err(cibucan::error::unsupported(
+                "a request this encoder does not know",
+            ));
+        }
+        self.key_next = true;
+        Ok(())
     }
 
     fn timings(&self) -> Vec<Timing> {

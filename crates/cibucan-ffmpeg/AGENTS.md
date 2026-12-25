@@ -56,7 +56,7 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 | `download.<surface>` | pictures on that surface | pictures in memory (the one copy) |
 | `filter.picture` | pictures | scaled (`width`, `height` at most), `layout`, `frame_rate`, `interlaced` = false |
 | `filter.sound` | sound | `sample_rate`, `channels` at most (down-mixed), `format` |
-| `encode.<encoder>` | pictures (on the surfaces it proved it takes) or sound | packets; `bit_rate` held |
+| `encode.<encoder>` | pictures (on the surfaces it proved it takes) or sound | packets; `bit_rate` held, and for pictures held anew while it runs |
 | `join.<type>`, `join2.<type>` | one track, or a picture and a sound track | `bytes` of that container |
 
 - `Library::found()` asks the libraries this process loaded, on first call: decoders; containers it can write;
@@ -66,6 +66,25 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   costs seconds).
 - Every packet and picture unit holds one of the libraries' references; `share` adds one. A device's picture keeps
   its frame pool alive; a decoder holds at least two pictures in flight.
+- The live contract, by part:
+  - A changed input description is taken where nothing a part opened depends on it (same codec, setup and time base
+    for `decode`; same size and rate once `filter`'s graph is built; same pictures or sound for `encode`); otherwise
+    `described` is unsupported and the host plans anew. A part's own change is told after the units before it.
+  - `encode` of pictures answers `hold(bit_rate, at_most | exactly)` by ending the encoder and opening it anew at the
+    next picture, which begins anew (key frame) and changes the description; refused for sound and for a setup said
+    once up front (`global_header`, what MP4 and Matroska want). It answers `ask(media.key_frame)` by coding the
+    next picture by itself. Anything else: unsupported.
+  - `decode` that meets a `GAP` without a place to begin at asks `media.key_frame` of what feeds it, and gives
+    nothing until a unit that `BEGINS`.
+  - Decoded pictures and sound are said to stand alone; packets only for a codec whose pictures are all coded by
+    themselves.
+  - Colour: a decoder states the matrix, range, primaries and transfer its frames say, and nothing it does not; an
+    encoder writes what the description states. `filter.picture` converting to RGB uses what is stated, else the
+    options `matrix`, `range`, `primaries`, `transfer` of the host's. Option `b_frames` caps B pictures in a row.
+  - `decode.d3d11va`: the device is made multithread protected; the decoder's pool is made bindable by shaders
+    when the driver allows (`readers` then names `shader` beside `video_processor`), with 16 spare surfaces
+    (`held`); the description names the adapter's LUID (`device`) and the shown part of a padded texture
+    (`visible`).
 - A run wakes its runner when a part could move (a unit back to a pool, bytes from the worker): it never sleeps.
 - `split` must open before anything is described, so it is its own stage; a host opens a whole chain (from
   `split` to `join*`) as one `Open` when it wants the descriptions of the tracks through to the end.

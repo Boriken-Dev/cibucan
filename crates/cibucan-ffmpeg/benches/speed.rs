@@ -570,6 +570,7 @@ fn tee(library: &Library, ffmpeg: &str, software: &str, kbps: u64, input: &[u8])
         surface: None,
         time_base: Some(TimeBase::of(1, 90_000)),
         detail: None,
+        ..PictureDescription::default()
     };
     let mut counts = Vec::new();
     for _ in 0..3 {

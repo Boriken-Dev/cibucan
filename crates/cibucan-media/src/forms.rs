@@ -26,6 +26,16 @@ pub mod property {
     pub const HEIGHT: &str = "height";
     /// The layout: [`layout`](super::layout).
     pub const LAYOUT: &str = "layout";
+    /// Bits a second of coded output: what an encoder holds to, and may be held to anew while it runs.
+    pub const BIT_RATE: &str = "bit_rate";
+}
+
+/// The requests this crate names ([`Run::ask`](cibucan::kinds::Run::ask)): a step that does not know one answers
+/// unsupported, and a runner hands it on to what feeds the step.
+pub mod request {
+    /// A point a decoder can begin at, now: the next coded picture stands by itself. Asked of an encoder by a host,
+    /// or by a decoder that lost its place of what feeds it. Its value is null.
+    pub const KEY_FRAME: &str = "media.key_frame";
 }
 
 /// The properties of a bytes flow this crate adds to the core's `type`.
@@ -40,6 +50,8 @@ pub mod bytes {
 pub mod layout {
     /// Red, green, blue and alpha, a byte each, in one plane.
     pub const RGBA8: &str = "rgba8";
+    /// Blue, green, red and alpha, a byte each, in one plane: what most displays and system surfaces take.
+    pub const BGRA8: &str = "bgra8";
     /// Red, green and blue, a byte each, in one plane.
     pub const RGB8: &str = "rgb8";
     /// One byte of light, one plane.
@@ -50,8 +62,83 @@ pub mod layout {
     pub const NV12: &str = "nv12";
 }
 
+/// How a picture's colours are to be read: absent means "not stated", and nothing here ever guesses. Each is an open
+/// name; these are the usual ones, as FFmpeg and the ITU name them.
+pub mod colour {
+    /// The matrix from red, green and blue to light and colour difference ([`PictureDescription::matrix`]).
+    pub mod matrix {
+        /// ITU-R BT.601 for 625 lines (FFmpeg's `bt470bg`).
+        pub const BT601_625: &str = "bt601-625";
+        /// ITU-R BT.601 for 525 lines (FFmpeg's `smpte170m`): the same coefficients as 625, named apart as sources
+        /// do.
+        pub const BT601_525: &str = "bt601-525";
+        /// ITU-R BT.709.
+        pub const BT709: &str = "bt709";
+        /// ITU-R BT.2020, not constant light.
+        pub const BT2020: &str = "bt2020-ncl";
+        /// ITU-R BT.2020, constant light.
+        pub const BT2020_CONSTANT: &str = "bt2020-cl";
+        /// None: the planes are red, green and blue themselves.
+        pub const RGB: &str = "rgb";
+    }
+
+    /// The range of the values ([`PictureDescription::range`]).
+    pub mod range {
+        /// Every value from 0 to the most (JPEG's, a computer's).
+        pub const FULL: &str = "full";
+        /// Light from 16 to 235 and colour from 16 to 240, in 8 bits (a broadcast's, most video's).
+        pub const LIMITED: &str = "limited";
+    }
+
+    /// The primaries and white the colours are measured against ([`PictureDescription::primaries`]).
+    pub mod primaries {
+        /// ITU-R BT.601 for 625 lines (EBU, FFmpeg's `bt470bg`).
+        pub const BT601_625: &str = "bt601-625";
+        /// ITU-R BT.601 for 525 lines (SMPTE C, FFmpeg's `smpte170m`).
+        pub const BT601_525: &str = "bt601-525";
+        /// ITU-R BT.709, also sRGB's.
+        pub const BT709: &str = "bt709";
+        /// ITU-R BT.2020.
+        pub const BT2020: &str = "bt2020";
+        /// SMPTE EG 432-1, Display P3.
+        pub const DISPLAY_P3: &str = "display-p3";
+    }
+
+    /// The transfer from light to values ([`PictureDescription::transfer`]).
+    pub mod transfer {
+        /// ITU-R BT.709, also BT.601's and BT.2020's at 10 bits.
+        pub const BT709: &str = "bt709";
+        /// IEC 61966-2-1, sRGB.
+        pub const SRGB: &str = "srgb";
+        /// SMPTE ST 2084, perceptual quantiser.
+        pub const PQ: &str = "pq";
+        /// ARIB STD-B67, hybrid log-gamma.
+        pub const HLG: &str = "hlg";
+        /// Linear light.
+        pub const LINEAR: &str = "linear";
+    }
+}
+
+/// The part of a picture that is shown, when smaller than the picture: a coded size padded to whole blocks (H.264
+/// pads to 16 lines, 1080 shown of 1088), or a picture cropped by its source. In pixels from the top left.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
+pub struct Visible {
+    /// Pixels from the left edge.
+    #[map(default)]
+    pub left: u32,
+    /// Pixels from the top edge.
+    #[map(default)]
+    pub top: u32,
+    /// Width shown.
+    pub width: u32,
+    /// Height shown.
+    pub height: u32,
+}
+
 /// What a unit's `start`, `order` and `length` count on the `time` axis: `num / den` seconds. A flow of pictures,
-/// sound or packets says its own once; nothing is rescaled per unit on the way.
+/// sound or packets says its own once; nothing is rescaled per unit on the way. A [`Range`](crate::Range) on the
+/// `time` axis is in milliseconds instead: [`millis`](TimeBase::millis) and [`place`](TimeBase::place) turn one into
+/// the other exactly, so a place counted in the flow's own base never drifts, however long it runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
 pub struct TimeBase {
     /// The numerator.
@@ -70,6 +157,31 @@ impl TimeBase {
     /// `num / den` seconds.
     pub const fn of(num: u32, den: u32) -> TimeBase {
         TimeBase { num, den }
+    }
+
+    /// The millisecond place `place` of this base falls in, rounded down; `None` for a base of nothing.
+    pub fn millis(&self, place: i64) -> Option<i64> {
+        if self.den == 0 {
+            return None;
+        }
+        let exact = i128::from(place) * i128::from(self.num) * 1000;
+        i64::try_from(exact.div_euclid(i128::from(self.den))).ok()
+    }
+
+    /// The first place of this base at or after millisecond `ms`; `None` for a base of nothing.
+    pub fn place(&self, ms: i64) -> Option<i64> {
+        if self.num == 0 {
+            return None;
+        }
+        let scaled = i128::from(ms) * i128::from(self.den);
+        let per = i128::from(self.num) * 1000;
+        let down = scaled.div_euclid(per);
+        let place = if scaled.rem_euclid(per) == 0 {
+            down
+        } else {
+            down + 1
+        };
+        i64::try_from(place).ok()
     }
 }
 
@@ -157,6 +269,10 @@ pub struct PacketDescription {
     pub bit_rate: Option<u64>,
     /// The track's language, as its container says.
     pub language: Option<String>,
+    /// `true` when every packet stands alone (every one a point to begin at: sound in PCM, pictures coded each by
+    /// itself), so a live chain may drop one: the core's [`ALONE`](cibucan::model::property::ALONE). Absent: they
+    /// do not, and a live chain makes their producer wait rather than lose what later packets need.
+    pub alone: Option<bool>,
 }
 
 impl PacketDescription {
@@ -178,7 +294,9 @@ impl PacketDescription {
     }
 }
 
-/// What every picture of a flow is.
+/// What every picture of a flow is. Every picture stands alone, which its map says
+/// ([`ALONE`](cibucan::model::property::ALONE)). Of the optional fields, absent means "not stated": nothing here, nor
+/// any engine of this family, guesses one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
 pub struct PictureDescription {
     /// Width in pixels.
@@ -197,6 +315,23 @@ pub struct PictureDescription {
     pub time_base: Option<TimeBase>,
     /// The layout of each unit's detail, by name ([`detail`]); absent when units carry none.
     pub detail: Option<String>,
+    /// The matrix to red, green and blue: [`colour::matrix`].
+    pub matrix: Option<String>,
+    /// The range of the values: [`colour::range`].
+    pub range: Option<String>,
+    /// The primaries: [`colour::primaries`].
+    pub primaries: Option<String>,
+    /// The transfer: [`colour::transfer`].
+    pub transfer: Option<String>,
+    /// The part shown, when smaller than `width` by `height`.
+    pub visible: Option<Visible>,
+    /// The device its surfaces are on, in the form its surface kind names ([`surface`](crate::surface)), so two
+    /// devices compare as text: equal is the same device.
+    pub device: Option<String>,
+    /// Who may read its surfaces, as its surface kind names them ([`surface::reader`](crate::surface::reader)).
+    pub readers: Option<Vec<String>>,
+    /// How many units a receiver may hold at once before the producer stops: a device's pool of surfaces.
+    pub held: Option<u32>,
 }
 
 impl PictureDescription {
@@ -207,7 +342,9 @@ impl PictureDescription {
     /// Never: every field converts.
     pub fn to_map(&self) -> Map {
         let value = self.to_value().expect("a picture's description converts");
-        Map::try_from(value).unwrap_or_default()
+        let mut map = Map::try_from(value).unwrap_or_default();
+        map.set(cibucan::model::property::ALONE, true);
+        map
     }
 
     /// The description a flow carries, read.
@@ -258,7 +395,7 @@ impl core::error::Error for NotAPicture {}
 
 fn planes_of(layout: &str) -> Option<&'static [Plane]> {
     Some(match layout {
-        layout::RGBA8 => &[Plane {
+        layout::RGBA8 | layout::BGRA8 => &[Plane {
             across: 1,
             down: 1,
             bytes: 4,
@@ -405,7 +542,8 @@ impl<'a> PictureView<'a> {
     }
 }
 
-/// What every block of sound of a flow is.
+/// What every block of sound of a flow is. Every block stands alone, which its map says
+/// ([`ALONE`](cibucan::model::property::ALONE)).
 #[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
 pub struct SoundDescription {
     /// Samples a second.
@@ -421,6 +559,25 @@ pub struct SoundDescription {
     pub format: Option<String>,
     /// What a unit's place counts.
     pub time_base: Option<TimeBase>,
+}
+
+impl SoundDescription {
+    /// The description as the map a flow carries.
+    ///
+    /// # Panics
+    ///
+    /// Never: every field converts.
+    pub fn to_map(&self) -> Map {
+        let value = self.to_value().expect("a sound's description converts");
+        let mut map = Map::try_from(value).unwrap_or_default();
+        map.set(cibucan::model::property::ALONE, true);
+        map
+    }
+
+    /// The description a flow carries, read.
+    pub fn of(description: &Map) -> Option<SoundDescription> {
+        SoundDescription::from_value(&Value::from(description.clone())).ok()
+    }
 }
 
 /// A sound's layout, checked once per flow.
@@ -559,5 +716,53 @@ mod tests {
                 .expect("a layout");
         assert_eq!(layout.frames(&unit_of_vec(alloc::vec![0; 40])), Some(10));
         assert_eq!(layout.frames(&unit_of_vec(alloc::vec![0; 41])), None);
+    }
+
+    /// Places counted in the flow's time base never drift from the milliseconds they fall in: 44.1 kHz sound in
+    /// units of 1024 frames, and 59.94 pictures a second, over two hours. Milliseconds added up a unit at a time
+    /// would be seconds out.
+    #[test]
+    fn places_in_the_time_base_do_not_drift_from_milliseconds_over_two_hours() {
+        let two_hours = 2 * 60 * 60 * 1000;
+        let sound = TimeBase::of(1, 44_100);
+        let units = two_hours * 44_100 / 1000 / 1024 + 1;
+        let mut added = 0i64;
+        for unit in 0..units {
+            let place = unit * 1024;
+            let ms = sound.millis(place).expect("a base");
+            assert_eq!(ms, place * 1000 / 44_100, "exact at unit {unit}");
+            assert!(sound.place(ms).expect("a base") <= place);
+            assert!(sound.place(ms + 1).expect("a base") > place);
+            added += 1024 * 1000 / 44_100;
+        }
+        let end = sound.millis((units - 1) * 1024).expect("a base");
+        assert!((two_hours - end).abs() < 24, "{end}");
+        assert!(
+            end - added > 1000,
+            "a millisecond count kept apart drifts: {}",
+            end - added
+        );
+
+        let pictures = TimeBase::of(1001, 60_000);
+        let count = two_hours * 60_000 / 1001 / 1000 + 1;
+        let mut added = 0i64;
+        for picture in 0..count {
+            let ms = pictures.millis(picture).expect("a base");
+            assert_eq!(
+                ms,
+                picture * 1001 * 1000 / 60_000,
+                "exact at picture {picture}"
+            );
+            assert!(pictures.place(ms).expect("a base") <= picture);
+            assert!(pictures.place(ms + 1).expect("a base") > picture);
+            added += 1001 * 1000 / 60_000;
+        }
+        let end = pictures.millis(count - 1).expect("a base");
+        assert!((two_hours - end).abs() < 17, "{end}");
+        assert!(
+            end - added > 1000,
+            "a millisecond count kept apart drifts: {}",
+            end - added
+        );
     }
 }

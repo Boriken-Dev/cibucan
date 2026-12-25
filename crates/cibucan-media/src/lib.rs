@@ -15,6 +15,7 @@ pub mod kinds;
 pub mod limits;
 pub mod models;
 pub mod plan;
+pub mod surface;
 
 #[cfg(feature = "testing")]
 #[cfg_attr(docsrs, doc(cfg(feature = "testing")))]
@@ -23,7 +24,7 @@ pub mod testing;
 pub use formats::Format;
 pub use forms::{
     PacketDescription, PictureDescription, PictureDetail, PictureLayout, PictureView,
-    SoundDescription, SoundLayout, TimeBase,
+    SoundDescription, SoundLayout, TimeBase, Visible,
 };
 pub use kinds::{ByteConverter, Session, readiness};
 pub use limits::{Limits, Range};

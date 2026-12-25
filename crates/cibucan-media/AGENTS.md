@@ -66,7 +66,12 @@ before it is refused at load.
 - `limits::Limits` (a sorted map of names to `u64`): `new`, `with`, `get`, `set`, `remove`, `names`, `tightest`.
   Well-known names: `MAX_WIDTH`, `MAX_HEIGHT`, `MAX_EDGE`, `MAX_RATE_KBPS`, `MAX_FRAME_RATE` (thousandths),
   `MAX_CHANNELS`, `MAX_SAMPLE_RATE`, `QUALITY` (1 to 100); `measure(name)` says which `property` and medium.
-- `Range { axis, start, end }`, `axis` in `limits::axis` (`time` in ms, `units`, `bytes`).
+- `Range { axis, start, end }`, `axis` in `limits::axis` (`time` in ms, `units`, `bytes`). **Two clocks**: a
+  `Range`'s `time` is in milliseconds, on the item's clock, for a host; a unit's `start`, `order` and `length` are
+  places in its flow's `time_base`, exact. `TimeBase::millis(place)` gives the millisecond a place falls in, and
+  `place(ms)` the first place at or after a millisecond, both in exact integers: places counted in the time base
+  never drift (44.1 kHz sound and 59.94 pictures a second are tested over two hours), milliseconds added up a unit at
+  a time would.
 - `check_limits(&Ability, &Spec)`: `bad value` naming the first limit the ability does not hold. `unknown_limit`.
 - `ability_for(&[Ability], &Spec) -> Option<&Ability>`.
 - `error::{unsupported, not_found, bad_value, busy, gone, internal, is_unsupported, is_busy}`.
@@ -75,19 +80,53 @@ before it is refused at load.
 
 - Forms: `forms::PICTURE = "picture.frame"`, `SAMPLES = "sound.samples"`, `PACKETS = "media.packets"`; the core's
   `bytes` form carries `type` (a format's essence), `top` and `format`.
-- `PictureDescription { width, height, layout, frame_rate, interlaced, surface, time_base, detail }` (`to_map`,
-  `of`); layouts `RGBA8`, `RGB8`, `LUMA8`, `YUV420P`, `NV12`. A picture on a device names its `surface` (`d3d11`):
-  its unit holds no plane the processor reads.
+- `PictureDescription { width, height, layout, frame_rate, interlaced, surface, time_base, detail, matrix, range,
+  primaries, transfer, visible, device, readers, held }` (`to_map`, `of`); layouts `RGBA8`, `BGRA8`, `RGB8`,
+  `LUMA8`, `YUV420P`, `NV12`. Every optional field absent means "not stated", and nothing here or in an engine
+  guesses it. A picture on a device names its `surface` (`d3d11`, see `surface`): its unit holds no plane the
+  processor reads.
+  - `matrix`, `range`, `primaries`, `transfer`: open names, with constants in `colour::{matrix, range, primaries,
+    transfer}`: BT.601 of 625 and 525 lines, BT.709, BT.2020 (and constant luminance), sRGB, PQ, HLG, Display P3,
+    linear, RGB; `range::{FULL, LIMITED}`. A step converting to RGB uses what is stated, and when nothing is, an
+    option of the host's.
+  - `visible: Visible { left, top, width, height }`: the part shown when smaller than the picture (a texture padded
+    to whole blocks).
+  - `device` (as the surface kind says it, comparable as text), `readers` (`surface::reader::{SHADER,
+    VIDEO_PROCESSOR, DECODER}`), `held` (how many units a receiver may hold at once).
+- Pictures and sound are described as standing alone (the core's `property::ALONE`), so a live chain may drop them;
+  packets only when `PacketDescription::alone` says each one does (a codec of pictures coded by themselves).
+- `property::{WIDTH, HEIGHT, LAYOUT, BIT_RATE}`; an encoder's `BIT_RATE` may be held anew while it runs
+  (`Run::hold`). `request::KEY_FRAME = "media.key_frame"` (`Run::ask`): the next coded picture stands by itself;
+  asked of an encoder by a host, or of what feeds it by a decoder that lost its place.
 - `TimeBase { num, den }` (`of`, `NANOSECONDS`): what a unit's `start`, `order` and `length` count, said once per flow.
 - `PictureDetail { kind, interlaced, top_first, repeat, reserved, duration }`, 16 bytes, `of(bytes)` and
   `write(bytes)`; named `detail::PICTURE` (`media.picture.v1`) in a flow's description.
 - `PacketDescription { codec, medium, time_base, setup, track, width, height, layout, frame_rate, sample_rate,
-  channels, bit_rate, language }` (`to_map`, `of`): one coded track of a container; `setup` is the codec's
+  channels, bit_rate, language, alone }` (`to_map`, `of`): one coded track of a container; `setup` is the codec's
   extradata.
 - `PictureLayout::of(&Map)` checks a description once per flow; then `view(&Unit) -> Result<Option<PictureView>>`
   checks only that the unit's parts are long enough. `PictureView::{width, height, plane(at), row(at, y)}`.
 - `SoundDescription { sample_rate, channels, bytes, planar, format, time_base }`, `SoundLayout::of(&Map)`,
   `frames(&Unit)`; `format` names the sample (`f32`, `s16`) when bytes alone do not.
+
+## Surfaces and fences (`surface`)
+
+One entry a kind, `surface::Kind { name, object, offset, holding, device, fences, readiness, held, shares, shown,
+proved }`: the exact object and what `offset` means, who holds the reference and how a receiver keeps it longer, how
+the device is said, its fence kinds or that readiness is asked, how many units may be held, whether units share, and
+whether they are shown rather than read. `KINDS`, `kind(name)`.
+
+- `D3D11` (`d3d11`): `ID3D11Texture2D*` and the array index; the device is the adapter's LUID (`luid(high, low)`),
+  multithread protected; `readers` says whether a shader or the video processor may read it. Proved here.
+- `CVPIXELBUFFER`, `AHARDWAREBUFFER`: defined by their platforms' documentation, not proved here.
+- `MEDIACODEC_OUTPUT`: the unit holds a codec's output buffer index; `Unit::present` renders it on the surface the run
+  was opened with (`Step::open_to`, a `Target` held for the run); given back unshown it is dropped; after the run
+  stopped or was flushed, harmless. Never shared nor copied: the planner refuses a tee over it. Not proved here.
+- `fence::{D3D11 = "d3d11.fence", SYNC_FILE = "android.sync_file"}`. A shared handle (a surface opened by another
+  process) is for later, and not here.
+
+Every unit is given back by its drop, from any thread, also by a receiver that does not know the kind's name; the
+core's mock device proves that, and showing, from other threads.
 
 ## Edges from abilities
 

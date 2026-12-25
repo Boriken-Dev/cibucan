@@ -10,12 +10,13 @@ use alloc::vec::Vec;
 
 use cibucan::Flow;
 use cibucan::guatiao::library::ProviderError;
-use cibucan::guatiao::{FromValue, Map};
+use cibucan::guatiao::{FromValue, Map, Value};
 use cibucan::kinds::{moved, readiness};
-use cibucan::model::{Limit, Open, Progress, compare};
+use cibucan::model::{Ask, Limit, Open, Progress, compare};
 use cibucan::unit::{Batch, Unit};
 
 use super::Library;
+use super::colour::Colour;
 use super::parts::{Asked, Decode, Download, Encode, Filter, Join, Part, Split, Timing, Wake};
 
 /// Units a run holds ready on each output.
@@ -39,6 +40,10 @@ pub struct Pipeline {
     ready: Vec<VecDeque<Unit>>,
     changed: Vec<bool>,
     told: Vec<bool>,
+    /// The last part's changes of description already told, by output.
+    seen: Vec<u64>,
+    /// What its parts ask of what feeds the run.
+    asks: Vec<Ask>,
     failed: Option<ProviderError>,
     wake: Wake,
     taken: u64,
@@ -109,6 +114,17 @@ impl Pipeline {
                 .and_then(|value| u64::from_value(value).ok())
                 .and_then(|ms| u32::try_from(ms).ok())
                 .unwrap_or(2000),
+            b_frames: open
+                .options
+                .get("b_frames")
+                .and_then(|value| u64::from_value(value).ok())
+                .and_then(|count| u32::try_from(count).ok()),
+            colour: Colour {
+                matrix: text_option(open, "matrix"),
+                range: text_option(open, "range"),
+                primaries: text_option(open, "primaries"),
+                transfer: text_option(open, "transfer"),
+            },
         };
         let mut parts: Vec<Box<dyn Part>> = Vec::new();
         for edge in &open.edges {
@@ -150,6 +166,8 @@ impl Pipeline {
             ready: Vec::new(),
             changed: Vec::new(),
             told: Vec::new(),
+            seen: Vec::new(),
+            asks: Vec::new(),
             failed: None,
             wake,
             taken: 0,
@@ -263,12 +281,26 @@ impl Pipeline {
                     }
                 }
             }
+            // What a part asks of what feeds it goes to the part before, and on, else out of the run.
+            for at in 0..self.parts.len() {
+                for ask in self.parts[at].asking() {
+                    let known = (0..at)
+                        .rev()
+                        .any(|before| self.parts[before].ask(0, &ask.name, &ask.value).is_ok());
+                    if !known {
+                        self.asks.push(Ask { input: 0, ..ask });
+                        (self.wake)();
+                    }
+                    moved_now = true;
+                }
+            }
             // What the last part gives waits in the run's outputs.
             let outputs = self.parts[last].outputs() as usize;
             while self.ready.len() < outputs {
                 self.ready.push(VecDeque::with_capacity(READY));
                 self.changed.push(false);
                 self.told.push(false);
+                self.seen.push(0);
             }
             for output in 0..outputs {
                 if !self.told[output] && self.parts[last].describe(output as u32).is_some() {
@@ -280,6 +312,16 @@ impl Pipeline {
                     continue;
                 }
                 while self.ready[output].len() < READY {
+                    // A change is told before the first unit read by it: once what came before has been pulled.
+                    let changes = self.parts[last].changes(output as u32);
+                    if changes != self.seen[output] {
+                        if !self.ready[output].is_empty() || self.changed[output] {
+                            break;
+                        }
+                        self.seen[output] = changes;
+                        self.changed[output] = true;
+                        moved_now = true;
+                    }
                     match self.parts[last].take(output as u32)? {
                         Some(unit) => {
                             self.ready[output].push_back(unit);
@@ -297,6 +339,19 @@ impl Pipeline {
     }
 }
 
+impl Pipeline {
+    fn asks_bit(&self) -> u64 {
+        if self.asks.is_empty() { 0 } else { moved::ASKS }
+    }
+}
+
+/// Text option `name` of `open`.
+fn text_option(open: &Open, name: &str) -> Option<String> {
+    open.options
+        .get(name)
+        .and_then(|value| String::from_value(value).ok())
+}
+
 impl Flow for Pipeline {
     fn poll(&mut self) -> u32 {
         if self.pump().is_err() {
@@ -304,6 +359,9 @@ impl Flow for Pipeline {
         }
         let last = self.last();
         let mut bits = readiness::ROOM;
+        if !self.asks.is_empty() {
+            bits |= readiness::ASKS;
+        }
         let mut all_ended = !self.ready.is_empty();
         for (output, ready) in self.ready.iter().enumerate() {
             let ended = ready.is_empty() && self.parts[last].ended(output as u32);
@@ -348,7 +406,7 @@ impl Flow for Pipeline {
         }
         self.taken += count;
         self.pump()?;
-        Ok(count | full)
+        Ok(count | full | self.asks_bit())
     }
 
     fn pull(&mut self, output: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
@@ -383,7 +441,42 @@ impl Flow for Pipeline {
             // Room was made: what waited behind it may move now.
             self.pump()?;
         }
-        Ok(answer)
+        Ok(answer | self.asks_bit())
+    }
+
+    fn described(&mut self, input: u32, description: &Map) -> Result<(), ProviderError> {
+        let &(part, into) = self
+            .inputs
+            .get(input as usize)
+            .ok_or_else(|| cibucan::error::not_found("no such input"))?;
+        self.parts[part].described(into, description)?;
+        self.pump()?;
+        Ok(())
+    }
+
+    fn hold(&mut self, output: u32, limit: Limit) -> Result<(), ProviderError> {
+        let last = self.last();
+        self.parts[last].hold(output, &limit)
+    }
+
+    fn ask(&mut self, output: u32, name: &str, value: &Value) -> Result<(), ProviderError> {
+        // The last part first, then each before it: the first that knows the request answers it.
+        let last = self.last();
+        if self.parts[last].ask(output, name, value).is_ok() {
+            return Ok(());
+        }
+        for at in (0..last).rev() {
+            if self.parts[at].ask(0, name, value).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(cibucan::error::unsupported(
+            "no part of this run knows that request",
+        ))
+    }
+
+    fn asking(&mut self) -> Vec<Ask> {
+        core::mem::take(&mut self.asks)
     }
 
     fn end(&mut self, input: u32) -> Result<(), ProviderError> {
@@ -454,10 +547,18 @@ pub(crate) fn part_of(
         return Ok(Box::new(Download::new()));
     }
     if edge == "filter.picture" {
-        return Ok(Box::new(Filter::new(true, holds.to_vec())));
+        return Ok(Box::new(Filter::new(
+            true,
+            holds.to_vec(),
+            asked.colour.clone(),
+        )));
     }
     if edge == "filter.sound" {
-        return Ok(Box::new(Filter::new(false, holds.to_vec())));
+        return Ok(Box::new(Filter::new(
+            false,
+            holds.to_vec(),
+            Colour::default(),
+        )));
     }
     if let Some(name) = edge.strip_prefix("encode.") {
         let picture = library.encodes_pictures(name).ok_or_else(unknown)?;

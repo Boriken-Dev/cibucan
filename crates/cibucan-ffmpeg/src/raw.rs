@@ -857,11 +857,52 @@ impl Device {
                     ffmpeg::Error::from(made)
                 ));
             }
-            Ok(Device {
+            let device = Device {
                 context,
                 kind: kind_of,
-            })
+            };
+            if kind_of == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA {
+                // A receiver uses the device's immediate context from threads of its own.
+                device.protect();
+            }
+            Ok(device)
         }
+    }
+
+    /// The `ID3D11Device*` of a D3D11 device; null for any other.
+    fn d3d11(&self) -> *mut c_void {
+        if self.kind != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: a D3D11 device context's `hwctx` is FFmpeg's `AVD3D11VADeviceContext`, whose first field is the
+        // device; the context is alive while this holds its reference.
+        unsafe { d3d11_device_of((*self.context).data.cast::<ffi::AVHWDeviceContext>()) }
+    }
+
+    fn protect(&self) {
+        let device = self.d3d11();
+        if !device.is_null() {
+            // SAFETY: a live device of ours.
+            unsafe { d3d11::set_protected(device) };
+        }
+    }
+
+    /// Whether a D3D11 device is multithread protected; `None` for another kind.
+    #[cfg(test)]
+    pub(crate) fn protected(&self) -> Option<bool> {
+        let device = self.d3d11();
+        // SAFETY: a live device of ours.
+        (!device.is_null()).then(|| unsafe { d3d11::is_protected(device) })
+    }
+
+    /// The device as a picture's description says it ([`cibucan_media::surface`]): a D3D11 adapter's LUID.
+    #[cfg(test)]
+    pub(crate) fn named(&self) -> Option<alloc::string::String> {
+        let device = self.d3d11();
+        // SAFETY: a live device of ours.
+        (!device.is_null())
+            .then(|| unsafe { d3d11::luid(device) })
+            .flatten()
     }
 
     /// The surface format `codec` decodes to on this device, if it can.
@@ -886,6 +927,284 @@ impl Device {
     }
 }
 
+/// FFmpeg 8.1's `AVD3D11VADeviceContext`, as far as read here: the bindings carry no Direct3D header.
+#[repr(C)]
+struct D3d11Device {
+    device: *mut c_void,
+}
+
+/// FFmpeg 8.1's `AVD3D11VAFramesContext`.
+#[repr(C)]
+struct D3d11Frames {
+    texture: *mut c_void,
+    bind_flags: u32,
+    misc_flags: u32,
+    texture_infos: *mut c_void,
+}
+
+/// `D3D11_BIND_SHADER_RESOURCE`.
+const BIND_SHADER_RESOURCE: u32 = 0x8;
+
+/// # Safety
+///
+/// `context` is a live device context of the D3D11 kind.
+unsafe fn d3d11_device_of(context: *const ffi::AVHWDeviceContext) -> *mut c_void {
+    // SAFETY: by this function's contract its `hwctx` is an `AVD3D11VADeviceContext`.
+    unsafe {
+        let hwctx = (*context).hwctx.cast::<D3d11Device>();
+        if hwctx.is_null() {
+            core::ptr::null_mut()
+        } else {
+            (*hwctx).device
+        }
+    }
+}
+
+/// The few slots of Direct3D 11 and DXGI read here, by their place in each interface's table.
+#[cfg(windows)]
+mod d3d11 {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+
+    const IID_IDXGI_DEVICE: Guid = Guid(
+        0x54ec_77fa,
+        0x1377,
+        0x44e6,
+        [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
+    );
+    const IID_ID3D11_MULTITHREAD: Guid = Guid(
+        0x9b7e_4e00,
+        0x342c,
+        0x4106,
+        [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0],
+    );
+
+    /// `DXGI_ADAPTER_DESC`.
+    #[repr(C)]
+    struct AdapterDesc {
+        description: [u16; 128],
+        vendor: u32,
+        device: u32,
+        subsystem: u32,
+        revision: u32,
+        video_memory: usize,
+        system_memory: usize,
+        shared_memory: usize,
+        luid_low: u32,
+        luid_high: i32,
+    }
+
+    type QueryInterface =
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+    type GetAdapter = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    type GetDesc = unsafe extern "system" fn(*mut c_void, *mut AdapterDesc) -> i32;
+    type SetProtected = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+    #[cfg(test)]
+    type GetProtected = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    /// Slot `at` of a COM object's table.
+    ///
+    /// # Safety
+    ///
+    /// `object` is a live COM object whose interface has a slot of type `F` at `at`.
+    unsafe fn slot<F: Copy>(object: *mut c_void, at: usize) -> F {
+        // SAFETY: by this function's contract: the object's first field is its table of function pointers.
+        unsafe {
+            let table = *object.cast::<*const *const c_void>();
+            core::mem::transmute_copy::<*const c_void, F>(&*table.add(at))
+        }
+    }
+
+    /// Another interface of `object`, to be released; null when it has none.
+    ///
+    /// # Safety
+    ///
+    /// `object` is a live COM object.
+    unsafe fn query(object: *mut c_void, iid: &Guid) -> *mut c_void {
+        let mut out = core::ptr::null_mut();
+        // SAFETY: by this function's contract; `QueryInterface` is slot 0 of every interface.
+        let found = unsafe { slot::<QueryInterface>(object, 0)(object, iid, &mut out) };
+        if found < 0 {
+            core::ptr::null_mut()
+        } else {
+            out
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `object` is a live COM object this code holds a reference of.
+    unsafe fn release(object: *mut c_void) {
+        // SAFETY: by this function's contract; `Release` is slot 2.
+        unsafe { slot::<Release>(object, 2)(object) };
+    }
+
+    /// Makes `device` multithread protected (`ID3D11Multithread::SetMultithreadProtected(TRUE)`, slot 5).
+    ///
+    /// # Safety
+    ///
+    /// `device` is a live `ID3D11Device`.
+    pub(super) unsafe fn set_protected(device: *mut c_void) {
+        // SAFETY: by this function's contract; the interface found is released once.
+        unsafe {
+            let multithread = query(device, &IID_ID3D11_MULTITHREAD);
+            if !multithread.is_null() {
+                slot::<SetProtected>(multithread, 5)(multithread, 1);
+                release(multithread);
+            }
+        }
+    }
+
+    /// Whether `device` is multithread protected (`GetMultithreadProtected`, slot 6).
+    ///
+    /// # Safety
+    ///
+    /// As [`set_protected`].
+    #[cfg(test)]
+    pub(super) unsafe fn is_protected(device: *mut c_void) -> bool {
+        // SAFETY: as `set_protected`.
+        unsafe {
+            let multithread = query(device, &IID_ID3D11_MULTITHREAD);
+            if multithread.is_null() {
+                return false;
+            }
+            let protected = slot::<GetProtected>(multithread, 6)(multithread) != 0;
+            release(multithread);
+            protected
+        }
+    }
+
+    /// The device's adapter's LUID, as [`cibucan_media::surface::luid`] writes it: `IDXGIDevice::GetAdapter`
+    /// (slot 7), then `IDXGIAdapter::GetDesc` (slot 8).
+    ///
+    /// # Safety
+    ///
+    /// As [`set_protected`].
+    pub(super) unsafe fn luid(device: *mut c_void) -> Option<alloc::string::String> {
+        // SAFETY: as `set_protected`; each interface found is released once.
+        unsafe {
+            let dxgi = query(device, &IID_IDXGI_DEVICE);
+            if dxgi.is_null() {
+                return None;
+            }
+            let mut adapter = core::ptr::null_mut();
+            let got = slot::<GetAdapter>(dxgi, 7)(dxgi, &mut adapter);
+            release(dxgi);
+            if got < 0 || adapter.is_null() {
+                return None;
+            }
+            let mut desc: AdapterDesc = core::mem::zeroed();
+            let described = slot::<GetDesc>(adapter, 8)(adapter, &mut desc);
+            release(adapter);
+            (described >= 0).then(|| cibucan_media::surface::luid(desc.luid_high, desc.luid_low))
+        }
+    }
+}
+
+/// Elsewhere there is no Direct3D: a D3D11 device never opens.
+#[cfg(not(windows))]
+mod d3d11 {
+    use core::ffi::c_void;
+
+    pub(super) unsafe fn set_protected(_device: *mut c_void) {}
+
+    #[cfg(test)]
+    pub(super) unsafe fn is_protected(_device: *mut c_void) -> bool {
+        false
+    }
+
+    pub(super) unsafe fn luid(_device: *mut c_void) -> Option<alloc::string::String> {
+        None
+    }
+}
+
+/// What a picture on a device says of its surfaces: their size (padded beyond what is shown), how many the pool
+/// holds beyond what the decoder needs, the device by name, who may read them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SurfaceFacts {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) spare: u32,
+    pub(crate) device: Option<alloc::string::String>,
+    pub(crate) readers: Vec<&'static str>,
+}
+
+/// The facts of `frame`'s surfaces; `None` for a picture in memory.
+pub(crate) fn surface_facts(frame: &frame::Video, spare: u32) -> Option<SurfaceFacts> {
+    use cibucan_media::surface::reader;
+    // SAFETY: the frame is alive for the borrow; its pool and the pool's device are read, and for D3D11 their
+    // contexts are FFmpeg's D3D11 ones.
+    unsafe {
+        let frames = (*frame.as_ptr()).hw_frames_ctx;
+        if frames.is_null() {
+            return None;
+        }
+        let pool = (*frames).data.cast::<ffi::AVHWFramesContext>();
+        let mut facts = SurfaceFacts {
+            width: u32::try_from((*pool).width).unwrap_or(0),
+            height: u32::try_from((*pool).height).unwrap_or(0),
+            spare,
+            ..SurfaceFacts::default()
+        };
+        if (*pool).format == ffi::AVPixelFormat::AV_PIX_FMT_D3D11 {
+            let device = d3d11_device_of((*pool).device_ctx);
+            if !device.is_null() {
+                facts.device = d3d11::luid(device);
+            }
+            let hwctx = (*pool).hwctx.cast::<D3d11Frames>();
+            let shader = !hwctx.is_null() && (*hwctx).bind_flags & BIND_SHADER_RESOURCE != 0;
+            facts.readers = if shader {
+                alloc::vec![reader::SHADER, reader::VIDEO_PROCESSOR]
+            } else {
+                alloc::vec![reader::VIDEO_PROCESSOR]
+            };
+        }
+        Some(facts)
+    }
+}
+
+/// # Safety
+///
+/// As [`pick_surface`]: makes the decoder's pool of D3D11 textures itself, bound for shaders as well, with its
+/// `extra` surfaces; answers whether it did (else the libraries make their own when the format is answered).
+unsafe fn pool_for_shaders(context: *mut ffi::AVCodecContext, format: ffi::AVPixelFormat) -> bool {
+    // SAFETY: by this function's contract the context is a decoder being opened on a device.
+    unsafe {
+        if format != ffi::AVPixelFormat::AV_PIX_FMT_D3D11 {
+            return false;
+        }
+        // Asked again when the stream's size changes: the pool of the old size goes.
+        ffi::av_buffer_unref(&mut (*context).hw_frames_ctx);
+        for bind in [BIND_SHADER_RESOURCE, 0] {
+            let mut frames = core::ptr::null_mut();
+            if ffi::avcodec_get_hw_frames_parameters(
+                context,
+                (*context).hw_device_ctx,
+                format,
+                &mut frames,
+            ) < 0
+            {
+                return false;
+            }
+            let pool = (*frames).data.cast::<ffi::AVHWFramesContext>();
+            (*pool).initial_pool_size += (*context).extra_hw_frames.max(0);
+            let hwctx = (*pool).hwctx.cast::<D3d11Frames>();
+            if !hwctx.is_null() {
+                (*hwctx).bind_flags |= bind;
+            }
+            if ffi::av_hwframe_ctx_init(frames) >= 0 {
+                (*context).hw_frames_ctx = frames;
+                return true;
+            }
+            ffi::av_buffer_unref(&mut frames);
+        }
+        false
+    }
+}
+
 /// # Safety
 ///
 /// Called by the libraries with a decoder whose `opaque` holds the surface format wanted, and a list of formats
@@ -901,6 +1220,7 @@ unsafe extern "C" fn pick_surface(
         let mut first_in_memory = ffi::AVPixelFormat::AV_PIX_FMT_NONE;
         while *at != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
             if *at as c_int == wanted {
+                pool_for_shaders(context, *at);
                 return *at;
             }
             let described = ffi::av_pix_fmt_desc_get(*at);
@@ -1087,4 +1407,27 @@ pub(crate) fn skip_front(packet: &mut ffmpeg::Packet, count: usize) -> bool {
 pub(crate) fn profile_of(parameters: &codec::Parameters) -> i32 {
     // SAFETY: the parameters are alive for the borrow; a plain field is read.
     unsafe { (*parameters.as_ptr()).profile }
+}
+
+/// Tells an encoder not yet open the colour `frame` states, so its stream says the same of itself.
+pub(crate) fn encode_colour(encoder: &mut ffmpeg::encoder::video::Video, frame: &frame::Video) {
+    // SAFETY: the encoder's context is ours and not open yet; the frame is alive for the borrow; plain fields.
+    unsafe {
+        let context = encoder.as_mut_ptr();
+        let frame = frame.as_ptr();
+        (*context).colorspace = (*frame).colorspace;
+        (*context).color_range = (*frame).color_range;
+        (*context).color_primaries = (*frame).color_primaries;
+        (*context).color_trc = (*frame).color_trc;
+    }
+}
+
+/// Whether every packet of codec `id` stands alone: the libraries mark it as coded each by itself (PCM, a
+/// picture codec of still pictures).
+pub(crate) fn intra_only(id: codec::Id) -> bool {
+    // SAFETY: a lookup in the libraries' static table of codecs; null for an id it does not know.
+    unsafe {
+        let described = ffi::avcodec_descriptor_get(id.into());
+        !described.is_null() && (*described).props & ffi::AV_CODEC_PROP_INTRA_ONLY as c_int != 0
+    }
 }

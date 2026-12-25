@@ -9,6 +9,7 @@ use cibucan::unit::Unit;
 use ffmpeg::{format, frame};
 use ffmpeg_next as ffmpeg;
 
+use super::colour::Colour;
 use super::parts::{Asked, Encode, Join, Part};
 use super::{Library, test_sound, test_sound_description};
 use crate::raw;
@@ -158,6 +159,8 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
         bit_rate: sample.bit_rate,
         global_header,
         keyframe_ms: 2000,
+        b_frames: None,
+        colour: Colour::default(),
     };
     let description = PictureDescription {
         width: sample.width,
@@ -168,6 +171,7 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
         surface: None,
         time_base: Some(TimeBase::of(1, sample.rate)),
         detail: None,
+        ..PictureDescription::default()
     }
     .to_map();
     let mut pictures = Encode::new(&encoder, true, asked.clone());
