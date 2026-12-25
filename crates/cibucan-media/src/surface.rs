@@ -8,7 +8,7 @@
 //! unit back unread, and the producer is never harmed by it, also after its run stopped or was flushed.
 //!
 //! A kind's units name it in their flow's description ([`PictureDescription::surface`](crate::PictureDescription))
-//! and in each unit's `surface` field, by its place among the description's surface kinds (1 the first). A shared
+//! and in each unit's `surface` field (1: the description names one kind). A shared
 //! handle (one process's surface opened by another) is a kind of its own, for later: it is not here.
 
 use alloc::format;
@@ -38,6 +38,8 @@ pub struct Kind {
     pub shares: bool,
     /// Whether a unit is shown rather than read ([`Unit::present`](cibucan::Unit::present)).
     pub shown: bool,
+    /// For a kind that is shown, the kind of the target its run is opened with ([`target`]).
+    pub target: Option<&'static str>,
     /// Whether this repository proves it on a device; `false`: defined by its platform's documentation, not run here.
     pub proved: bool,
 }
@@ -61,6 +63,7 @@ pub const D3D11: Kind = Kind {
     held: "the description's `held`: the producer's pool less what it keeps in flight; holding more stops it",
     shares: true,
     shown: false,
+    target: None,
     proved: true,
 };
 
@@ -77,6 +80,7 @@ pub const CVPIXELBUFFER: Kind = Kind {
     held: "the description's `held`, when the session's pool is bounded",
     shares: true,
     shown: false,
+    target: None,
     proved: false,
 };
 
@@ -94,6 +98,7 @@ pub const AHARDWAREBUFFER: Kind = Kind {
     held: "the description's `held`: the image reader's `maxImages` less one",
     shares: true,
     shown: false,
+    target: None,
     proved: false,
 };
 
@@ -113,6 +118,7 @@ pub const MEDIACODEC_OUTPUT: Kind = Kind {
     held: "the description's `held`: what the codec lets out at once; holding more stops it",
     shares: false,
     shown: true,
+    target: Some(target::ANATIVEWINDOW),
     proved: false,
 };
 
@@ -124,10 +130,17 @@ pub fn kind(name: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|kind| kind.name == name)
 }
 
-/// The fence kinds, as a flow's description names them beside its surface kind. The rest when somebody needs one.
+/// The kinds of a target ([`Target::kind`](cibucan::Target::kind)) that units are shown on.
+pub mod target {
+    /// An `ANativeWindow*` of Android in the target's `handle`, held for as long as the target is
+    /// (`ANativeWindow_acquire`), and let go with it.
+    pub const ANATIVEWINDOW: &str = "anativewindow";
+}
+
+/// The fence kinds, as a flow's description lists them ([`PictureDescription::fences`](crate::PictureDescription)). The
+/// rest when somebody needs one.
 pub mod fence {
-    /// An `ID3D11Fence*` in the unit's `fence`, with the value to wait for in its token's place: part 0's
-    /// `capacity`.
+    /// An `ID3D11Fence*` in the unit's `fence`, and the value to wait for in part 0's `capacity`.
     pub const D3D11: &str = "d3d11.fence";
     /// A sync file of Android: a file descriptor in the unit's `fence`, owned by the unit and closed when it is
     /// given back.
@@ -164,6 +177,9 @@ mod tests {
         }
         assert!(super::kind("acme.texture").is_none());
         const { assert!(!MEDIACODEC_OUTPUT.shares && MEDIACODEC_OUTPUT.shown) };
+        for kind in &KINDS {
+            assert_eq!(kind.shown, kind.target.is_some(), "{}", kind.name);
+        }
         assert_eq!(luid(0, 0x1_2345), "luid:0000000000012345");
         assert_eq!(luid(-1, 1), "luid:ffffffff00000001");
     }

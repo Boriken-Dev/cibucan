@@ -389,6 +389,9 @@ pub struct PictureDescription {
     pub readers: Option<Vec<String>>,
     /// How many units a receiver may hold at once before the producer stops: a device's pool of surfaces.
     pub held: Option<u32>,
+    /// The fence kinds its units may name ([`surface::fence`](crate::surface::fence)), which a unit's `fence_kind`
+    /// counts from 1. Absent: no unit names one, and [`Unit::ready`](cibucan::Unit::ready) is asked.
+    pub fences: Option<Vec<String>>,
 }
 
 impl PictureDescription {

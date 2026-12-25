@@ -81,7 +81,7 @@ before it is refused at load.
 - Forms: `forms::PICTURE = "picture.frame"`, `SAMPLES = "sound.samples"`, `PACKETS = "media.packets"`; the core's
   `bytes` form carries `type` (a format's essence), `top` and `format`.
 - `PictureDescription { width, height, layout, frame_rate, interlaced, surface, time_base, detail, matrix, range,
-  primaries, transfer, visible, device, readers, held }` (`to_map`, `of`); layouts `RGBA8`, `BGRA8`, `RGB8`, `LUMA8`,
+  primaries, transfer, visible, device, readers, held, fences }` (`to_map`, `of`); layouts `RGBA8`, `BGRA8`, `RGB8`, `LUMA8`,
   `YUV420P`, `YUV422P`, `YUV444P`, `NV12`, and in 16-bit little-endian words `P010` (10 bits high, as `NV12`) and
   `YUV420P10`, `YUV422P10`, `YUV444P10` (10 bits low); each layout's planes, the fewest bytes of a row and the rows, are
   `PictureLayout::plane(at)`, a part's `stride` being at least the row. Every optional field absent means "not stated",
@@ -94,7 +94,8 @@ before it is refused at load.
   - `visible: Visible { left, top, width, height }`: the part shown when smaller than the picture (a texture padded
     to whole blocks).
   - `device` (as the surface kind says it, comparable as text), `readers` (`surface::reader::{SHADER,
-    VIDEO_PROCESSOR, DECODER}`), `held` (how many units a receiver may hold at once).
+    VIDEO_PROCESSOR, DECODER}`), `held` (how many units a receiver may hold at once), `fences` (`surface::fence`
+    names, which a unit's `fence_kind` counts from 1; absent: ask `Unit::ready`).
 - Pictures and sound are described as standing alone (the core's `property::ALONE`), so a live chain may drop them;
   packets only when `PacketDescription::alone` says each one does (a codec of pictures coded by themselves).
 - `property::{WIDTH, HEIGHT, LAYOUT, BIT_RATE}`; an encoder's `BIT_RATE` may be held anew while it runs
@@ -119,7 +120,7 @@ before it is refused at load.
 ## Surfaces and fences (`surface`)
 
 One entry a kind, `surface::Kind { name, object, offset, holding, device, fences, readiness, held, shares, shown,
-proved }`: the exact object and what `offset` means, who holds the reference and how a receiver keeps it longer, how
+target, proved }`: the exact object and what `offset` means, who holds the reference and how a receiver keeps it longer, how
 the device is said, its fence kinds or that readiness is asked, how many units may be held, whether units share, and
 whether they are shown rather than read. `KINDS`, `kind(name)`.
 
@@ -127,7 +128,7 @@ whether they are shown rather than read. `KINDS`, `kind(name)`.
   multithread protected; `readers` says whether a shader or the video processor may read it. Proved here.
 - `CVPIXELBUFFER`, `AHARDWAREBUFFER`: defined by their platforms' documentation, not proved here.
 - `MEDIACODEC_OUTPUT`: the unit holds a codec's output buffer index; `Unit::present` renders it on the surface the run
-  was opened with (`Step::open_to`, a `Target` held for the run); given back unshown it is dropped; after the run
+  was opened with (`Step::open_to`, a `Target` of kind `target::ANATIVEWINDOW` held for the run); given back unshown it is dropped; after the run
   stopped or was flushed, harmless. Never shared nor copied: the planner refuses a tee over it. Not proved here.
 - `fence::{D3D11 = "d3d11.fence", SYNC_FILE = "android.sync_file"}`. A shared handle (a surface opened by another
   process) is for later, and not here.
