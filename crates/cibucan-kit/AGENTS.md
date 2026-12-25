@@ -8,13 +8,20 @@ forbidden.
 `ByteStep::new(converter)` offers a `ByteConverter` as the core's `Step`: `edges()` is one edge per ability
 (`cibucan_media::edges::edges_of`, with the converter's `needs()`), and `open` turns the opened edge back into a `Spec`,
 opens the session and runs it as a flow. A pump thread moves bytes between the flow's units (pooled, `UNIT_BYTES`
-each, `ROOM` held) and the session, waiting at most `WAIT_MS` in the session's `poll`; it is joined when the run is
-dropped. The session's output description comes from `info()`. `converter()` gives the engine back.
+each, `ROOM` held) and the session. It first gives the session a signal (`Session::signal`): a session that takes it
+is polled with no timeout, and the thread waits on its own condition until the session, the run (units offered,
+taken, ended, cancelled) or the pool (a unit back) wakes it. A session that does not is waited on in its `poll`, at
+most `WAIT_MS` at a time. The thread is joined when the run is dropped. The session's output description comes from
+`info()`. `converter()` gives the engine back.
+
+Every session here takes the signal: their reader and writer threads wake it when bytes come, room is made or the
+stream ends. `Fallback` hands it on to each session it runs on.
 
 ## Sessions
 
 - `ProcessSession::spawn(Command, SessionInfo) -> Result<ProcessSession, ProviderError>`: a child as a `Session`,
-  input fed by a thread from a bounded queue, output read by another, so an output nobody reads stops the child;
+  input fed by a thread from a bounded queue (a write takes 64 KiB at most), output read by another, so an output
+  nobody reads stops the child;
   `holding(value)` keeps a value alive as long as the session; `id()`. `end_input` closes its standard input; `close`
   and drop kill it.
 - `PipedSession::spawn(name, info, work)`: `work(PipeReader, PipeWriter) -> Result<(), String>` on a thread.

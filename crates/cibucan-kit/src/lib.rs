@@ -14,6 +14,7 @@ mod process;
 mod reader;
 pub mod segment;
 pub mod slice;
+mod told;
 pub mod track;
 
 pub use bytes::ByteStep;

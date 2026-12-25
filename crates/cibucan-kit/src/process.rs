@@ -18,6 +18,7 @@ use cibucan_media::{SessionInfo, error};
 
 use crate::ReaderSession;
 use crate::feed::{Fed, Taken};
+use crate::told::Told;
 
 /// How many lines of standard error are kept for an error message.
 const STDERR_LINES: usize = 8;
@@ -99,9 +100,10 @@ impl ProcessSession {
         let stderr = Arc::new(Mutex::new(VecDeque::new()));
         let kept = Arc::clone(&stderr);
         let (reading, stderr_read) = sync_channel::<()>(0);
+        let told = Told::new();
         let threads = (|| {
             let thread = |name: &str| std::thread::Builder::new().name(format!("{program} {name}"));
-            let input = Fed::start(&format!("{program} stdin"), stdin)?;
+            let input = Fed::start(&format!("{program} stdin"), stdin, Arc::clone(&told))?;
             thread("stderr").spawn(move || {
                 // Dropped when this thread ends, which is the signal.
                 let _reading = reading;
@@ -118,7 +120,12 @@ impl ProcessSession {
         let started = threads
             .map_err(|failed| error::internal(&format!("could not start a thread: {failed}")))
             .and_then(|input| {
-                let output = ReaderSession::spawn(&format!("{program} stdout"), stdout, info)?;
+                let output = ReaderSession::telling(
+                    &format!("{program} stdout"),
+                    stdout,
+                    info,
+                    Arc::clone(&told),
+                )?;
                 Ok((input, output))
             });
         match started {
@@ -190,6 +197,14 @@ impl ProcessSession {
 }
 
 impl Session for ProcessSession {
+    fn signal(
+        &mut self,
+        signal: cibucan_media::guatiao::library::Object<dyn cibucan::kinds::Signal>,
+    ) -> Result<bool, ProviderError> {
+        self.output.told.set(signal);
+        Ok(true)
+    }
+
     fn poll(&mut self, interest: u32, timeout_ms: u32) -> Result<u32, ProviderError> {
         let writable = self.input.writable();
         let wanted_and_writable = writable && interest & readiness::WRITABLE != 0;
@@ -213,10 +228,10 @@ impl Session for ProcessSession {
         self.output.read(dst)
     }
 
-    /// Takes all of `src` or none of it.
+    /// Takes the first 64 KiB of `src` at most, or none of it.
     fn write(&mut self, src: &[u8]) -> Result<i64, ProviderError> {
         match self.input.write(src) {
-            Taken::All => Ok(src.len() as i64),
+            Taken::Some(taken) => Ok(taken as i64),
             Taken::None => Ok(0),
             Taken::Gone => Err(error::gone(&format!(
                 "`{}` stopped reading its input: {}",

@@ -2,6 +2,7 @@
 //! written goes down a pipe the work reads, and what the work writes to
 //! another is read back.
 
+use alloc::sync::Arc;
 use core::any::Any;
 use core::time::Duration;
 use std::io::{PipeReader, PipeWriter};
@@ -13,6 +14,7 @@ use cibucan_media::{SessionInfo, error};
 
 use crate::ReaderSession;
 use crate::feed::{Fed, Taken};
+use crate::told::Told;
 
 /// How long work that closed its output is given to say how it went
 /// before that stops being waited for.
@@ -68,9 +70,10 @@ impl PipedSession {
                 let _ = said.send(work(reads, writes));
             })
             .map_err(|why| failed("a thread", why))?;
-        let input =
-            Fed::start(&format!("{name} input"), written).map_err(|why| failed("a thread", why))?;
-        let output = ReaderSession::spawn(&format!("{name} output"), read, info)?;
+        let told = Told::new();
+        let input = Fed::start(&format!("{name} input"), written, Arc::clone(&told))
+            .map_err(|why| failed("a thread", why))?;
+        let output = ReaderSession::telling(&format!("{name} output"), read, info, told)?;
         Ok(PipedSession {
             name: name.to_string(),
             output,
@@ -105,6 +108,14 @@ impl PipedSession {
 }
 
 impl Session for PipedSession {
+    fn signal(
+        &mut self,
+        signal: cibucan_media::guatiao::library::Object<dyn cibucan::kinds::Signal>,
+    ) -> Result<bool, ProviderError> {
+        self.output.told.set(signal);
+        Ok(true)
+    }
+
     fn poll(&mut self, interest: u32, timeout_ms: u32) -> Result<u32, ProviderError> {
         let writable = self.input.writable();
         let wanted_and_writable = writable && interest & readiness::WRITABLE != 0;
@@ -128,10 +139,10 @@ impl Session for PipedSession {
         self.output.read(dst)
     }
 
-    /// Takes all of `src` or none of it.
+    /// Takes the first 64 KiB of `src` at most, or none of it.
     fn write(&mut self, src: &[u8]) -> Result<i64, ProviderError> {
         match self.input.write(src) {
-            Taken::All => Ok(src.len() as i64),
+            Taken::Some(taken) => Ok(taken as i64),
             Taken::None => Ok(0),
             Taken::Gone => Err(error::gone(&format!(
                 "{} stopped reading its input",

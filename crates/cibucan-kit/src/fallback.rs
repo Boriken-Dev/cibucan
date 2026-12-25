@@ -24,7 +24,9 @@ use cibucan_media::limits::axis;
 use cibucan_media::{Range, Session, SessionInfo, error, readiness};
 
 use crate::segment::EARLY_MS;
+use crate::told::Told;
 use crate::track::{Tracked, Tracker};
+use alloc::sync::Arc;
 
 /// How much input is kept, until the first output is handed on, to give a replacement again.
 pub const REPLAY_BYTES: usize = 32 * 1024 * 1024;
@@ -74,6 +76,8 @@ pub struct Fallback {
     handed_on: bool,
     /// After a replacement: what it makes is dropped until a piece that begins at or after this time.
     resume_ms: Option<u64>,
+    /// The signal its caller gave, handed on to each session it runs on; `None` while none was given.
+    told: Option<Arc<Told>>,
 }
 
 impl core::fmt::Debug for Fallback {
@@ -124,6 +128,7 @@ impl Fallback {
                         preamble: Vec::new(),
                         handed_on: false,
                         resume_ms: None,
+                        told: None,
                     });
                 }
                 Err(why) => {
@@ -135,6 +140,17 @@ impl Fallback {
             }
         }
         Err(refused)
+    }
+
+    /// Gives the session it runs on now a signal that tells its caller's; answers whether it took it.
+    fn hand_signal(&mut self) -> bool {
+        let (Some(told), Some(inner)) = (&self.told, self.inner.as_mut()) else {
+            return false;
+        };
+        let told = Arc::clone(told);
+        inner
+            .signal(cibucan::flow::signal(move || told.tell()))
+            .unwrap_or(false)
     }
 
     /// The candidate converting now.
@@ -152,6 +168,7 @@ impl Fallback {
                 if let Ok(inner) = (self.open)(&candidate, None) {
                     self.current = candidate;
                     self.inner = Some(inner);
+                    self.hand_signal();
                     self.replayed = 0;
                     self.tracker = Tracker::for_format(&self.format);
                     self.held.clear();
@@ -307,6 +324,18 @@ impl Fallback {
 }
 
 impl Session for Fallback {
+    /// Taken when the session it runs on takes one; a replacement is given it in turn. A replacement that does not
+    /// take it is still polled, but only when something else wakes the caller.
+    fn signal(
+        &mut self,
+        signal: Object<dyn cibucan::kinds::Signal>,
+    ) -> Result<bool, ProviderError> {
+        let told = Told::new();
+        told.set(signal);
+        self.told = Some(told);
+        Ok(self.hand_signal())
+    }
+
     fn poll(&mut self, interest: u32, timeout_ms: u32) -> Result<u32, ProviderError> {
         if let State::Again(_) = self.state {
             return Ok(readiness::AGAIN);
@@ -422,6 +451,7 @@ impl Session for Fallback {
                 Ok(inner) => {
                     self.current = candidate;
                     self.inner = Some(inner);
+                    self.hand_signal();
                     self.tracker = Tracker::for_format(&self.format);
                     self.resume_ms = Some(from);
                     self.held.clear();

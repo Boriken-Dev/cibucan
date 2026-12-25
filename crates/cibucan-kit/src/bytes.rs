@@ -3,9 +3,11 @@
 //! [`ByteStep`] wraps a [`ByteConverter`]. Its edges are [`cibucan_media::edges::edges_of`] its abilities, with the
 //! needs it declares; opening one rebuilds the [`Spec`](cibucan_media::Spec) from the open
 //! ([`cibucan_media::edges::spec_of`]) and runs the session on a thread of its own, which writes the units offered
-//! and reads the output into units of a pool made once. A session answers readiness only to a poll with a
-//! timeout, so that thread waits in the session's own poll, at most [`WAIT_MS`] at a time, and the run's signal is
-//! called whenever units move: the run itself never waits.
+//! and reads the output into units of a pool made once. A session that takes a signal
+//! ([`Session::signal`](cibucan_media::kinds::Session::signal)) wakes that thread when it has output or room, as the
+//! run does when units are offered or taken and the pool when a unit comes back: the thread then waits on nothing
+//! but those. A session that does not is waited on in its own poll, at most [`WAIT_MS`] at a time. The run's signal
+//! is called whenever units move: the run itself never waits.
 
 use alloc::collections::VecDeque;
 use alloc::string::ToString;
@@ -22,7 +24,8 @@ use cibucan::unit::{Batch, Pool, Unit};
 use cibucan::{Flow, into_run};
 use cibucan_media::kinds::{ByteConverter, Session, readiness};
 
-/// The longest a session's own poll is waited on before the queues are looked at again, in milliseconds.
+/// The longest the poll of a session that takes no signal is waited on before the queues are looked at again, in
+/// milliseconds.
 pub const WAIT_MS: u32 = 10;
 /// Units each direction holds.
 pub const ROOM: usize = 16;
@@ -107,6 +110,37 @@ struct Shared {
     state: Mutex<State>,
     signal: Object<dyn Signal>,
     changed: Condvar,
+    events: Arc<Events>,
+}
+
+/// What wakes the session's thread: a count of things that happened, and a condition to wait on it. Apart from the
+/// state, so a unit given back while the state is held cannot wait on it.
+#[derive(Default)]
+struct Events {
+    count: Mutex<u64>,
+    woken: Condvar,
+}
+
+impl Events {
+    fn wake(&self) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.woken.notify_all();
+    }
+
+    fn seen(&self) -> u64 {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until something happened after `seen`.
+    fn wait(&self, seen: u64) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *count == seen {
+            count = self
+                .woken
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 /// A session run on a thread of its own, as a run.
@@ -135,8 +169,10 @@ impl SessionFlow {
             }),
             signal,
             changed: Condvar::new(),
+            events: Arc::new(Events::default()),
         });
-        let pool = Pool::new(ROOM + 2, UNIT_BYTES);
+        let returned = Arc::clone(&shared.events);
+        let pool = Pool::with_return(ROOM + 2, UNIT_BYTES, Arc::new(move || returned.wake()));
         let pumped = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("cibucan byte session".to_string())
@@ -161,6 +197,10 @@ impl SessionFlow {
 fn pump(mut session: Object<dyn Session>, shared: &Shared, pool: &Pool) {
     let mut writing: Option<(Unit, usize)> = None;
     let mut ended_input = false;
+    let told = Arc::clone(&shared.events);
+    let signalled = session
+        .signal(cibucan::flow::signal(move || told.wake()))
+        .unwrap_or(false);
     let fail = |error: ProviderError| {
         shared
             .state
@@ -170,6 +210,7 @@ fn pump(mut session: Object<dyn Session>, shared: &Shared, pool: &Pool) {
         shared.signal.wake();
     };
     loop {
+        let seen = shared.events.seen();
         let (cancelled, input_ended) = {
             let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             if writing.is_none()
@@ -214,7 +255,9 @@ fn pump(mut session: Object<dyn Session>, shared: &Shared, pool: &Pool) {
             .output
             .len()
             < ROOM;
+        let mut could_read = false;
         if room && let Some(mut unit) = pool.take() {
+            could_read = true;
             let read = match unit.bytes_mut(0) {
                 Some(bytes) => session.read(bytes),
                 None => Ok(0),
@@ -239,7 +282,8 @@ fn pump(mut session: Object<dyn Session>, shared: &Shared, pool: &Pool) {
         if writing.is_some() {
             interest |= readiness::WRITABLE;
         }
-        match session.poll(interest, WAIT_MS) {
+        let wait = if signalled { 0 } else { WAIT_MS };
+        match session.poll(interest, wait) {
             Ok(bits) if bits & readiness::ENDED != 0 && bits & readiness::READABLE == 0 => {
                 let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.output_ended = true;
@@ -255,7 +299,13 @@ fn pump(mut session: Object<dyn Session>, shared: &Shared, pool: &Pool) {
                 }
                 return;
             }
-            Ok(_) => {}
+            Ok(bits) => {
+                let readable = bits & readiness::READABLE != 0 && could_read;
+                let writable = bits & readiness::WRITABLE != 0 && writing.is_some();
+                if signalled && !readable && !writable {
+                    shared.events.wait(seen);
+                }
+            }
             Err(error) => return fail(error),
         }
     }
@@ -297,6 +347,8 @@ impl Flow for SessionFlow {
         } else {
             0
         };
+        drop(state);
+        self.shared.events.wake();
         Ok(count | full)
     }
 
@@ -325,11 +377,16 @@ impl Flow for SessionFlow {
         } else {
             0
         };
+        drop(state);
+        if count > 0 {
+            self.shared.events.wake();
+        }
         Ok(count | ended)
     }
 
     fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
         self.state().input_ended = true;
+        self.shared.events.wake();
         Ok(())
     }
 
@@ -356,10 +413,12 @@ impl Flow for SessionFlow {
     fn cancel(&mut self) {
         let mut state = self.state();
         state.cancelled = true;
-        state.input.clear();
-        state.output.clear();
+        let input = core::mem::take(&mut state.input);
+        let output = core::mem::take(&mut state.output);
         drop(state);
+        drop((input, output));
         self.shared.changed.notify_all();
+        self.shared.events.wake();
     }
 }
 
@@ -369,5 +428,132 @@ impl Drop for SessionFlow {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    use cibucan::guatiao::library::{Object, ProviderError};
+    use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
+    use cibucan::unit::{Slots, Unit, unit_of_vec};
+    use cibucan::{Source, into_run};
+    use cibucan_media::{Session, SessionInfo};
+
+    use super::SessionFlow;
+    use crate::PipedSession;
+
+    /// A session that says the longest it was asked to wait.
+    struct Timed {
+        inner: PipedSession,
+        longest: Arc<AtomicU32>,
+    }
+
+    impl Session for Timed {
+        fn poll(&mut self, interest: u32, timeout_ms: u32) -> Result<u32, ProviderError> {
+            self.longest.fetch_max(timeout_ms, Ordering::SeqCst);
+            self.inner.poll(interest, timeout_ms)
+        }
+        fn read(&mut self, dst: &mut [u8]) -> Result<i64, ProviderError> {
+            self.inner.read(dst)
+        }
+        fn write(&mut self, src: &[u8]) -> Result<i64, ProviderError> {
+            self.inner.write(src)
+        }
+        fn end_input(&mut self) -> Result<(), ProviderError> {
+            self.inner.end_input()
+        }
+        fn info(&mut self) -> Result<SessionInfo, ProviderError> {
+            self.inner.info()
+        }
+        fn close(&mut self) -> Result<(), ProviderError> {
+            self.inner.close()
+        }
+        fn signal(
+            &mut self,
+            signal: Object<dyn cibucan::kinds::Signal>,
+        ) -> Result<bool, ProviderError> {
+            self.inner.signal(signal)
+        }
+    }
+
+    struct Fed(Vec<Unit>);
+
+    impl Feed for Fed {
+        fn feed(&mut self, out: &mut Slots, _waker: &Waker) -> Result<bool, ProviderError> {
+            while let Some(unit) = self.0.pop() {
+                if let Err(unit) = out.put(unit) {
+                    self.0.push(unit);
+                    break;
+                }
+            }
+            Ok(!self.0.is_empty())
+        }
+    }
+
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl Drain for Kept {
+        fn take(&mut self, _output: u32, unit: Unit) -> Result<(), Gone> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend_from_slice(unit.bytes(0).unwrap_or(&[]));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_session_that_signals_is_never_waited_on_with_a_timeout() {
+        let input: Vec<u8> = (0..4_000_000u32).map(|at| (at * 7 % 251) as u8).collect();
+        let copy = |mut from: std::io::PipeReader, mut to: std::io::PipeWriter| {
+            std::io::copy(&mut from, &mut to)
+                .map(|_| ())
+                .map_err(|why| why.to_string())
+        };
+        let longest = Arc::new(AtomicU32::new(0));
+        let session = Timed {
+            inner: PipedSession::spawn("copy", SessionInfo::default(), copy).expect("a session"),
+            longest: Arc::clone(&longest),
+        };
+        let waker = Waker::new();
+        let flow = SessionFlow::start(
+            session.into_object(),
+            waker.signal(),
+            cibucan::guatiao::Map::new(),
+        )
+        .expect("a run");
+        let mut chain = Chain::new(Options::default());
+        let units = input
+            .chunks(100_000)
+            .rev()
+            .map(|chunk| unit_of_vec(chunk.to_vec()))
+            .collect();
+        let fed = chain.feed(Box::new(Fed(units)));
+        let stage = chain.stage(
+            into_run(flow),
+            alloc::vec![Source {
+                stage: None,
+                at: fed
+            }],
+            waker,
+        );
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        chain.drain(
+            Source {
+                stage: Some(stage),
+                at: 0,
+            },
+            Box::new(Kept(Arc::clone(&kept))),
+            0,
+        );
+        let ended = chain.start().expect("started").wait();
+        assert!(matches!(ended, Ended::Finished), "{ended:?}");
+        assert_eq!(*kept.lock().unwrap(), input);
+        assert_eq!(longest.load(Ordering::SeqCst), 0);
     }
 }

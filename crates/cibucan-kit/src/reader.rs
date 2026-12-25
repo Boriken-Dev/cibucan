@@ -11,6 +11,8 @@ use cibucan_media::guatiao::library::ProviderError;
 use cibucan_media::{Session, readiness};
 use cibucan_media::{SessionInfo, error};
 
+use crate::told::{TellOnDrop, Told};
+
 /// The most bytes one read of the underlying reader asks for.
 const READ_BYTES: usize = 64 * 1024;
 /// How many reads may wait for the session's caller before the reader
@@ -52,6 +54,8 @@ pub struct ReaderSession {
     /// Whether anyone still wants the stream: what the thread looks at
     /// when its reader has nothing.
     wanted: Arc<AtomicBool>,
+    /// Told of each chunk read, and of the end.
+    pub(crate) told: Arc<Told>,
 }
 
 impl Drop for ReaderSession {
@@ -79,12 +83,26 @@ impl ReaderSession {
     where
         R: Read + Send + 'static,
     {
+        ReaderSession::telling(name, reader, info, Told::new())
+    }
+
+    /// Starts reading `reader`, telling `told` of what it reads.
+    pub(crate) fn telling<R>(
+        name: &str,
+        reader: R,
+        info: SessionInfo,
+        told: Arc<Told>,
+    ) -> Result<ReaderSession, ProviderError>
+    where
+        R: Read + Send + 'static,
+    {
         let (sender, chunks) = sync_channel(QUEUED_READS);
         let wanted = Arc::new(AtomicBool::new(true));
         let still = Arc::clone(&wanted);
+        let telling = Arc::clone(&told);
         std::thread::Builder::new()
             .name(name.to_string())
-            .spawn(move || pump(reader, sender, &still))
+            .spawn(move || pump(reader, sender, &still, &telling))
             .map_err(|failed| {
                 error::internal(&format!("could not start a reader thread: {failed}"))
             })?;
@@ -95,6 +113,7 @@ impl ReaderSession {
             info,
             held: None,
             wanted,
+            told,
         })
     }
 
@@ -129,7 +148,13 @@ impl ReaderSession {
     }
 }
 
-fn pump<R: Read>(mut reader: R, sender: SyncSender<Result<Vec<u8>, String>>, wanted: &AtomicBool) {
+fn pump<R: Read>(
+    mut reader: R,
+    sender: SyncSender<Result<Vec<u8>, String>>,
+    wanted: &AtomicBool,
+    told: &Arc<Told>,
+) {
+    let _ending = TellOnDrop(Arc::clone(told));
     loop {
         let mut chunk = vec![0u8; READ_BYTES];
         let message = match reader.read(&mut chunk) {
@@ -153,10 +178,19 @@ fn pump<R: Read>(mut reader: R, sender: SyncSender<Result<Vec<u8>, String>>, wan
         if sender.send(message).is_err() || last {
             return;
         }
+        told.tell();
     }
 }
 
 impl Session for ReaderSession {
+    fn signal(
+        &mut self,
+        signal: cibucan_media::guatiao::library::Object<dyn cibucan::kinds::Signal>,
+    ) -> Result<bool, ProviderError> {
+        self.told.set(signal);
+        Ok(true)
+    }
+
     fn poll(&mut self, _interest: u32, timeout_ms: u32) -> Result<u32, ProviderError> {
         if self.has_bytes() {
             return Ok(readiness::READABLE);
