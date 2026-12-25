@@ -2,7 +2,7 @@
   "kinds": [
     {
       "name": "cibucan_media_session",
-      "floor_hash": 1386023591,
+      "floor_hash": 3405085532,
       "object": true,
       "doc": "One conversion: bytes in, bytes out.\n\nThe caller owns it and drives it from one thread at a time. Dropping it ends the conversion and releases what it\nholds (a process, a device), whether or not [`close`](Session::close) was called. Output that nobody reads stops\nthe conversion: it is bounded by its reader, never buffered whole.",
       "slots": [
@@ -80,6 +80,23 @@
           "doc": "Ends the conversion now: nothing more is read or written."
         },
         {
+          "name": "signal",
+          "required": false,
+          "fallible": true,
+          "args": [
+            {
+              "name": "signal",
+              "type": "object",
+              "kind": "cibucan_signal",
+              "pass": "taken"
+            }
+          ],
+          "answer": {
+            "type": "bool"
+          },
+          "doc": "Gives the session `signal`, to wake whenever what [`poll`](Session::poll) answers may have changed: output\ncame, room for input was made, the conversion ended or failed. Answers whether it will; its caller then polls\nwith no timeout and waits on its own until woken. A session that answers `false` is polled with a timeout."
+        },
+        {
           "name": "again",
           "required": false,
           "fallible": true,
@@ -90,6 +107,21 @@
             }
           ],
           "doc": "Answers [`readiness::AGAIN`]: what is written from now on is the item again, beginning at `begins_at` on the\naxis [`SessionInfo::again`](crate::SessionInfo::again) names, which is at or before where it asked. Output goes\non from where it was. Unsupported from a session that never asks."
+        }
+      ]
+    },
+    {
+      "name": "cibucan_signal",
+      "floor_hash": 285977336,
+      "object": true,
+      "doc": "What a run calls when it may move again. May be called from any thread, as often as it likes; never waits.",
+      "slots": [
+        {
+          "name": "wake",
+          "required": true,
+          "fallible": false,
+          "args": [],
+          "doc": "Something may have changed."
         }
       ]
     }

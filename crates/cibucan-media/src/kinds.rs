@@ -78,6 +78,17 @@ pub trait Session: Send {
     /// Ends the conversion now: nothing more is read or written.
     fn close(&mut self) -> Result<(), ProviderError>;
 
+    /// Gives the session `signal`, to wake whenever what [`poll`](Session::poll) answers may have changed: output
+    /// came, room for input was made, the conversion ended or failed. Answers whether it will; its caller then polls
+    /// with no timeout and waits on its own until woken. A session that answers `false` is polled with a timeout.
+    fn signal(
+        &mut self,
+        signal: Object<dyn cibucan::kinds::Signal>,
+    ) -> Result<bool, ProviderError> {
+        let _ = signal;
+        Ok(false)
+    }
+
     /// Answers [`readiness::AGAIN`]: what is written from now on is the item again, beginning at `begins_at` on the
     /// axis [`SessionInfo::again`](crate::SessionInfo::again) names, which is at or before where it asked. Output goes
     /// on from where it was. Unsupported from a session that never asks.

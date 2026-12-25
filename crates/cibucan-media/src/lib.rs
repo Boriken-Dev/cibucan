@@ -21,7 +21,10 @@ pub mod plan;
 pub mod testing;
 
 pub use formats::Format;
-pub use forms::{PictureDescription, PictureLayout, PictureView, SoundDescription, SoundLayout};
+pub use forms::{
+    PacketDescription, PictureDescription, PictureDetail, PictureLayout, PictureView,
+    SoundDescription, SoundLayout, TimeBase,
+};
 pub use kinds::{ByteConverter, Session, readiness};
 pub use limits::{Limits, Range};
 pub use models::{

@@ -33,7 +33,7 @@ fn every_kind_has_the_table_built_engines_were_built_against() {
     );
 }
 
-const PINNED: [(&str, bool, u32); 1] = [("cibucan_media_session", true, 1_386_023_591)];
+const PINNED: [(&str, bool, u32); 1] = [("cibucan_media_session", true, 3_405_085_532)];
 
 /// The keys a model's schema requires, sorted.
 fn required<T: Schema>() -> Vec<String> {

@@ -9,7 +9,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use cibucan::Unit;
-use cibucan::guatiao::{FromValue, Map, Schema, ToValue, Value};
+use cibucan::guatiao::{Bytes, FromValue, Map, Schema, ToValue, Value};
 
 /// A decoded picture: one unit, a part a plane.
 pub const PICTURE: &str = "picture.frame";
@@ -50,6 +50,134 @@ pub mod layout {
     pub const NV12: &str = "nv12";
 }
 
+/// What a unit's `start`, `order` and `length` count on the `time` axis: `num / den` seconds. A flow of pictures,
+/// sound or packets says its own once; nothing is rescaled per unit on the way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
+pub struct TimeBase {
+    /// The numerator.
+    pub num: u32,
+    /// The denominator.
+    pub den: u32,
+}
+
+impl TimeBase {
+    /// Nanoseconds.
+    pub const NANOSECONDS: TimeBase = TimeBase {
+        num: 1,
+        den: 1_000_000_000,
+    };
+
+    /// `num / den` seconds.
+    pub const fn of(num: u32, den: u32) -> TimeBase {
+        TimeBase { num, den }
+    }
+}
+
+/// The names of the detail layouts this crate declares: a flow's description names one in its `detail`.
+pub mod detail {
+    /// [`PictureDetail`](super::PictureDetail).
+    pub const PICTURE: &str = "media.picture.v1";
+}
+
+/// What changes with every picture and is no plane, as a unit's detail (`media.picture.v1`, 16 bytes): read with
+/// [`PictureDetail::of`], written with [`PictureDetail::write`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PictureDetail {
+    /// How it was coded: 0 unknown, 1 by itself, 2 from earlier ones, 3 from both sides.
+    pub kind: u8,
+    /// 1 when its two fields were taken at different times.
+    pub interlaced: u8,
+    /// 1 when its top field comes first.
+    pub top_first: u8,
+    /// Half-fields it is shown longer, as a source asked.
+    pub repeat: u8,
+    /// Zero.
+    pub reserved: u32,
+    /// How long it is shown, in the flow's time base; 0 unknown.
+    pub duration: i64,
+}
+
+const _: () = assert!(size_of::<PictureDetail>() == 16);
+
+impl PictureDetail {
+    /// The bytes of a unit's detail, read; `None` when they are not 16.
+    pub fn of(bytes: &[u8]) -> Option<PictureDetail> {
+        let bytes: &[u8; 16] = bytes.try_into().ok()?;
+        let mut duration = [0u8; 8];
+        duration.copy_from_slice(&bytes[8..]);
+        Some(PictureDetail {
+            kind: bytes[0],
+            interlaced: bytes[1],
+            top_first: bytes[2],
+            repeat: bytes[3],
+            reserved: 0,
+            duration: i64::from_ne_bytes(duration),
+        })
+    }
+
+    /// Writes it as a unit's detail; `false` when `bytes` are not 16.
+    pub fn write(&self, bytes: &mut [u8]) -> bool {
+        let Ok(bytes) = <&mut [u8; 16]>::try_from(bytes) else {
+            return false;
+        };
+        bytes[..4].copy_from_slice(&[self.kind, self.interlaced, self.top_first, self.repeat]);
+        bytes[4..8].fill(0);
+        bytes[8..].copy_from_slice(&self.duration.to_ne_bytes());
+        true
+    }
+}
+
+/// What every packet of a flow is: one track of a container, coded.
+#[derive(Debug, Clone, Default, PartialEq, ToValue, FromValue, Schema)]
+pub struct PacketDescription {
+    /// The codec, by [`codec`](crate::formats::codec)'s names (FFmpeg's): `h264`, `aac`.
+    pub codec: String,
+    /// [`medium`](crate::formats::medium): `picture` or `sound`; another medium by its own name.
+    pub medium: String,
+    /// What a packet's place counts.
+    pub time_base: TimeBase,
+    /// What the codec is set up with before the first packet, as the container carried it (FFmpeg's extradata).
+    pub setup: Option<Bytes>,
+    /// The track's place in the container it came from.
+    pub track: Option<u32>,
+    /// Width in pixels, for pictures.
+    pub width: Option<u32>,
+    /// Height in pixels, for pictures.
+    pub height: Option<u32>,
+    /// The layout pictures decode to.
+    pub layout: Option<String>,
+    /// Pictures a second, in thousandths.
+    pub frame_rate: Option<u32>,
+    /// Samples a second, for sound.
+    pub sample_rate: Option<u32>,
+    /// Channels, for sound.
+    pub channels: Option<u32>,
+    /// Bits a second, when known.
+    pub bit_rate: Option<u64>,
+    /// The track's language, as its container says.
+    pub language: Option<String>,
+}
+
+impl PacketDescription {
+    /// The description as the map a flow carries.
+    ///
+    /// # Panics
+    ///
+    /// Never: every field converts.
+    pub fn to_map(&self) -> Map {
+        let value = self
+            .to_value()
+            .expect("a packet flow's description converts");
+        Map::try_from(value).unwrap_or_default()
+    }
+
+    /// The description a flow carries, read.
+    pub fn of(description: &Map) -> Option<PacketDescription> {
+        PacketDescription::from_value(&Value::from(description.clone())).ok()
+    }
+}
+
 /// What every picture of a flow is.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
 pub struct PictureDescription {
@@ -65,6 +193,10 @@ pub struct PictureDescription {
     pub interlaced: Option<bool>,
     /// The surface kind its pictures are on; memory when absent.
     pub surface: Option<String>,
+    /// What a unit's place counts; absent for a still picture.
+    pub time_base: Option<TimeBase>,
+    /// The layout of each unit's detail, by name ([`detail`]); absent when units carry none.
+    pub detail: Option<String>,
 }
 
 impl PictureDescription {
@@ -285,6 +417,10 @@ pub struct SoundDescription {
     /// Whether each channel is its own part.
     #[map(default)]
     pub planar: bool,
+    /// What a sample is: `s16`, `s32`, `f32`, `f64`, `u8`; by `bytes` alone when absent (integers).
+    pub format: Option<String>,
+    /// What a unit's place counts.
+    pub time_base: Option<TimeBase>,
 }
 
 /// A sound's layout, checked once per flow.
@@ -380,12 +516,43 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_detail_crosses_as_sixteen_bytes() {
+        let detail = PictureDetail {
+            kind: 1,
+            interlaced: 1,
+            top_first: 1,
+            repeat: 0,
+            reserved: 0,
+            duration: 3003,
+        };
+        let mut bytes = [0u8; 16];
+        assert!(detail.write(&mut bytes));
+        assert_eq!(PictureDetail::of(&bytes), Some(detail));
+        assert_eq!(PictureDetail::of(&bytes[..15]), None);
+    }
+
+    #[test]
+    fn a_packet_flow_says_its_codec_clock_and_setup_once() {
+        let packets = PacketDescription {
+            codec: "h264".to_string(),
+            medium: crate::formats::medium::PICTURE.to_string(),
+            time_base: TimeBase::of(1, 90_000),
+            setup: Some(Bytes::from(alloc::vec![1, 100, 0, 40])),
+            width: Some(1920),
+            height: Some(1080),
+            ..PacketDescription::default()
+        };
+        assert_eq!(PacketDescription::of(&packets.to_map()), Some(packets));
+    }
+
+    #[test]
     fn interleaved_sound_counts_its_frames() {
         let sound = SoundDescription {
             sample_rate: 48_000,
             channels: 2,
             bytes: 2,
             planar: false,
+            ..SoundDescription::default()
         };
         let layout =
             SoundLayout::of(&Map::try_from(sound.to_value().expect("converts")).expect("a map"))

@@ -26,6 +26,7 @@ pub trait Session: Send {
     fn info(&mut self) -> Result<SessionInfo, ProviderError>;
     fn close(&mut self) -> Result<(), ProviderError>;       // ends now
     fn again(&mut self, begins_at: u64) -> Result<(), ProviderError>; // default: unsupported
+    fn signal(&mut self, signal: Object<dyn cibucan::kinds::Signal>) -> Result<bool, ProviderError>; // default: false
 }
 pub mod readiness { READABLE = 1, WRITABLE = 2, ENDED = 4, AGAIN = 8 }
 pub const KINDS: &[Describe];               // for kind_document: include/cibucan-media.kinds.json
@@ -33,6 +34,11 @@ pub const KINDS: &[Describe];               // for kind_document: include/cibuca
 
 `AGAIN`: the session wants its input again from `SessionInfo::again` (a `Range` on the item's clock); the host calls
 `again(start)` and writes from there. Only a session whose spec said `StreamSpec::input_again` asks.
+
+`signal`: the host gives a signal once, before the first `poll`; a session that answers `true` tells it whenever
+readiness may have changed, and the host then polls with a zero timeout and waits on its own condition. A session
+that answers `false` (the default) is waited on in `poll`. The slot changed the session table's hash: an engine built
+before it is refused at load.
 
 ## Models
 
@@ -69,10 +75,19 @@ pub const KINDS: &[Describe];               // for kind_document: include/cibuca
 
 - Forms: `forms::PICTURE = "picture.frame"`, `SAMPLES = "sound.samples"`, `PACKETS = "media.packets"`; the core's
   `bytes` form carries `type` (a format's essence), `top` and `format`.
-- `PictureDescription { width, height, layout }` (`to_map`, `of`); layouts `RGBA8`, `RGB8`, `LUMA8`, `YUV420P`, `NV12`.
+- `PictureDescription { width, height, layout, frame_rate, interlaced, surface, time_base, detail }` (`to_map`,
+  `of`); layouts `RGBA8`, `RGB8`, `LUMA8`, `YUV420P`, `NV12`. A picture on a device names its `surface` (`d3d11`):
+  its unit holds no plane the processor reads.
+- `TimeBase { num, den }` (`of`, `NANOSECONDS`): what a unit's `start`, `order` and `length` count, said once per flow.
+- `PictureDetail { kind, interlaced, top_first, repeat, reserved, duration }`, 16 bytes, `of(bytes)` and
+  `write(bytes)`; named `detail::PICTURE` (`media.picture.v1`) in a flow's description.
+- `PacketDescription { codec, medium, time_base, setup, track, width, height, layout, frame_rate, sample_rate,
+  channels, bit_rate, language }` (`to_map`, `of`): one coded track of a container; `setup` is the codec's
+  extradata.
 - `PictureLayout::of(&Map)` checks a description once per flow; then `view(&Unit) -> Result<Option<PictureView>>`
   checks only that the unit's parts are long enough. `PictureView::{width, height, plane(at), row(at, y)}`.
-- `SoundDescription`, `SoundLayout::of(&Map)`, `frames(&Unit)`.
+- `SoundDescription { sample_rate, channels, bytes, planar, format, time_base }`, `SoundLayout::of(&Map)`,
+  `frames(&Unit)`; `format` names the sample (`f32`, `s16`) when bytes alone do not.
 
 ## Edges from abilities
 
