@@ -7,6 +7,8 @@ copy of the same bytes.
 cargo bench -p cibucan-benches --bench pass
 ```
 
+It ends with the time from feed to drain through `Chain` and inline on one thread (below).
+
 ## What is measured
 
 - A pass-through step (`testing/plugins/pass`, the core's `PassStep`) loaded from its own library through Guatiao, as
@@ -53,6 +55,25 @@ Per call, a batch of 16 is offered in about 500 ns (p99 1.1 µs) and pulled in a
 and 6 ns per unit. One unit at a time, each offer and each pull reads one tick (p99 two). A step's cost does not
 depend on the unit's size: a 4K frame crosses for the same price as 64 bytes, three thousand times less than copying
 it once.
+
+Again on 26 December 2026, the same machine, with other builds running, after the live contract (descriptions in
+their place, drops, requests): a step's cost per unit is where it was, 38, 69 and 150 ns in batches of 16 for 1, 2 and
+4 steps; one at a time and with pictures, one tick per call as before; a share 31 to 38 ns.
+
+### Feed to drain
+
+One 64-byte unit at a time, the next fed only once the one before reached the drain: each unit's trip, 2 000 timed
+after 2 000 to warm. Inline is a host driving the runs on its own thread through `RunHandle` (no thread, no wait);
+`Chain` is a thread for the feed, each stage and the drain, each waking the next (depth 1, batch 1).
+
+| path | 1 step p50 | 1 step p99 | 2 steps p50 | 2 steps p99 |
+| --- | --- | --- | --- | --- |
+| inline on the caller's thread | 100 ns | 200 ns | 200 ns | 300 ns |
+| through `Chain` | 0.9 µs | 10.3 µs | 17.8 µs | 89 µs |
+
+A trip through `Chain` is the price of threads waking each other: one hop more is a sleeping thread more to wake, and
+the operating system's wake-up, not the step, is what it measures. A host for which a unit's latency matters more than
+spreading the work over cores drives the runs itself; the contract is the same either way.
 
 ## Reading it
 

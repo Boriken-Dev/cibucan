@@ -7,6 +7,10 @@
 //! offers it to the next, and so on; each offer and each pull is a stage of its own, and what a unit costs is the
 //! sum of the stages' medians over the units in a batch. The timer's own cost is measured and shown, not subtracted.
 //!
+//! Last, the time from feed to drain of one 64-byte unit at a time through one and two steps: driven inline on this
+//! thread through `RunHandle`, and through `Chain`, a thread for the feed, each stage and the drain, each waking the
+//! next. p50 and p99 of each unit's trip.
+//!
 //! `cargo bench -p cibucan-benches --bench pass` after a workspace build in the same profile, so the plugin library
 //! is beside it.
 
@@ -14,11 +18,15 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use core::hint::black_box;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
+use cibucan::guatiao::library::ProviderError;
 use cibucan::model::{Described, Open};
+use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
 use cibucan::unit::{Pool, Slots, Unit};
-use cibucan::{RunHandle, Step};
+use cibucan::{RunHandle, Source, Step};
 
 const ROUNDS: usize = 2_000;
 /// The bytes of each unit's detail.
@@ -117,6 +125,164 @@ fn through(step: &Arc<dyn Step>, case: &Case, depth: usize) -> (Vec<(String, u64
         }
     }
     (stages, per_unit)
+}
+
+/// Units a trip from feed to drain is timed for, after as many again to warm.
+const TRIPS: u64 = 2_000;
+
+/// The feed's side of one unit in flight: units back at the drain, and the feed's waker.
+#[derive(Clone, Default)]
+struct InFlight {
+    back: Arc<AtomicU64>,
+    waiting: Arc<Mutex<Option<Waker>>>,
+    times: Arc<Mutex<Vec<u64>>>,
+}
+
+/// Puts one unit in at a time, stamped with the nanoseconds since `base`, once the one before reached the drain.
+struct Ping {
+    pool: Pool,
+    base: Instant,
+    sent: u64,
+    flight: InFlight,
+}
+
+impl Feed for Ping {
+    fn feed(&mut self, out: &mut Slots, waker: &Waker) -> Result<bool, ProviderError> {
+        if self.sent >= 2 * TRIPS {
+            return Ok(false);
+        }
+        *self
+            .flight
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker.clone());
+        if self.flight.back.load(Ordering::Acquire) < self.sent {
+            return Ok(true);
+        }
+        let Some(mut unit) = self.pool.take() else {
+            return Ok(true);
+        };
+        unit.set_len(0, 64);
+        unit.set_place(self.base.elapsed().as_nanos() as i64, 1);
+        let _ = out.put(unit);
+        self.sent += 1;
+        Ok(self.sent < 2 * TRIPS)
+    }
+}
+
+/// Times each unit's trip from its stamp, gives it back and wakes the feed.
+struct Pong {
+    base: Instant,
+    flight: InFlight,
+}
+
+impl Drain for Pong {
+    fn take(&mut self, _output: u32, unit: Unit) -> Result<(), Gone> {
+        let took = self.base.elapsed().as_nanos() as i64 - unit.start();
+        drop(unit);
+        let back = self.flight.back.fetch_add(1, Ordering::AcqRel);
+        if back >= TRIPS
+            && let Ok(mut times) = self.flight.times.lock()
+            && times.len() < times.capacity()
+        {
+            times.push(took as u64);
+        }
+        if let Some(waker) = self
+            .flight
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            waker.wake();
+        }
+        Ok(())
+    }
+}
+
+fn quantiles(times: &mut [u64]) -> (u64, u64) {
+    times.sort_unstable();
+    let at = |q: f64| times[((times.len() as f64 - 1.0) * q) as usize];
+    (at(0.5), at(0.99))
+}
+
+/// One unit at a time through `depth` steps on threads of a `Chain`: p50 and p99 of a trip, in nanoseconds.
+fn through_chain(step: &Arc<dyn Step>, depth: usize) -> (u64, u64) {
+    let flight = InFlight {
+        times: Arc::new(Mutex::new(Vec::with_capacity(TRIPS as usize))),
+        ..InFlight::default()
+    };
+    let base = Instant::now();
+    let mut chain = Chain::new(Options {
+        depth: 1,
+        batch: 1,
+        live: false,
+    });
+    let fed = chain.feed(Box::new(Ping {
+        pool: Pool::new(2, 64),
+        base,
+        sent: 0,
+        flight: flight.clone(),
+    }));
+    let mut source = Source {
+        stage: None,
+        at: fed,
+    };
+    for _ in 0..depth {
+        let waker = Waker::new();
+        let open = Open {
+            edges: vec!["pass".to_string()],
+            inputs: vec![Described::new("bench.unit")],
+            ..Open::default()
+        };
+        let run = step.open(open, waker.signal()).expect("opens");
+        let stage = chain.stage(run, vec![source], waker);
+        source = Source {
+            stage: Some(stage),
+            at: 0,
+        };
+    }
+    chain.drain(
+        source,
+        Box::new(Pong {
+            base,
+            flight: flight.clone(),
+        }),
+        0,
+    );
+    let ended = chain.start().expect("starts").wait();
+    assert!(matches!(ended, Ended::Finished), "{ended:?}");
+    let mut times = flight
+        .times
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    quantiles(&mut times)
+}
+
+/// One unit at a time through `depth` steps driven inline on this thread: p50 and p99 of a trip, in nanoseconds.
+fn through_inline(step: &Arc<dyn Step>, depth: usize) -> (u64, u64) {
+    let pool = Pool::new(2, 64);
+    let mut runs: Vec<RunHandle> = (0..depth).map(|_| open(step)).collect();
+    let mut slots: Vec<Slots> = (0..=depth).map(|_| Slots::new(1)).collect();
+    let mut times = Vec::with_capacity(TRIPS as usize);
+    for trip in 0..2 * TRIPS {
+        let began = Instant::now();
+        let mut unit = pool.take().expect("a buffer");
+        unit.set_len(0, 64);
+        slots[0].put(unit).expect("room");
+        for at in 0..depth {
+            let (head, tail) = slots.split_at_mut(at + 1);
+            runs[at].offer(0, &mut head[at]).expect("taken");
+            runs[at].pull(0, &mut tail[0]).expect("pulled");
+        }
+        let unit = slots[depth].take().expect("through");
+        drop(black_box(unit));
+        if trip >= TRIPS {
+            times.push(began.elapsed().as_nanos() as u64);
+        }
+    }
+    quantiles(&mut times)
 }
 
 #[inline(never)]
@@ -230,6 +396,13 @@ fn main() {
                 each.join(", ")
             );
         }
+    }
+    println!("\n## Feed to drain, one 64-byte unit at a time");
+    for depth in [1, 2] {
+        let (p50, p99) = through_inline(&step, depth);
+        println!("{depth} step(s) inline on this thread: p50 {p50} ns, p99 {p99} ns");
+        let (p50, p99) = through_chain(&step, depth);
+        println!("{depth} step(s) through Chain: p50 {p50} ns, p99 {p99} ns");
     }
     drop(step);
     drop(registry);
