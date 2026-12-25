@@ -363,7 +363,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "guatiao"
 version = "0.0.0-alpha.1"
-source = "git+https://github.com/Boriken-Dev/guatiao?rev=087bb76f425398939936736ceb89f56945b88793#087bb76f425398939936736ceb89f56945b88793"
+source = "git+https://github.com/Boriken-Dev/guatiao?rev=db837c57707d59e77779b903b5ba987f4c03292d#db837c57707d59e77779b903b5ba987f4c03292d"
 dependencies = [
  "guatiao-derive",
  "libloading",
@@ -375,7 +375,7 @@ dependencies = [
 [[package]]
 name = "guatiao-derive"
 version = "0.0.0-alpha.1"
-source = "git+https://github.com/Boriken-Dev/guatiao?rev=087bb76f425398939936736ceb89f56945b88793#087bb76f425398939936736ceb89f56945b88793"
+source = "git+https://github.com/Boriken-Dev/guatiao?rev=db837c57707d59e77779b903b5ba987f4c03292d#db837c57707d59e77779b903b5ba987f4c03292d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -385,7 +385,7 @@ dependencies = [
 [[package]]
 name = "guatiao-serde"
 version = "0.0.0-alpha.1"
-source = "git+https://github.com/Boriken-Dev/guatiao?rev=087bb76f425398939936736ceb89f56945b88793#087bb76f425398939936736ceb89f56945b88793"
+source = "git+https://github.com/Boriken-Dev/guatiao?rev=db837c57707d59e77779b903b5ba987f4c03292d#db837c57707d59e77779b903b5ba987f4c03292d"
 dependencies = [
  "guatiao",
  "serde",

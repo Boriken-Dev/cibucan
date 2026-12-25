@@ -23,8 +23,8 @@ cibucan-text = { path = "crates/cibucan-text" }
 
 # The plugin ABI, pinned by commit. `guatiao` declares `links`, so a build holds one revision of it: the hosts this
 # serves pin the same one.
-guatiao = { git = "https://github.com/Boriken-Dev/guatiao", rev = "087bb76f425398939936736ceb89f56945b88793" }
-guatiao-serde = { git = "https://github.com/Boriken-Dev/guatiao", rev = "087bb76f425398939936736ceb89f56945b88793" }
+guatiao = { git = "https://github.com/Boriken-Dev/guatiao", rev = "db837c57707d59e77779b903b5ba987f4c03292d" }
+guatiao-serde = { git = "https://github.com/Boriken-Dev/guatiao", rev = "db837c57707d59e77779b903b5ba987f4c03292d" }
 
 # Matroska headers, tracks and frames, read before a file is sliced at a time.
 matroska-demuxer = { version = "0.8", default-features = false }
