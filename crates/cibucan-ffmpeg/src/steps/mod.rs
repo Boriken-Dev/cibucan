@@ -443,11 +443,6 @@ impl Library {
         }
     }
 
-    /// Proves `candidate` apart, as this library proves.
-    fn prove(&self, candidate: &Candidate, worker: Option<&std::path::Path>) -> Proof {
-        prove::prove(candidate, worker, self.deadline.unwrap_or(DEADLINE))
-    }
-
     /// The device of `kind` that proved itself, opened on first use: `None` when none did or it did not open.
     #[cfg(test)]
     pub(crate) fn device(&self, kind: &str) -> Option<Arc<raw::Device>> {
@@ -582,23 +577,45 @@ fn find(library: &Library) -> Found {
             Err(why) => found.failed.push(format!("`{name}`: {why}")),
         }
     }
+    let deadline = library.deadline.unwrap_or(DEADLINE);
     #[cfg(test)]
     if let Some(candidates) = &library.apart {
-        for candidate in candidates {
-            if let Proof::No(why) = library.prove(candidate, worker) {
+        for (candidate, proof) in candidates
+            .iter()
+            .zip(prove::prove_beside(candidates, worker, deadline))
+        {
+            if let Proof::No(why) = proof {
                 found.failed.push(format!("{}: {why}", candidate.what()));
             }
         }
         return found;
     }
-    for proven in apart {
-        let candidate = Candidate::Encodes {
+    // The rest apart, side by side where they share no device: the system's and vendors' encoders, and each device
+    // opening; then each device that opened decoding each codec; then each device's encoder taking its surfaces.
+    let mut first: Vec<Candidate> = apart
+        .iter()
+        .map(|proven| Candidate::Encodes {
             name: proven.name.clone(),
             picture: proven.picture,
-        };
-        match library.prove(&candidate, worker) {
-            Proof::Yes => found.encoders.push(proven),
-            Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
+        })
+        .collect();
+    first.extend(DEVICES.iter().map(|kind| Candidate::Opens {
+        kind: (*kind).to_string(),
+    }));
+    let mut proofs = prove::prove_beside(&first, worker, deadline).into_iter();
+    for (proven, candidate) in apart.into_iter().zip(&first) {
+        match proofs.next() {
+            Some(Proof::Yes) => found.encoders.push(proven),
+            Some(Proof::No(why)) => found.failed.push(format!("{}: {why}", candidate.what())),
+            None => {}
+        }
+    }
+    let mut opened = Vec::new();
+    for (kind, candidate) in DEVICES.iter().zip(&first[first.len() - DEVICES.len()..]) {
+        match proofs.next() {
+            Some(Proof::Yes) => opened.push(*kind),
+            Some(Proof::No(why)) => found.failed.push(format!("{}: {why}", candidate.what())),
+            None => {}
         }
     }
     // A stream for a device to decode is made by FFmpeg's own encoder of its codec.
@@ -612,45 +629,80 @@ fn find(library: &Library) -> Found {
             Some((*family, maker.name.clone()))
         })
         .collect();
-    for kind in DEVICES {
-        let opens = Candidate::Opens {
-            kind: kind.to_string(),
-        };
-        if let Proof::No(why) = library.prove(&opens, worker) {
-            found.failed.push(format!("{}: {why}", opens.what()));
-            continue;
-        }
-        let mut decodes = Vec::new();
-        for (family, maker) in &makers {
-            let candidate = Candidate::Decodes {
-                kind: kind.to_string(),
-                family: family.to_string(),
+    let decoding: Vec<Candidate> = opened
+        .iter()
+        .flat_map(|kind| {
+            makers.iter().map(|(family, maker)| Candidate::Decodes {
+                kind: (*kind).to_string(),
+                family: (*family).to_string(),
                 maker: maker.clone(),
-            };
-            match library.prove(&candidate, worker) {
-                Proof::Yes => decodes.push((family.to_string(), maker.clone())),
-                Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
-            }
-        }
-        let Some((_, maker)) = decodes.first().cloned() else {
+            })
+        })
+        .collect();
+    let mut decodes: Vec<Vec<(String, String)>> = alloc::vec![Vec::new(); opened.len()];
+    for (candidate, proof) in decoding
+        .iter()
+        .zip(prove::prove_beside(&decoding, worker, deadline))
+    {
+        let Candidate::Decodes {
+            kind,
+            family,
+            maker,
+        } = candidate
+        else {
             continue;
         };
-        // Proved apart; opened here only when a step here first uses it.
-        let surface = surface_of(kind);
-        for proven in found
-            .encoders
-            .iter_mut()
-            .filter(|proven| proven.picture && proven.hardware)
-        {
-            let candidate = Candidate::Takes {
-                kind: kind.to_string(),
-                maker: maker.clone(),
-                encoder: proven.name.clone(),
-            };
-            match library.prove(&candidate, worker) {
-                Proof::Yes => proven.surfaces.push(surface.clone()),
-                Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
+        match proof {
+            Proof::Yes => {
+                if let Some(at) = opened.iter().position(|opened| opened == kind) {
+                    decodes[at].push((family.clone(), maker.clone()));
+                }
             }
+            Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
+        }
+    }
+    // Proved apart; opened here only when a step here first uses it.
+    let hardware: Vec<String> = found
+        .encoders
+        .iter()
+        .filter(|proven| proven.picture && proven.hardware)
+        .map(|proven| proven.name.clone())
+        .collect();
+    let taking: Vec<Candidate> = opened
+        .iter()
+        .zip(&decodes)
+        .filter_map(|(kind, decodes)| Some((kind, decodes.first()?.1.clone())))
+        .flat_map(|(kind, maker)| {
+            hardware.iter().map(move |encoder| Candidate::Takes {
+                kind: (*kind).to_string(),
+                maker: maker.clone(),
+                encoder: encoder.clone(),
+            })
+        })
+        .collect();
+    for (candidate, proof) in taking
+        .iter()
+        .zip(prove::prove_beside(&taking, worker, deadline))
+    {
+        let Candidate::Takes { kind, encoder, .. } = candidate else {
+            continue;
+        };
+        match proof {
+            Proof::Yes => {
+                if let Some(proven) = found
+                    .encoders
+                    .iter_mut()
+                    .find(|proven| &proven.name == encoder)
+                {
+                    proven.surfaces.push(surface_of(kind));
+                }
+            }
+            Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
+        }
+    }
+    for (kind, decodes) in opened.into_iter().zip(decodes) {
+        if decodes.is_empty() {
+            continue;
         }
         found.devices.push(DeviceFound::new(
             kind,

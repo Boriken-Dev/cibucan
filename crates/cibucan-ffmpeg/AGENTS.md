@@ -65,7 +65,8 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   what worked is an edge; the rest is in `Found::failed`. `Library::for_edges(edges)` trusts edges a host already
   chose (the worker's way: proving again costs seconds).
 - A candidate that is not FFmpeg's own code on the processor (a device, a hardware encoder, its surfaces) is proved
-  apart, one a process, in the worker (`prove encodes|opens|decodes|takes ...`, beside `steps`), under `DEADLINE`
+  apart, one a process, in the worker (`prove encodes|opens|decodes|takes ...`, beside `steps`), side by side when
+  they share no device (four at most; their answers kept in their order), under `DEADLINE`
   (10 s); one that does not answer is ended, left out, and `Found::failed` says it did not answer. With no worker it
   is proved on a thread under the same deadline, and a thread that does not answer is left behind, holding what it
   held. `Library::with_worker(path)` names the worker; `Library::proving(worker, deadline)` finds for itself alone.

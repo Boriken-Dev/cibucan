@@ -116,6 +116,30 @@ impl Candidate {
         })
     }
 
+    /// The devices its proof runs on, by the libraries' names for their kinds: what two proofs at once must not
+    /// share. An encoder's is what its name says it wraps.
+    pub(crate) fn devices(&self) -> Vec<String> {
+        fn of_encoder(name: &str) -> String {
+            let wraps = name.rsplit_once('_').map_or(name, |(_, wraps)| wraps);
+            match wraps {
+                "nvenc" => "cuda",
+                other => other,
+            }
+            .to_string()
+        }
+        match self {
+            Candidate::Encodes { name, .. } => alloc::vec![of_encoder(name)],
+            Candidate::Opens { kind } | Candidate::Decodes { kind, .. } => {
+                alloc::vec![kind.clone()]
+            }
+            Candidate::Takes { kind, encoder, .. } => {
+                alloc::vec![kind.clone(), of_encoder(encoder)]
+            }
+            #[cfg(test)]
+            Candidate::Silent => alloc::vec!["silent".to_string()],
+        }
+    }
+
     /// The candidate, for a person.
     pub(crate) fn what(&self) -> String {
         match self {
@@ -147,6 +171,71 @@ pub(crate) fn prove(candidate: &Candidate, worker: Option<&Path>, deadline: Dura
         Some(worker) => apart(worker, candidate, deadline),
         None => on_a_thread(candidate, deadline),
     }
+}
+
+/// How many proofs run at once, at most.
+pub(crate) const BESIDE: usize = 4;
+
+/// Proves `candidates`, each as [`prove`] does, up to [`BESIDE`] at once and never two that share a device, each
+/// started as soon as it can be in their order. Answers each one's proof, in their order. Waits on a channel.
+pub(crate) fn prove_beside(
+    candidates: &[Candidate],
+    worker: Option<&Path>,
+    deadline: Duration,
+) -> Vec<Proof> {
+    beside(candidates, |candidate| prove(candidate, worker, deadline))
+}
+
+/// Runs `prove` on `candidates` as [`prove_beside`] says.
+fn beside(candidates: &[Candidate], prove: impl Fn(&Candidate) -> Proof + Sync) -> Vec<Proof> {
+    let mut proofs: Vec<Option<Proof>> = alloc::vec![None; candidates.len()];
+    let mut started = alloc::vec![false; candidates.len()];
+    let mut busy: Vec<String> = Vec::new();
+    let (done, finished) = channel::<(usize, Proof)>();
+    std::thread::scope(|scope| {
+        let mut running = 0;
+        loop {
+            for (at, candidate) in candidates.iter().enumerate() {
+                if running >= BESIDE {
+                    break;
+                }
+                let devices = candidate.devices();
+                if started[at] || devices.iter().any(|device| busy.contains(device)) {
+                    continue;
+                }
+                started[at] = true;
+                busy.extend(devices);
+                running += 1;
+                let done = done.clone();
+                let prove = &prove;
+                let proving = std::thread::Builder::new()
+                    .name("cibucan FFmpeg proving".to_string())
+                    .spawn_scoped(scope, move || {
+                        let _ = done.send((at, prove(candidate)));
+                    });
+                if let Err(why) = proving {
+                    running -= 1;
+                    proofs[at] = Some(Proof::No(format!("no thread to prove it on: {why}")));
+                    let devices = candidate.devices();
+                    busy.retain(|device| !devices.contains(device));
+                }
+            }
+            if running == 0 {
+                break;
+            }
+            let Ok((at, proof)) = finished.recv() else {
+                break;
+            };
+            running -= 1;
+            let devices = candidates[at].devices();
+            busy.retain(|device| !devices.contains(device));
+            proofs[at] = Some(proof);
+        }
+    });
+    proofs
+        .into_iter()
+        .map(|proof| proof.unwrap_or_else(|| Proof::No("it was not proved".to_string())))
+        .collect()
 }
 
 /// What a proof that did not answer in time is said as.
@@ -401,5 +490,69 @@ mod tests {
             );
         }
         assert!(matches!(answer_of(""), Proof::No(_)));
+    }
+}
+
+#[cfg(test)]
+mod side_by_side {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn proofs_run_side_by_side_four_at_most_never_two_on_one_device_and_answer_in_order() {
+        let mut candidates: Vec<Candidate> =
+            ["d3d11va", "cuda", "vaapi", "qsv", "vulkan", "d3d12va"]
+                .iter()
+                .map(|kind| Candidate::Opens {
+                    kind: (*kind).to_string(),
+                })
+                .collect();
+        candidates.push(Candidate::Encodes {
+            name: "h264_nvenc".to_string(),
+            picture: true,
+        });
+        candidates.push(Candidate::Takes {
+            kind: "d3d11va".to_string(),
+            maker: "libx264".to_string(),
+            encoder: "h264_mf".to_string(),
+        });
+        // Which devices are in use now, how many proofs run, and the most at once.
+        let using: Mutex<(Vec<String>, usize, usize)> = Mutex::default();
+        let (gate, opened) = std::sync::mpsc::channel::<()>();
+        let opened = Mutex::new(opened);
+        let proofs = beside(&candidates, |candidate| {
+            {
+                let mut using = using.lock().unwrap();
+                for device in candidate.devices() {
+                    assert!(!using.0.contains(&device), "two proofs on {device}");
+                    using.0.push(device);
+                }
+                using.1 += 1;
+                using.2 = using.2.max(using.1);
+            }
+            // Each waits a little for the others to start, then ends.
+            let _ = opened
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(50));
+            let mut using = using.lock().unwrap();
+            for device in candidate.devices() {
+                using.0.retain(|held| *held != device);
+            }
+            using.1 -= 1;
+            Proof::No(candidate.what())
+        });
+        drop(gate);
+        let answered: Vec<String> = proofs
+            .into_iter()
+            .map(|proof| match proof {
+                Proof::No(what) => what,
+                Proof::Yes => String::new(),
+            })
+            .collect();
+        let asked: Vec<String> = candidates.iter().map(Candidate::what).collect();
+        assert_eq!(answered, asked, "in their order");
+        let most = using.lock().unwrap().2;
+        assert!((2..=BESIDE).contains(&most), "{most} at once");
     }
 }

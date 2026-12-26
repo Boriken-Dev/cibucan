@@ -147,3 +147,6 @@ All notable changes to this project are documented here. The format is based on
   when the slice began kept its own time, minutes before, which moved everything for a reader that counts from the
   first frame. Pictures, sound and text are carried, others left out, and a text sample that began before is
   written at the slice's beginning with what is left of its duration.
+- `cibucan-ffmpeg`: finding proved one candidate after another, 6.5 to 8 s cold here with the worker and 5 s on
+  threads; candidates that share no device are proved side by side, four at most, their answers kept in order:
+  4.3 to 4.9 s and 3.0 to 3.6 s.
