@@ -61,23 +61,23 @@ fn a_filter_held_to_no_turn_turns_before_it_scales() {
         "no limit: the turn is carried, not made"
     );
     assert_eq!(
-        picture_graph(&upright(), 1920, 1080, None, None, turn),
+        picture_graph(&upright(), 1920, 1080, None, None, turn, None),
         "transpose=clock"
     );
     let mut holds = upright();
     holds.push(Limit::new("width", compare::AT_MOST, 640_u64));
     assert!(
-        picture_graph(&holds, 1920, 1080, None, None, turn)
+        picture_graph(&holds, 1920, 1080, None, None, turn, None)
             .starts_with("transpose=clock,scale=640:1920"),
         "{}",
-        picture_graph(&holds, 1920, 1080, None, None, turn)
+        picture_graph(&holds, 1920, 1080, None, None, turn, None)
     );
     assert_eq!(
-        picture_graph(&upright(), 1920, 1080, None, None, 180),
+        picture_graph(&upright(), 1920, 1080, None, None, 180, None),
         "hflip,vflip"
     );
     assert_eq!(
-        picture_graph(&upright(), 1920, 1080, None, None, 270),
+        picture_graph(&upright(), 1920, 1080, None, None, 270, None),
         "transpose=cclock"
     );
 }

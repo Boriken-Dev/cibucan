@@ -29,7 +29,7 @@ use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
 use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, rate_of};
-use crate::arguments::Keyframes;
+use crate::arguments::{Keyframes, fitted_to_multiples};
 use crate::raw;
 
 /// Surfaces a decoder on a device keeps beyond what it needs itself: what may be held downstream at once.
@@ -2050,6 +2050,7 @@ pub(crate) fn picture_graph(
     rate: Option<u32>,
     aspect: Option<(u32, u32)>,
     turn: u32,
+    multiples: Option<u32>,
 ) -> String {
     use cibucan::model::compare;
     let mut steps: Vec<String> = Vec::new();
@@ -2119,16 +2120,29 @@ pub(crate) fn picture_graph(
             let out_h = bound_h.min(shown_h);
             (shown_w * out_h / shown_h.max(1), out_h)
         };
-        let even = |side: u128| (side & !1).max(2);
-        steps.push(format!("scale={}:{},setsar=1", even(out_w), even(out_h)));
+        let whole = |side: u128| match multiples.map(u128::from) {
+            Some(of) if of > 2 => ((side + of / 2) / of).max(1) * of,
+            _ => (side & !1).max(2),
+        };
+        steps.push(format!("scale={}:{},setsar=1", whole(out_w), whole(out_h)));
     } else if most_w.is_some_and(|w| u64::from(width) > w)
         || most_h.is_some_and(|h| u64::from(height) > h)
     {
-        steps.push(format!(
-            "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2",
-            most_w.unwrap_or(u64::from(width)),
-            most_h.unwrap_or(u64::from(height))
-        ));
+        let most = |most: Option<u64>| most.and_then(|most| u32::try_from(most).ok());
+        let fitted = multiples.filter(|of| *of > 2).and_then(|of| {
+            fitted_to_multiples("scale", (width, height), (most(most_w), most(most_h)), of)
+        });
+        steps.push(fitted.unwrap_or_else(|| {
+            format!(
+                "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                most_w.unwrap_or(u64::from(width)),
+                most_h.unwrap_or(u64::from(height))
+            )
+        }));
+    } else if let Some(cut) =
+        multiples.and_then(|of| fitted_to_multiples("scale", (width, height), (None, None), of))
+    {
+        steps.push(cut);
     }
     if let Some(milli) = held_rate(holds, rate) {
         steps.push(format!("fps={milli}/1000"));
@@ -2188,6 +2202,8 @@ pub(crate) struct Filter {
     holds: Vec<Limit>,
     /// The host's colour, for pictures that state none.
     fallback: Colour,
+    /// What a picture's sides are made whole multiples of, for an encoder that takes no other.
+    multiples: Option<u32>,
     input: Option<Map>,
     graph: Option<filter::Graph>,
     out: VecDeque<Unit>,
@@ -2210,6 +2226,7 @@ impl Filter {
             picture,
             holds,
             fallback,
+            multiples: None,
             input: None,
             graph: None,
             out: VecDeque::with_capacity(ROOM),
@@ -2223,6 +2240,13 @@ impl Filter {
             timing: Timing::new("filter"),
             copying: Timing::new("copy"),
         }
+    }
+
+    /// The same filter, whose pictures' sides are whole multiples of `of`: what is over is cut off, half from each
+    /// edge, and a picture made smaller is made the nearest multiples.
+    pub(crate) fn in_multiples(mut self, of: u32) -> Filter {
+        self.multiples = Some(of);
+        self
     }
 
     /// Pictures a second of the input, in thousandths, when it says.
@@ -2253,6 +2277,7 @@ impl Filter {
             self.source_rate(),
             raw::frame_pixel_aspect(frame),
             turn_now(&self.holds, self.input_rotation()),
+            self.multiples,
         );
         // The shape of a pixel goes in, so the filters keep the shown shape and say it of what they give.
         let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
