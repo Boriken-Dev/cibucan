@@ -1769,15 +1769,11 @@ pub(crate) fn sound_graph(holds: &[Limit], rate: u32, channels: u32) -> String {
         format.push(format!("channel_layouts={}", raw::layout_text(None, held)));
     }
     for limit in holds {
-        match limit.property.as_str() {
-            sound_property::FORMAT => {
-                if let Ok(name) = String::from_value(&limit.value) {
-                    let name = name.as_str();
-                    let sample = sample_of(Some(name), 0, false);
-                    format.push(format!("sample_fmts={}", sample.name()));
-                }
-            }
-            _ => {}
+        if limit.property == sound_property::FORMAT
+            && let Ok(name) = String::from_value(&limit.value)
+        {
+            let sample = sample_of(Some(name.as_str()), 0, false);
+            format.push(format!("sample_fmts={}", sample.name()));
         }
     }
     let mut steps = resample;

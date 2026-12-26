@@ -64,8 +64,10 @@ pub(super) fn levels(description: &Map, units: &[Unit]) -> Vec<f64> {
         let samples = |part: usize| -> Vec<f32> {
             unit.bytes(part)
                 .expect("in memory")
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes))
                 .collect()
         };
         if sound.planar {

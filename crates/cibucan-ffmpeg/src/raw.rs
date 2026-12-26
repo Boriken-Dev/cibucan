@@ -2002,7 +2002,7 @@ pub(crate) fn stream_rotation(stream: &format::stream::Stream<'_>) -> Option<u32
 /// Says in a track's parameters that its pictures are to be turned `turn` degrees clockwise when shown, as the
 /// containers write it; nothing for 0.
 pub(crate) fn set_parameters_rotation(parameters: &mut codec::Parameters, turn: u32) {
-    if turn % 360 == 0 {
+    if turn.is_multiple_of(360) {
         return;
     }
     // SAFETY: the parameters are borrowed mutably; the libraries add side data of nine numbers to them, written

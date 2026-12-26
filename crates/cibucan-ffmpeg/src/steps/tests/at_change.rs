@@ -11,12 +11,11 @@ use cibucan_media::forms::PacketDescription;
 use super::super::parts::{Join, Part};
 use super::{Bytes, drive_said, run_of, size_of, two_sizes};
 
+/// Each size said, with the count of pictures before it.
+type Sizes = Vec<(usize, (u32, u32))>;
+
 /// The sizes said by a run of `edges` over the stream of two sizes, each with the count of pictures before it.
-fn sizes(
-    edges: &[&str],
-    holds: Vec<Limit>,
-    stream: &[u8],
-) -> (Vec<Unit>, Vec<(usize, (u32, u32))>) {
+fn sizes(edges: &[&str], holds: Vec<Limit>, stream: &[u8]) -> (Vec<Unit>, Sizes) {
     let (units, said) = drive_said(
         run_of(edges, holds),
         Bytes::of(stream).0.into_iter().rev().collect(),

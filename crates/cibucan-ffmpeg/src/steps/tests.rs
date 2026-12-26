@@ -990,12 +990,15 @@ fn tracks_of(bytes: &[u8]) -> Vec<(Map, Vec<Unit>)> {
         .collect()
 }
 
+/// Each description said, with the count of units given before it.
+type Said = Vec<(usize, Map)>;
+
 /// A run driven on this thread over `units`: what came out of output 0, and each description it said with the
 /// count of units given before it.
 fn drive_said(
     run: cibucan::guatiao::library::Object<dyn cibucan::Run>,
     units: Vec<Unit>,
-) -> Result<(Vec<Unit>, Vec<(usize, Map)>), String> {
+) -> Result<(Vec<Unit>, Said), String> {
     let mut run = cibucan::RunHandle::new(run);
     let mut given = Vec::new();
     let mut said = Vec::new();
@@ -1035,10 +1038,7 @@ fn drive_said(
 
 /// Puts `units` in `part` and takes what it gives to its end: each unit, and each description with the count of
 /// units taken before it, as a run tells them.
-fn put_said(
-    part: &mut dyn Part,
-    units: Vec<Unit>,
-) -> Result<(Vec<Unit>, Vec<(usize, Map)>), String> {
+fn put_said(part: &mut dyn Part, units: Vec<Unit>) -> Result<(Vec<Unit>, Said), String> {
     let fail = |why: ProviderError| why.message().to_string();
     let mut given = Vec::new();
     let mut said: Vec<(usize, Map)> = Vec::new();
