@@ -29,7 +29,7 @@ use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
 use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, rate_of};
-use crate::arguments::{Keyframes, fitted_to_multiples};
+use crate::arguments::{BLANK, Keyframes, fitted_to_multiples};
 use crate::raw;
 
 /// Surfaces a decoder on a device keeps beyond what it needs itself: what may be held downstream at once.
@@ -3800,6 +3800,141 @@ impl Part for Encode {
     #[cfg(test)]
     fn stand_in(&mut self, gives: fn(u64) -> bool) {
         self.counts.gives = Some(gives);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Blank: a picture made for sound that has none.
+
+/// How far the sound's clock may go before the pictures begin again where it is, in seconds.
+const BLANK_GAP: i64 = 10;
+
+/// Black pictures for as long as there is sound: one input, a track of sound's packets; its first output pictures
+/// in the sound's time, its second the sound as it came.
+pub(crate) struct Blank {
+    base: Rational,
+    sound: Option<Map>,
+    /// The one picture every unit shows.
+    picture: Option<Unit>,
+    packets: VecDeque<Unit>,
+    /// Where the next picture is, and how far the sound has come, in ticks of [`BLANK_BASE`].
+    next: Option<i64>,
+    up_to: i64,
+    eof: bool,
+}
+
+/// The clock black pictures are placed on.
+const BLANK_BASE: Rational = Rational(1, 90_000);
+
+impl Blank {
+    pub(crate) fn new() -> Blank {
+        Blank {
+            base: BLANK_BASE,
+            sound: None,
+            picture: None,
+            packets: VecDeque::with_capacity(ROOM),
+            next: None,
+            up_to: 0,
+            eof: false,
+        }
+    }
+
+    /// Ticks from one picture to the next.
+    fn apart() -> i64 {
+        i64::from(BLANK_BASE.denominator()) / i64::from(BLANK.2)
+    }
+
+    /// Whether a picture is due where the sound has come to.
+    fn due(&self) -> bool {
+        self.next.is_some_and(|next| next <= self.up_to)
+    }
+}
+
+/// A black picture, in three planes.
+fn black() -> Option<Unit> {
+    let mut picture = frame::Video::new(format::Pixel::YUV420P, BLANK.0, BLANK.1);
+    for (plane, value) in [(0, 16), (1, 128), (2, 128)] {
+        picture.data_mut(plane).fill(value);
+    }
+    raw::picture_unit(&mut picture)
+}
+
+impl Part for Blank {
+    fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
+        let packets = PacketDescription::of(description)
+            .ok_or_else(|| cibucan::error::bad_value("black pictures are made for packets"))?;
+        self.base = rational_of(packets.time_base);
+        self.sound = Some(description.clone());
+        self.picture = black();
+        Ok(())
+    }
+
+    fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+        // The pictures are made as they are taken: sound far ahead of them waits.
+        if self.packets.len() >= ROOM * 4 || self.due() {
+            return Ok(Some(unit));
+        }
+        let at = unit.start().rescale(self.base, BLANK_BASE);
+        let gap = BLANK_GAP * i64::from(BLANK_BASE.denominator());
+        if self.next.is_none_or(|next| at - next > gap || next - at > gap) {
+            self.next = Some(at);
+        }
+        self.up_to = at;
+        self.packets.push_back(unit);
+        Ok(None)
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        self.eof = true;
+        Ok(())
+    }
+
+    fn outputs(&self) -> u32 {
+        2
+    }
+
+    fn take(&mut self, output: u32) -> Result<Option<Unit>, ProviderError> {
+        if output == 1 {
+            return Ok(self.packets.pop_front());
+        }
+        let (true, Some(at)) = (self.due(), self.next) else {
+            return Ok(None);
+        };
+        self.next = Some(at + Blank::apart());
+        let mut made = self
+            .picture
+            .as_mut()
+            .and_then(Unit::share)
+            .ok_or_else(|| cibucan::error::internal("a black picture could not be made"))?;
+        made.set_place(at, Blank::apart().unsigned_abs());
+        made.set_order(at);
+        Ok(Some(made))
+    }
+
+    fn ended(&self, output: u32) -> bool {
+        self.eof
+            && if output == 1 {
+                self.packets.is_empty()
+            } else {
+                !self.due()
+            }
+    }
+
+    fn describe(&self, output: u32) -> Option<Map> {
+        let sound = self.sound.as_ref()?;
+        if output == 1 {
+            return Some(sound.clone());
+        }
+        let picture = PictureDescription {
+            width: BLANK.0,
+            height: BLANK.1,
+            layout: layout::YUV420P.to_string(),
+            frame_rate: Some(BLANK.2 * 1000),
+            interlaced: Some(false),
+            time_base: Some(time_base_of(BLANK_BASE)),
+            ..PictureDescription::default()
+        };
+        Some(picture.to_map())
     }
 }
 
