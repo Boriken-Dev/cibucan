@@ -1,0 +1,49 @@
+[package]
+name = "cibucan-mf"
+description = "A video decoder engine on Windows' Media Foundation and Direct3D 11: H.264, HEVC and AV1 decoded by the graphics driver, to memory or to a d3d11 surface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[dependencies]
+cibucan = { workspace = true }
+cibucan-media = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+
+# The encoders the tests and the example make their streams with are set through `ICodecAPI`, which takes a VARIANT.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_Ole", "Win32_System_Variant"] }
+
+# The workspace forbids `unsafe`; here the modules that call Media Foundation and Direct3D need it, so it is denied
+# and allowed there.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+std_instead_of_core = "warn"
+std_instead_of_alloc = "warn"
+
+[package.metadata.docs.rs]
+all-features = true
+default-target = "x86_64-pc-windows-msvc"

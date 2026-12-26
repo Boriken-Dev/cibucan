@@ -18,6 +18,7 @@ cibucan = { path = "crates/cibucan" }
 cibucan-media = { path = "crates/cibucan-media" }
 cibucan-kit = { path = "crates/cibucan-kit" }
 cibucan-ffmpeg = { path = "crates/cibucan-ffmpeg", default-features = false }
+cibucan-mf = { path = "crates/cibucan-mf" }
 cibucan-pictures = { path = "crates/cibucan-pictures" }
 cibucan-text = { path = "crates/cibucan-text" }
 
@@ -33,6 +34,8 @@ matroska-demuxer = { version = "0.8", default-features = false }
 ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "filter"] }
 # Still pictures read and written in Rust (MIT or Apache-2.0), only the formats the pictures engine names.
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+# Windows' own interfaces (Media Foundation, Direct3D 11), for the engine on them (MIT or Apache-2.0).
+windows = { version = "0.62" }
 # A process's processor time and memory, read by the FFmpeg engine's bench alone (MIT).
 sysinfo = { version = "=0.38.4", default-features = false, features = ["system"] }
 
