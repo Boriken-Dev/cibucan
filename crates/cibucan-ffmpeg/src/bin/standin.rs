@@ -7,7 +7,8 @@
 //!
 //! In place of the engine's worker: given `prove` words it answers `yes`, except for a candidate named in the list
 //! `silent`, for which it never answers; given `steps` words it reads its input and never writes, as a worker whose
-//! device stopped answering. Each run's arguments are added to `standin.log` beside it, one run a line,
+//! device stopped answering, or with `steps=finishes` copies it, says it finished as the worker does, and never
+//! exits, as a worker whose driver hangs while the process ends. Each run's arguments are added to `standin.log` beside it, one run a line,
 //! split by tabs.
 
 #![forbid(unsafe_code)]
@@ -16,6 +17,10 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+/// What the worker says last on standard error when a chain finished, before the bytes it wrote: the same words as
+/// `steps::FINISHED`.
+const FINISHED: &str = "the chain finished, bytes written:";
 
 /// The codec each encoder a stand-in may list codes, where its name does not say.
 const CODECS: [(&str, &str); 6] = [
@@ -93,7 +98,15 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("steps") => {
-            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            if config.get("steps").map(String::as_str) == Some("finishes") {
+                // All of it copied and said finished, as the worker says it, and then no end.
+                let mut out = std::io::stdout().lock();
+                let copied = std::io::copy(&mut std::io::stdin().lock(), &mut out).unwrap_or(0);
+                let _ = out.flush();
+                eprintln!("{FINISHED} {copied}");
+            } else {
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            }
             loop {
                 std::thread::park();
             }

@@ -133,3 +133,6 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-kit`: `Fallback` gave up on a source that paused: its quiet time ran from the first write while no input
   came. It now runs only while the conversion refuses input offered to it or its input has ended, and begins anew
   whenever it takes input or gives output; the FFmpeg worker's watch counts the same way.
+- `cibucan-ffmpeg`: a run in the worker waited without end for the worker to exit once its output ended, so a
+  driver that hung while the process ended held the run. The worker says when its chain finished and how many bytes
+  it wrote; the host waits no longer than the quiet time, then ends it, and output given whole is no failure.

@@ -139,7 +139,9 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - A worker that stopped answering is ended, and the run fails in words: while its output is read, it neither took
   the input offered to it nor gave output for `QUIET` (30 s; `WorkerFlow::quiet_for`), or gave nothing for that time
   after its input ended. The time begins anew whenever it takes input or gives output, as the kit's `Fallback`
-  counts it: a source that pauses is not a worker that stopped.
+  counts it: a source that pauses is not a worker that stopped. A worker whose chain finished says so last on
+  standard error with the bytes it wrote (`steps::FINISHED`); once its output ended, or all of those bytes were
+  read, it is waited for no longer than its quiet time, then ended: output it gave whole is no failure.
 - Encoders by name are chosen from what the build has: H.264 `libx264` then `libopenh264`, HEVC `libx265` then
   `libkvazaar`, AV1 `libsvtav1`, `librav1e`, `libaom-av1`. An LGPL build is the normal case; no GPL-only filter is
   used. The system's encoders (`*_mf`) get NV12, and their stream setup is read from the first packet when they give

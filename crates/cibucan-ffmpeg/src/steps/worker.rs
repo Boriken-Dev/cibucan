@@ -12,7 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -30,6 +30,10 @@ use super::{Library, Pipeline};
 
 /// The first word of the worker's arguments for a chain of steps.
 pub const WORDS: &str = "steps";
+
+/// What the worker says last on standard error when its chain finished, before the number of bytes it wrote: the
+/// host knows its output whole when it read them all, whether or not the process then ends.
+pub const FINISHED: &str = "the chain finished, bytes written:";
 
 /// The bytes of one unit read from the worker.
 const UNIT_BYTES: usize = 256 * 1024;
@@ -147,15 +151,16 @@ impl Feed for Stdin {
     }
 }
 
-/// Standard output, from units.
-struct Stdout(std::io::Stdout);
+/// Standard output, from units, and how many bytes were written to it.
+struct Stdout(std::io::Stdout, Arc<core::sync::atomic::AtomicU64>);
 
 impl Drain for Stdout {
     fn take(&mut self, _output: u32, unit: Unit) -> Result<(), Gone> {
-        self.0
-            .lock()
-            .write_all(unit.bytes(0).unwrap_or(&[]))
-            .map_err(|_| Gone)
+        let bytes = unit.bytes(0).unwrap_or(&[]);
+        self.0.lock().write_all(bytes).map_err(|_| Gone)?;
+        self.1
+            .fetch_add(bytes.len() as u64, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn end(&mut self, _output: u32) {
@@ -164,8 +169,9 @@ impl Drain for Stdout {
 }
 
 /// What the worker program does with words that begin with [`WORDS`]: the chain, from standard input to standard
-/// output. Why it could not is said on standard error, last.
+/// output. Why it could not is said on standard error, last; when it finished, [`FINISHED`] and the bytes written.
 pub fn work_steps(words: &[String]) -> std::process::ExitCode {
+    let written = Arc::new(core::sync::atomic::AtomicU64::new(0));
     let went = (|| -> Result<(), String> {
         let open = open_of(words.get(1..).unwrap_or_default())?;
         let library = Library::for_edges(&open.edges)?;
@@ -194,7 +200,7 @@ pub fn work_steps(words: &[String]) -> std::process::ExitCode {
                 stage: Some(stage),
                 at: 0,
             },
-            Box::new(Stdout(std::io::stdout())),
+            Box::new(Stdout(std::io::stdout(), Arc::clone(&written))),
             0,
         );
         match chain
@@ -208,7 +214,12 @@ pub fn work_steps(words: &[String]) -> std::process::ExitCode {
         }
     })();
     match went {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => {
+            let _ = std::io::stdout().lock().flush();
+            let written = written.load(core::sync::atomic::Ordering::Relaxed);
+            eprintln!("{FINISHED} {written}");
+            std::process::ExitCode::SUCCESS
+        }
         Err(why) => {
             eprintln!("{why}");
             std::process::ExitCode::FAILURE
@@ -227,6 +238,13 @@ struct State {
     quiet: Duration,
     output: VecDeque<Unit>,
     output_ended: bool,
+    /// Bytes read from the worker, and the bytes it said it wrote when its chain finished.
+    read: u64,
+    whole: Option<u64>,
+    /// Its standard error closed: the process is ending.
+    exiting: bool,
+    /// The process is over, and whether it ended well: finished, or its output whole.
+    reaped: Option<bool>,
     failed: Option<String>,
     cancelled: bool,
     taken: u64,
@@ -301,6 +319,10 @@ impl WorkerFlow {
                 quiet: QUIET,
                 output: VecDeque::with_capacity(ROOM),
                 output_ended: false,
+                read: 0,
+                whole: None,
+                exiting: false,
+                reaped: None,
                 failed: None,
                 cancelled: false,
                 taken: 0,
@@ -403,9 +425,19 @@ impl WorkerFlow {
                             unit.set_len(0, count as u64);
                             state.output.push_back(unit);
                             state.quiet_since = None;
+                            state.read += count as u64;
+                            if state.whole.is_some_and(|whole| state.read >= whole) {
+                                // All it said it wrote: what follows, if anything, is not waited for.
+                                state.output_ended = true;
+                                drop(state);
+                                reading.changed.notify_all();
+                                (reading.wake)();
+                                return;
+                            }
                         }
                     }
                     drop(state);
+                    reading.changed.notify_all();
                     (reading.wake)();
                 }
             })
@@ -414,14 +446,35 @@ impl WorkerFlow {
         let teller = std::thread::Builder::new()
             .name("cibucan FFmpeg worker errors".to_string())
             .spawn(move || {
-                let mut said = String::new();
-                let _ = stderr.read_to_string(&mut said);
-                let said = said.trim();
-                if !said.is_empty() {
-                    let last = said.lines().last().unwrap_or(said).to_string();
-                    telling.state().failed.get_or_insert(last);
-                    (telling.wake)();
+                let mut last = None;
+                for line in std::io::BufReader::new(&mut stderr).lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    let line = line.trim();
+                    if let Some(bytes) = line.strip_prefix(FINISHED) {
+                        let mut state = telling.state();
+                        state.whole = bytes.trim().parse().ok();
+                        if state.whole.is_some_and(|whole| state.read >= whole) {
+                            state.output_ended = true;
+                        }
+                        drop(state);
+                        telling.changed.notify_all();
+                        (telling.wake)();
+                    } else if !line.is_empty() {
+                        last = Some(line.to_string());
+                    }
                 }
+                let mut state = telling.state();
+                state.exiting = true;
+                if state.whole.is_none()
+                    && let Some(last) = last
+                {
+                    state.failed.get_or_insert(last);
+                }
+                drop(state);
+                telling.changed.notify_all();
+                (telling.wake)();
             })
             .map_err(|_| cibucan::error::internal("a thread could not be started"))?;
         let watching = Arc::clone(&shared);
@@ -451,7 +504,12 @@ impl WorkerFlow {
 fn watch(shared: &Shared) {
     let mut state = shared.state();
     loop {
-        if state.cancelled || state.output_ended {
+        if state.cancelled {
+            return;
+        }
+        if state.output_ended {
+            drop(state);
+            reap(shared);
             return;
         }
         // Given input, or all of it: what it has is enough to answer with something.
@@ -485,6 +543,8 @@ fn watch(shared: &Shared) {
                 .unwrap_or_else(PoisonError::into_inner)
                 .kill();
             (shared.wake)();
+            // Ended: what is left is to wait for it, as for any worker whose output ended.
+            reap(shared);
             return;
         }
         state = shared
@@ -493,6 +553,40 @@ fn watch(shared: &Shared) {
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
+}
+
+/// Waits, once its output ended, for the worker to end: for no longer than its quiet time, after which it is ended.
+/// Output it said whole and gave is no failure, however the process ends.
+fn reap(shared: &Shared) {
+    let mut state = shared.state();
+    let deadline = Instant::now() + state.quiet;
+    while !state.exiting && !state.cancelled {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        state = shared
+            .changed
+            .wait_timeout(state, left)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    let exiting = state.exiting;
+    drop(state);
+    let ended_well = {
+        let mut child = shared.child.lock().unwrap_or_else(PoisonError::into_inner);
+        // Its standard error closed as it ends; one still running past its time is ended.
+        if !exiting {
+            let _ = child.kill();
+        }
+        child.wait().is_ok_and(|status| status.success())
+    };
+    let mut state = shared.state();
+    let whole = state.whole.is_some_and(|whole| state.read >= whole);
+    state.reaped = Some(whole || (ended_well && state.failed.is_none()));
+    drop(state);
+    shared.changed.notify_all();
+    (shared.wake)();
 }
 
 impl WorkerFlow {
@@ -518,13 +612,14 @@ impl Flow for WorkerFlow {
     fn poll(&mut self) -> u32 {
         let state = self.shared.state();
         let mut bits = 0;
-        if !state.output.is_empty() || state.output_ended {
+        let over = state.output_ended && state.reaped.is_some();
+        if !state.output.is_empty() || over {
             bits |= readiness::OUTPUT;
         }
         if state.input.len() < ROOM && !state.input_ended {
             bits |= readiness::ROOM;
         }
-        if state.output_ended && state.output.is_empty() {
+        if over && state.output.is_empty() {
             bits |= readiness::ENDED;
         }
         bits
@@ -571,26 +666,19 @@ impl Flow for WorkerFlow {
             count += 1;
         }
         state.given += count;
+        // Over once its output ended and the process was waited for, which takes no longer than its quiet time.
         let ended = state.output_ended && state.output.is_empty();
+        let reaped = state.reaped.filter(|_| ended);
         let failed = state.failed.clone();
         drop(state);
         self.shared.changed.notify_all();
-        if ended {
-            let status = self
-                .shared
-                .child
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .wait()
-                .ok();
-            if !status.is_some_and(|status| status.success()) {
-                return Err(cibucan::error::bad_value(
-                    &failed.unwrap_or_else(|| "the worker failed".to_string()),
-                ));
-            }
-            return Ok(count | moved::ENDED);
+        match reaped {
+            Some(true) => Ok(count | moved::ENDED),
+            Some(false) => Err(cibucan::error::bad_value(
+                &failed.unwrap_or_else(|| "the worker failed".to_string()),
+            )),
+            None => Ok(count),
         }
-        Ok(count)
     }
 
     fn end(&mut self, _input: u32) -> Result<(), ProviderError> {

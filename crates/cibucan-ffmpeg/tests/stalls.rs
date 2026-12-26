@@ -139,3 +139,60 @@ fn a_worker_that_stops_giving_anything_is_ended_and_its_run_fails_in_words() {
         assert!(began.elapsed() < Duration::from_secs(60));
     });
 }
+
+/// Every byte it is given, counted.
+struct Counting(Arc<std::sync::Mutex<usize>>);
+
+impl Drain for Counting {
+    fn take(&mut self, _output: u32, unit: Unit) -> Result<(), Gone> {
+        *self.0.lock().unwrap() += unit.bytes(0).map_or(0, <[u8]>::len);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_worker_that_wrote_all_it_had_and_never_exits_is_ended_and_its_run_finishes() {
+    cibucan::testing::within(120, || {
+        // It copies its input, says it finished, and never exits: a driver that hangs while the process ends.
+        let worker = standin("hangs", "steps=finishes\n");
+        let open = Open {
+            edges: vec!["split".to_string(), "join.video/mp2t".to_string()],
+            inputs: vec![Described::new(BYTES)],
+            holds: vec![Vec::<Limit>::new()],
+            ..Open::default()
+        };
+        let waker = Waker::new();
+        let wake = {
+            let waker = waker.clone();
+            Arc::new(move || waker.wake())
+        };
+        let flow = WorkerFlow::start(&worker, &open, wake)
+            .expect("started")
+            .quiet_for(Duration::from_secs(2));
+        let mut chain = Chain::new(Options::default());
+        let units = (0..8).map(|_| unit_of_vec(vec![0x47; 188 * 100])).collect();
+        let fed = chain.feed(Box::new(Bytes(units)));
+        let stage = chain.stage(
+            into_run(flow),
+            vec![Source {
+                stage: None,
+                at: fed,
+            }],
+            waker,
+        );
+        let counted = Arc::new(std::sync::Mutex::new(0));
+        chain.drain(
+            Source {
+                stage: Some(stage),
+                at: 0,
+            },
+            Box::new(Counting(Arc::clone(&counted))),
+            0,
+        );
+        let began = Instant::now();
+        let ended = chain.start().expect("started").wait();
+        assert!(matches!(ended, Ended::Finished), "{ended:?}");
+        assert_eq!(*counted.lock().unwrap(), 8 * 188 * 100);
+        assert!(began.elapsed() < Duration::from_secs(60));
+    });
+}
