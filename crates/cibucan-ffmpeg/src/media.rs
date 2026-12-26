@@ -84,6 +84,8 @@ pub struct ProcessSpec {
     pub max_sample_rate: Option<u32>,
     /// Whether to deinterlace.
     pub deinterlace: bool,
+    /// Whether to deinterlace the pictures that say they are two fields: what the input holds was not said.
+    pub deinterlace_marked: bool,
     /// `Some(false)`: no picture. `Some(true)`: a blank one for an input that has none.
     pub video: Option<bool>,
     /// Whether the output keeps the item's clock.
@@ -227,6 +229,7 @@ impl ProcessSpec {
             max_sample_rate: limit(MAX_SAMPLE_RATE),
             // An interlaced picture that is encoded anyway is deinterlaced.
             deinterlace: stream.deinterlace == Some(true),
+            deinterlace_marked: false,
             video: wants_picture,
             keep_clock: stream.keep_clock,
             starts_at_ms: stream.starts_at_ms,
@@ -242,8 +245,12 @@ impl ProcessSpec {
         if sound_shaped && process.audio_codec.is_none() {
             process.audio_codec = Some(input_sound.unwrap_or_else(|| codec::AAC.to_string()));
         }
-        if process.input.interlaced == Some(true) && crate::arguments::recodes_video(&process) {
-            process.deinterlace = true;
+        if crate::arguments::recodes_video(&process) {
+            match process.input.interlaced {
+                Some(true) => process.deinterlace = true,
+                Some(false) => {}
+                None => process.deinterlace_marked = !process.deinterlace,
+            }
         }
         Ok(process)
     }
@@ -296,6 +303,34 @@ mod tests {
         );
         assert!(process.deinterlace && process.stereo);
         assert_eq!(process.sound_track, 1);
+    }
+
+    #[test]
+    fn a_picture_encoded_of_an_input_that_says_nothing_of_fields_is_deinterlaced_where_it_is_marked()
+     {
+        let made = |interlaced, to| {
+            let input = cibucan_media::StreamInfo {
+                interlaced,
+                ..cibucan_media::StreamInfo::default()
+            };
+            let stream = StreamSpec {
+                input,
+                ..StreamSpec::default()
+            };
+            let process = asked(
+                "video/mp2t; codecs=\"mp4v.61, mp4a.40.2\"",
+                to,
+                Limits::new(),
+                stream,
+            );
+            (process.deinterlace, process.deinterlace_marked)
+        };
+        let encoded = "video/mp4; codecs=\"avc1, mp4a.40.2\"";
+        assert_eq!(made(None, encoded), (false, true));
+        assert_eq!(made(Some(true), encoded), (true, false));
+        assert_eq!(made(Some(false), encoded), (false, false));
+        let copied = "video/mp4; codecs=\"mp4v.61, mp4a.40.2\"";
+        assert_eq!(made(None, copied), (false, false));
     }
 
     #[test]

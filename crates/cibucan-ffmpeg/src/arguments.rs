@@ -159,6 +159,9 @@ fn keyframes(spec: &ProcessSpec) -> String {
 /// frame in, so the frame rate is unchanged.
 pub(crate) const DEINTERLACE: &str = "bwdif=mode=send_frame";
 
+/// [`DEINTERLACE`] for the pictures that say they are two fields; any other passes as it is.
+const DEINTERLACE_MARKED: &str = "bwdif=mode=send_frame:deint=interlaced";
+
 /// The filter that brings a picture within a width and a height, with
 /// `scale` the name of the one that scales. It never enlarges, keeps the
 /// shape, and lands on even dimensions, which the encoders require.
@@ -517,6 +520,8 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
                 if spec.deinterlace {
                     // One frame out per frame in, so the frame rate is unchanged.
                     filters.push(DEINTERLACE.to_string());
+                } else if spec.deinterlace_marked {
+                    filters.push(DEINTERLACE_MARKED.to_string());
                 }
                 filters.extend(scaled("scale", spec.max_width, spec.max_height));
             }
@@ -778,7 +783,7 @@ pub fn output_info(spec: &ProcessSpec) -> StreamInfo {
         height: limited(spec.max_height, height),
         bitrate_kbps: limited(spec.max_bitrate_kbps, spec.input.bitrate_kbps),
         fps_milli: limited(spec.max_fps_milli, spec.input.fps_milli),
-        interlaced: if spec.deinterlace || made {
+        interlaced: if spec.deinterlace || spec.deinterlace_marked || made {
             Some(false)
         } else {
             spec.input.interlaced

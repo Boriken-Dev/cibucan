@@ -123,6 +123,8 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: a filter or an encoder refused a new size or rate; a filter builds its graph anew, an encoder
   with its setup in the stream opens anew. A join wrote a file that lied about a second description; it refuses
   one that changes what it wrote.
+- `cibucan-ffmpeg`: an interlaced picture encoded again was deinterlaced only when the input was said to be interlaced;
+  of an input nothing is said of, the pictures that say they are two fields now are.
 - `cibucan-ffmpeg`: a limit of at most raised a frame rate, a sample rate or channels below it; it only lowers.
 - `cibucan-ffmpeg`: anamorphic pictures came out squeezed; `pixel_aspect` is said, carried, written and kept when
   scaling. A turned film's `rotation` is said, written, and made 0 by a filter held to it.

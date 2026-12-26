@@ -288,7 +288,7 @@ impl Conversion {
                     which: device.device.clone(),
                 }),
                 codec,
-                deinterlace: spec.deinterlace,
+                deinterlace: spec.deinterlace || spec.deinterlace_marked,
                 max_width: spec.max_width,
                 max_height: spec.max_height,
                 max_fps_milli: spec.max_fps_milli,
