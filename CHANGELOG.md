@@ -92,6 +92,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: the speed bench counted the processor time of its own watcher of memory against the steps run
+  in its process, a third of a core on Windows; it looks seldom there, and its looks' cost is taken off.
 - `cibucan`: a change of an output's description in mid-stream was told to nobody; it now passes through the chain.
 - `cibucan`: a live chain dropped the oldest unit of any full queue, encoded data's included; it now drops only
   units that stand alone.

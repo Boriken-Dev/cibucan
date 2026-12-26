@@ -82,9 +82,13 @@ machine, not a claim.
 - Copying is from half again to five times as fast as `ffmpeg -c copy`; the decode on the device with the
   system's encoder is faster than `ffmpeg` with the same decoder, encoder and options
   (`-hwaccel d3d11va -hwaccel_output_format d3d11`, `h264_mf`, `pc_vbr`, `hw_encoding`).
-- On busy inputs the steps in this process use 17 to 47% more processor time than `ffmpeg` for the same wall time;
-  the worker does not. Not found here: the split's p99 (a third of a second on 1080p busy) is a call that waited, not
-  one that worked. Left as a lead.
+- On busy inputs the steps in this process were counted 17 to 47% more processor time than `ffmpeg`; the worker,
+  the same steps in another process, was not. The difference was the bench's: in this process it counted its own
+  watcher of memory, which looked every 20 ms, and on Windows each look lists every process (17 ms of processor
+  time a look here, 1.7 s in 4 s watched alone). The watcher now looks every 250 ms in this process, and what its
+  looks cost, measured just before, is taken off; the table above was made before that. Nothing spins in the steps:
+  a runner with nothing moved waits on its waker, and the split's p99 (a third of a second on 1080p busy) is a call
+  that waited, not one that worked.
 - One decode shared by three encodes is a quarter faster than three whole runs, and uses a quarter less processor.
 
 ### The device on busy pictures
