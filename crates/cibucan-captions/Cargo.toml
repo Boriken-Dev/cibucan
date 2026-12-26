@@ -1,0 +1,13 @@
+[package]
+name = "cibucan-captions"
+description = "The captions a broadcast carries inside its picture, read out of a transport stream as words"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[lints]
+workspace = true

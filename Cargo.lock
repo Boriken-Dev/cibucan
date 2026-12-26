@@ -117,6 +117,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cibucan-captions"
+version = "0.0.0"
+
+[[package]]
 name = "cibucan-cli"
 version = "0.0.0"
 dependencies = [

@@ -63,6 +63,7 @@ with its output on the item's clock, and the pieces it is cut into on the two-se
 | `cibucan-media` | media forms, formats, limits and the media planner |
 | `cibucan-kit` | what engines of byte sessions and hosts share |
 | `cibucan-pictures`, `cibucan-text` | two engines, each with its `plugin/` |
+| `cibucan-captions` | the captions a broadcast carries inside its picture, as words; a library by itself |
 | `cibucan-ffmpeg` | the FFmpeg engine; `plugin/` is the library a host loads |
 | `cibucan-mf` | the Media Foundation decoder engine, for Windows, with its `plugin/` |
 | `cibucan-cli` | the program `cibucan` |

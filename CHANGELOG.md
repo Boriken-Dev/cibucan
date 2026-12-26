@@ -24,6 +24,8 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-pictures`: JPEG, PNG, WebP, GIF and BMP read, scaled and written as JPEG, PNG or WebP through the `image`
   crate, with a size limit, as one joined stage.
 - `cibucan-text`: bytes to lines, lines split by key into outputs found while running, lines back to bytes.
+- `cibucan-captions`: CEA-608 and CEA-708 captions read out of an MPEG transport stream, or out of its MPEG-2 and
+  H.264 pictures, as what is on each service's screen each time it changes.
 - `cibucan-ffmpeg`: the FFmpeg engine (`FfmpegStep`) in worker, library and command modes, the `ffmpeg` program run
   only when the host allows it (`command`); output stamped on the item's
   clock from `starts_at_ms` in every mode; hardware on NVIDIA, Quick Sync, VA-API, VideoToolbox, Media Foundation
