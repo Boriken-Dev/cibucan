@@ -150,3 +150,6 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: finding proved one candidate after another, 6.5 to 8 s cold here with the worker and 5 s on
   threads; candidates that share no device are proved side by side, four at most, their answers kept in order:
   4.3 to 4.9 s and 3.0 to 3.6 s.
+- `cibucan-cli`: `convert` of an MP4 whose `moov` comes last failed without `--from`: the file was fed as a stream,
+  which cannot be placed until its tables come. Such a file is read through `cibucan_kit::slice::open` at 0
+  (`slice::moov_last`); one whose `moov` comes first is fed as it is.

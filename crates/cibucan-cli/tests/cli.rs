@@ -201,3 +201,48 @@ fn with_the_feature_ffmpeg_its_engine_is_built_in() {
     assert!(said.contains("cibucan_ffmpeg (built in)"), "{said}");
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+#[cfg(feature = "ffmpeg")]
+fn an_mp4_is_converted_whether_its_moov_comes_first_or_last() {
+    use cibucan_ffmpeg::steps::Library;
+    use cibucan_ffmpeg::steps::sample::{self, Sample};
+    let folder = installed("mp4", &[]);
+    let library = Library::proving(None, cibucan_ffmpeg::steps::DEADLINE);
+    // More than the libraries keep while they look at a stream's head, which a small file fits in whole.
+    let made = sample::make(
+        &library,
+        &Sample {
+            pictures: 750,
+            busy: true,
+            bit_rate: Some(5_000_000),
+            ..Sample::new("video/x-matroska", 640, 360)
+        },
+    )
+    .expect("made");
+    assert!(made.len() > 12 << 20, "{} bytes", made.len());
+    for moov_first in [true, false] {
+        let name = if moov_first { "first" } else { "last" };
+        let file = sample::plain_mp4(&made, moov_first).expect("written as MP4");
+        std::fs::write(folder.join(format!("{name}.mp4")), file).expect("written");
+        let (code, _, why) = run(
+            &folder,
+            &[
+                "convert",
+                &format!("{name}.mp4"),
+                &format!("{name}.ts"),
+                "--to",
+                "video/mp2t",
+            ],
+        );
+        assert_eq!(code, 0, "moov {name}: {why}");
+        let out = std::fs::read(folder.join(format!("{name}.ts"))).expect("made");
+        let tracks = sample::probe(&out).expect("read back");
+        let pictures = tracks
+            .iter()
+            .find(|track| track.medium == "picture")
+            .expect("a picture track");
+        assert_eq!(pictures.count, 750, "moov {name}");
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}

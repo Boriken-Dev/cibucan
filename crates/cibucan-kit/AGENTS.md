@@ -57,6 +57,8 @@ wakes the caller's signal when it passes.
 ## Slice
 
 `slice::open(file: impl Read + Seek, at_ms) -> Result<Slice<R>, SliceError>`; `Slice::begins_at_ms()` and `Read`.
+`slice::moov_last(&mut file) -> Result<bool, SliceError>`: an MP4 whose `moov` comes after its `mdat`, which a
+reader of a stream cannot place until its end, so it is read through `open` at 0.
 
 - Matroska (`slice::matroska`): the EBML header, the Segment with an unknown size, Info and Tracks, then everything
   from the cluster at or before `at_ms` (by the cues, preferring the picture track's; without cues by a search on the

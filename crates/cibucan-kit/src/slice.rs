@@ -145,6 +145,21 @@ pub fn open<R: Read + Seek>(mut file: R, at_ms: u64) -> Result<Slice<R>, SliceEr
     matroska(file, at_ms)
 }
 
+/// Whether `file` is an MP4 whose `moov` comes after its media (`mdat`): read as a stream, nothing in it can be
+/// placed until its end, so it is read through [`open`] at 0. The file is left at its beginning.
+///
+/// # Errors
+///
+/// [`SliceError::Io`], or [`SliceError::NotMp4`] for boxes that do not hold together.
+pub fn moov_last<R: Read + Seek>(file: &mut R) -> Result<bool, SliceError> {
+    let mut head = [0u8; 12];
+    file.seek(SeekFrom::Start(0))?;
+    let got = read_up_to(file, &mut head)?;
+    let last = mp4::looks_like(&head[..got]) && mp4::moov_after_media(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(last)
+}
+
 /// Opens an MP4 `file` as a fragmented MP4 from the last sync picture at or before `at_ms`.
 ///
 /// # Errors

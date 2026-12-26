@@ -680,6 +680,19 @@ fn written_dts(track: &Track, sample: &Sample) -> u64 {
     sample.dts.saturating_add(track.delay)
 }
 
+/// Whether the first `mdat` of `file` comes before its `moov`, or it has none.
+pub(super) fn moov_after_media<R: Read + Seek>(file: &mut R) -> Result<bool, SliceError> {
+    let length = file.seek(SeekFrom::End(0))?;
+    let tops = walk(file, length)?;
+    let moov = tops.iter().position(|top| &top.kind == b"moov");
+    let mdat = tops.iter().position(|top| &top.kind == b"mdat");
+    Ok(match (moov, mdat) {
+        (Some(moov), Some(mdat)) => mdat < moov,
+        (None, _) => true,
+        (Some(_), None) => false,
+    })
+}
+
 /// Opens a plain or fragmented MP4 `file` as a fragmented one from `at_ms`.
 pub(super) fn open<R: Read + Seek>(
     mut file: R,

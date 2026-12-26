@@ -353,7 +353,21 @@ pub fn convert(asked: &Asked) -> Result<(), Failure> {
     })?;
     let length = file.metadata().map_or(0, |meta| meta.len());
     let input: Box<dyn Read + Send> = match &asked.from {
-        None => Box::new(file),
+        // An MP4 whose `moov` comes last cannot be read as a stream: it is read as one from its beginning.
+        None => {
+            let mut file = file;
+            let last = cibucan_kit::slice::moov_last(&mut file).map_err(|why| {
+                Failure::new(Failure::ASKED, format!("{}: {why}", asked.input.display()))
+            })?;
+            if last {
+                let slice = cibucan_kit::slice::open(file, 0).map_err(|why| {
+                    Failure::new(Failure::ASKED, format!("{}: {why}", asked.input.display()))
+                })?;
+                Box::new(slice)
+            } else {
+                Box::new(file)
+            }
+        }
         Some(time) => {
             let at_ms = millis_of(time).ok_or_else(|| {
                 Failure::new(
