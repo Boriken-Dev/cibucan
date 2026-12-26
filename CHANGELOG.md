@@ -64,6 +64,10 @@ All notable changes to this project are documented here. The format is based on
   bit rate held while an encoder runs, a key frame asked, a decoder that lost its place asking for one, `give_held`
   in decode and encode, packets' framing and colour; a D3D11 device multithread protected, its pictures naming the
   adapter's LUID, readers, how many may be held and the part shown.
+- `cibucan-mf`: a decoder engine on Windows' Media Foundation (`MfStep`): H.264, HEVC and AV1 through the graphics
+  driver, to memory or to a `d3d11` surface, or on the processor, each an edge of its own; NV12 and P010, colour and
+  shape as the stream states them, a change told at its picture, a key frame asked after damage. The example
+  `mf-decode-speed` measures it.
 
 ### Changed
 
