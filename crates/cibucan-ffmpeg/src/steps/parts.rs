@@ -1083,6 +1083,8 @@ const KEPT: usize = 600;
 /// can begin at, dropping what was already given.
 pub(crate) struct Decode {
     device: Option<(Arc<raw::Device>, String)>,
+    /// Decoders of the system's tried first, quietly, by name; FFmpeg's own after.
+    system: Vec<String>,
     packets: Option<PacketDescription>,
     time_base: Rational,
     decoder: Option<Decoder>,
@@ -1124,6 +1126,7 @@ impl Decode {
     pub(crate) fn new(device: Option<(Arc<raw::Device>, String)>) -> Decode {
         Decode {
             device,
+            system: Vec::new(),
             packets: None,
             time_base: Rational(1, 1),
             decoder: None,
@@ -1150,6 +1153,15 @@ impl Decode {
             gap_next: false,
             timing: Timing::new("decode"),
             copying: Timing::new("copy"),
+        }
+    }
+
+    /// A decoder in memory that tries the system's decoders of `names` first, quietly, for the codec they decode.
+    #[cfg_attr(not(test), expect(dead_code, reason = "a conversion's pipeline uses it next"))]
+    pub(crate) fn trying_system(names: &[&str]) -> Decode {
+        Decode {
+            system: names.iter().map(ToString::to_string).collect(),
+            ..Decode::new(None)
         }
     }
 
@@ -1185,6 +1197,23 @@ impl Decode {
             setup,
         )
         .map_err(|why| failed("a decoder's setup", why))?;
+        if !on_device && picture {
+            for name in &self.system {
+                let Some(found) = decoder::find_by_name(name).filter(|found| found.id() == id)
+                else {
+                    continue;
+                };
+                let Ok(context) = codec::Context::from_parameters(parameters.clone()) else {
+                    continue;
+                };
+                let mut made = context.decoder();
+                made.set_packet_time_base(self.time_base);
+                if let Some(opened) = quietly(|| made.open_as(found).ok()?.video().ok()) {
+                    self.decoder = Some(Decoder::Picture(opened));
+                    return Ok(());
+                }
+            }
+        }
         let mut context =
             codec::Context::from_parameters(parameters).map_err(|why| failed("a decoder", why))?;
         context.set_threading(ffmpeg::threading::Config {
@@ -2264,6 +2293,22 @@ pub(crate) struct Asked {
     /// Whether the rate pictures come at is read from the times of the first of them before the encoder opens: an
     /// input read from its middle may state how many fields there are, or how its clock ticks.
     pub rate_from_times: bool,
+    /// The speed-for-size preset of the encoders that have one (`veryfast` when not said).
+    pub preset: Option<String>,
+    /// Each picture coded as soon as it comes, none held back to look ahead (`zerolatency`), where the encoder says.
+    pub low_latency: bool,
+}
+
+/// Runs `tried` with the libraries saying nothing: a codec of the system's that is not there, or does not open,
+/// says so loudly, and that is no error of the run's when another is tried after it.
+pub(crate) fn quietly<T>(tried: impl FnOnce() -> T) -> T {
+    let was = ffmpeg::log::get_level();
+    ffmpeg::log::set_level(ffmpeg::log::Level::Quiet);
+    let found = tried();
+    if let Ok(was) = was {
+        ffmpeg::log::set_level(was);
+    }
+    found
 }
 
 /// How many seconds an encoder may go before it codes a picture by itself unasked, where a rule says which are:
@@ -2311,9 +2356,12 @@ impl Counts {
     }
 }
 
-/// Encode with one of the libraries' encoders, by its name.
+/// Encode with one of the libraries' encoders, by its name: the first of those it is given that opens, each but the
+/// last tried quietly (the system's own before FFmpeg's).
 pub(crate) struct Encode {
     name: String,
+    /// The encoders tried in turn when it opens; the one that opened, once one did.
+    names: Vec<String>,
     picture: bool,
     asked: Asked,
     input: Option<Map>,
@@ -2390,9 +2438,15 @@ fn parameter_sets(packet: &[u8], hevc: bool) -> Vec<u8> {
 
 impl Encode {
     pub(crate) fn new(name: &str, picture: bool, asked: Asked) -> Encode {
+        Encode::trying(&[name], picture, asked)
+    }
+
+    /// An encoder of the first of `names` that opens, the others tried before it quietly.
+    pub(crate) fn trying(names: &[&str], picture: bool, asked: Asked) -> Encode {
         let marks = asked.keyframes.map(Marks::new);
         Encode {
-            name: name.to_string(),
+            name: names.last().map(ToString::to_string).unwrap_or_default(),
+            names: names.iter().map(ToString::to_string).collect(),
             picture,
             asked,
             input: None,
@@ -2421,7 +2475,35 @@ impl Encode {
         }
     }
 
+    /// Opens the first of its encoders that opens for pictures like `frame`; the last says why none did.
     fn open_picture(&mut self, frame: &frame::Video) -> Result<(), ProviderError> {
+        let names = self.names.clone();
+        let mut why = cibucan::error::unsupported("no encoder was named");
+        for (at, name) in names.iter().enumerate() {
+            let last = at + 1 == names.len();
+            if !last && encoder::find_by_name(name).is_none() {
+                continue;
+            }
+            self.name.clone_from(name);
+            self.convert = None;
+            let opened = if last {
+                self.open_picture_as(frame)
+            } else {
+                quietly(|| self.open_picture_as(frame))
+            };
+            match opened {
+                Ok(()) => {
+                    // Opened anew later, it is this one.
+                    self.names = alloc::vec![name.clone()];
+                    return Ok(());
+                }
+                Err(error) => why = error,
+            }
+        }
+        Err(why)
+    }
+
+    fn open_picture_as(&mut self, frame: &frame::Video) -> Result<(), ProviderError> {
         let codec = encoder::find_by_name(&self.name).ok_or_else(|| {
             cibucan::error::unsupported(&format!("no encoder `{}` here", self.name))
         })?;
@@ -2442,8 +2524,9 @@ impl Encode {
             .ok()
             .and_then(|video| video.formats().map(Iterator::collect))
             .unwrap_or_default();
-        // The system's encoders name planar formats they do not take from memory: NV12 is what they do.
-        let system = self.name.ends_with("_mf");
+        // The system's encoders name planar formats they do not take from memory: NV12 is what they do. Android's
+        // takes the two colours in one plane, as a device's memory has them.
+        let system = self.name.ends_with("_mf") || self.name.ends_with("_mediacodec");
         let format = if on_device {
             raw::encode_from_surfaces(&mut made, frame);
             frame.format()
@@ -2539,8 +2622,24 @@ impl Encode {
             // elsewhere, need not see the change at the same one.
             options.set("sc_threshold", "0");
         }
+        let preset = self.asked.preset.as_deref().unwrap_or("veryfast");
         match self.name.as_str() {
-            "libx264" | "libx265" => options.set("preset", "veryfast"),
+            "libx264" => {
+                options.set("preset", preset);
+                if self.asked.low_latency {
+                    options.set("tune", "zerolatency");
+                }
+            }
+            "libx265" => {
+                options.set("preset", preset);
+                if self.asked.low_latency {
+                    options.set("tune", "zerolatency");
+                }
+                // A picture marked as one a decoder can begin at is made one it can begin at from nothing; and
+                // it says what it did on standard error unless told not to.
+                options.set("forced-idr", "1");
+                options.set("x265-params", "log-level=error");
+            }
             "libsvtav1" => options.set("preset", "10"),
             "libopenh264" => options.set("allow_skip_frames", "0"),
             "h264_mf" | "hevc_mf" | "av1_mf" => {
@@ -2548,7 +2647,24 @@ impl Encode {
                 // pictures to keep it, giving packets of nothing.
                 options.set("rate_control", "pc_vbr");
                 options.set("hw_encoding", "1");
+                if self.name == "h264_mf" {
+                    // Windows' makes the plainest H.264 there is unless asked for the high profile, by its number.
+                    options.set("profile", "100");
+                }
             }
+            // The system's and vendors' own: each picture as soon as it comes, none held back to look ahead, and
+            // a picture marked as one to begin at made one.
+            name if name.ends_with("_nvenc") => {
+                options.set("preset", "p3");
+                options.set("tune", "ll");
+                options.set("forced-idr", "1");
+            }
+            name if name.ends_with("_videotoolbox") => {
+                options.set("realtime", "1");
+                options.set("allow_sw", "1");
+            }
+            // Through the NDK: a host has no Java machine to ask.
+            name if name.ends_with("_mediacodec") => options.set("ndk_codec", "1"),
             _ => {}
         }
         let opened = made

@@ -14,7 +14,7 @@ use cibucan_media::forms::{
 };
 
 use super::colour::Colour;
-use super::parts::{Asked, Encode, Part, Split};
+use super::parts::{Asked, Decode, Encode, Part, Split};
 use super::sample::{self, Sample};
 use super::{Library, Pipeline};
 use crate::arguments::Keyframes;
@@ -532,6 +532,8 @@ fn asked(b_frames: u32, global_header: bool) -> Asked {
         colour: Colour::default(),
         keyframes: None,
         rate_from_times: false,
+        preset: None,
+        low_latency: false,
     }
 }
 
@@ -1225,5 +1227,33 @@ fn an_encoder_reads_the_rate_from_the_first_pictures_times_when_the_one_stated_i
         };
         assert_eq!(rate_of(true), Some(25_000));
         assert_eq!(rate_of(false), Some(90_000_000));
+    });
+}
+
+#[test]
+fn the_systems_encoders_and_decoders_are_tried_first_and_ffmpegs_after_quietly() {
+    cibucan::testing::within(600, || {
+        // AMF's needs AMD's driver, which this build names whether or not the machine has it; one that is not in
+        // the build is passed over.
+        let mut encode = Encode::trying(
+            &["h264_nosuch", "h264_amf", "mpeg2video"],
+            true,
+            asked(0, false),
+        );
+        let (packets, described) =
+            super::run_part(&mut encode, &super::test_description(64, 48), pictures(10))
+                .expect("encoded");
+        let described = described
+            .and_then(|map| PacketDescription::of(&map))
+            .expect("described");
+        if described.codec == "h264" {
+            eprintln!("this machine's AMF encoder opened: nothing was left to try");
+            return;
+        }
+        assert_eq!(described.codec, "mpeg2video");
+        let mut decode = Decode::trying_system(&["mpeg2_qsv", "mpeg2_cuvid", "mpeg2_mediacodec"]);
+        let (pictures, _) =
+            super::run_part(&mut decode, &described.to_map(), packets).expect("decoded");
+        assert_eq!(pictures.len(), 10);
     });
 }
