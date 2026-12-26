@@ -87,6 +87,9 @@ All notable changes to this project are documented here. The format is based on
   `segment::segments_at` lists the segments of an item whose pictures are handed on, and `Cutter::cutting_at` cuts
   there. `slice::open` begins a Matroska file at the picture a cue names, inside a cluster too.
 - `cibucan-ffmpeg`: `steps::sample::cued_matroska` writes a stream again as a Matroska file with cues.
+- `cibucan-media`: `edges::abilities_of` reads an engine's abilities back from its edges and `edges::open_of` opens a
+  planned way, for a host that loaded the engine as a plugin; an open's options `to` and `device` say the codecs and
+  the device, which an edge alone could not.
 - `cibucan`: `testing::Folder`, a test's own temporary folder, removed when the test ends.
 
 ### Changed

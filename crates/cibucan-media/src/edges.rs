@@ -5,6 +5,10 @@
 //! each limit it holds on the properties that limit measures, at most. A host's [`Spec`] is rebuilt from what the
 //! core opens it with: the input's description, the limits asked of the output, and the picture-and-sound settings,
 //! which travel in the open's options under [`STREAM`].
+//!
+//! A host that loaded an engine as a plugin has its edges and no [`Abilities`]: [`abilities_of`] reads them back, for
+//! [`plan`](crate::plan::plan), and [`open_of`] is how the [`Spec`] of a way it chose is opened, with the one codec it
+//! wants of each track ([`TO`]) and the device ([`DEVICE`]).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -19,10 +23,15 @@ use cibucan::{BYTES, Described};
 use crate::formats::Format;
 use crate::forms::bytes;
 use crate::limits::{self, Limits};
-use crate::models::{Abilities, Ability, Media, Spec, StreamSpec};
+use crate::models::{Abilities, Ability, Cost, Media, Spec, StreamSpec};
 
 /// The key of an open's options that carries a [`StreamSpec`].
 pub const STREAM: &str = "stream";
+/// The key of an open's options that says the format to make, of those the edge's `format` covers: which codec of
+/// those it writes each track is to have. Not said, the edge's own.
+pub const TO: &str = "to";
+/// The key of an open's options that names the device ([`Spec::device`]).
+pub const DEVICE: &str = "device";
 
 /// The name of the edge of ability `at`.
 pub fn edge_name(at: usize) -> String {
@@ -174,14 +183,34 @@ pub fn spec_of(open: &Open, abilities: &Abilities) -> Result<Spec, String> {
         ),
         None => None,
     };
+    let said = |key: &str| match open.options.get(key) {
+        Some(value) => <&str>::try_from(value)
+            .map(|text| Some(text.to_string()))
+            .map_err(|_| format!("the option `{key}` is not text")),
+        None => Ok(None),
+    };
+    let to = match said(TO)? {
+        Some(to) => {
+            let covered = Format::parse(&ability.to)
+                .is_ok_and(|made| Format::parse(&to).is_ok_and(|to| made.covers(&to)));
+            if !covered {
+                return Err(format!("`{name}` does not make `{to}`"));
+            }
+            to
+        }
+        None => ability.to.clone(),
+    };
+    let device = said(DEVICE)?;
     let mut options = open.options.clone();
-    options.remove(STREAM);
+    for key in [STREAM, TO, DEVICE] {
+        options.remove(key);
+    }
     Ok(Spec {
         from,
-        to: ability.to.clone(),
+        to,
         limits,
         range: None,
-        device: None,
+        device,
         options,
         stream,
     })
@@ -194,4 +223,111 @@ pub fn options_of(stream: &StreamSpec) -> Map {
         options.set(STREAM, value);
     }
     options
+}
+
+/// What opens ability `at` of an engine for `spec`: [`spec_of`] on the other side gives `spec` back, its range aside,
+/// which no edge takes.
+pub fn open_of(at: usize, spec: &Spec) -> Open {
+    let mut options = spec.options.clone();
+    if let Some(stream) = &spec.stream {
+        for entry in options_of(stream).iter() {
+            options.set(entry.key(), entry.value().clone());
+        }
+    }
+    options.set(TO, spec.to.as_str());
+    if let Some(device) = &spec.device {
+        options.set(DEVICE, device.as_str());
+    }
+    Open {
+        edges: alloc::vec![edge_name(at)],
+        inputs: alloc::vec![described(&Media {
+            format: spec.from.clone(),
+            properties: Limits::new(),
+        })],
+        holds: alloc::vec![core_limits(&spec.limits)],
+        from: None,
+        options,
+    }
+}
+
+/// The abilities `edges` were made from, each at its own place, as far as edges say them: not the devices, nor the
+/// codecs an input may have. An edge that is no ability's is left out, and a place with no edge holds an ability that
+/// takes nothing.
+pub fn abilities_of(edges: &Edges) -> Abilities {
+    let mut abilities: Vec<Ability> = Vec::new();
+    for edge in &edges.edges {
+        let Some(at) = edge
+            .name
+            .strip_prefix("ability")
+            .and_then(|at| at.parse::<u16>().ok())
+            .map(usize::from)
+        else {
+            continue;
+        };
+        let Some(ability) = ability_of(edge) else {
+            continue;
+        };
+        if abilities.len() <= at {
+            abilities.resize_with(at + 1, Ability::default);
+        }
+        abilities[at] = ability;
+    }
+    Abilities {
+        engine: edges.step.clone(),
+        abilities,
+        failed: Vec::new(),
+        why: edges.why.clone(),
+    }
+}
+
+/// What one edge says of the ability it is.
+fn ability_of(edge: &Edge) -> Option<Ability> {
+    let ([takes], [gives]) = (&edge.takes[..], &edge.gives[..]) else {
+        return None;
+    };
+    let from = takes.accepts.iter().find_map(|limit| {
+        let first = <&[cibucan::guatiao::Value]>::try_from(&limit.value)
+            .ok()
+            .and_then(|list| list.first())
+            .unwrap_or(&limit.value);
+        let text = <&str>::try_from(first).ok()?;
+        match limit.property.as_str() {
+            bytes::TOP => Some(format!("{text}/*")),
+            cibucan::model::bytes::TYPE => Some(text.to_string()),
+            _ => None,
+        }
+    })?;
+    let to = gives
+        .sets
+        .get(bytes::FORMAT)
+        .and_then(|value| <&str>::try_from(value).ok())?;
+    let obeyed = |property: &String| gives.obeys.iter().any(|obeys| obeys.property == *property);
+    let mut limits: Vec<String> = limits::WELL_KNOWN
+        .iter()
+        .filter(|name| properties_of(name).iter().all(&obeyed))
+        .map(ToString::to_string)
+        .collect();
+    for obeys in &gives.obeys {
+        if !limits
+            .iter()
+            .any(|name| properties_of(name).contains(&obeys.property))
+        {
+            limits.push(format!("max_{}", obeys.property));
+        }
+    }
+    Some(Ability {
+        from,
+        to: to.to_string(),
+        limits,
+        options: None,
+        seek: edge.seek.clone(),
+        streaming: edge.streams,
+        lossless: !edge.lossy,
+        devices: Vec::new(),
+        cost: Cost {
+            cpu: edge.cost.per_unit,
+            latency_ms: edge.cost.latency_ms,
+            ..Cost::default()
+        },
+    })
 }

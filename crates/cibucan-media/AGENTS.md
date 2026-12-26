@@ -160,7 +160,12 @@ core's mock device proves that, and showing, from other threads.
 `edges::edges_of(&Abilities, needs)` gives one core `Edge` per ability (`ability{at}`): it takes `bytes` whose `type`
 is one of the ability's (or whose `top` is the pattern's), gives `bytes` of the target format, keeps input 0's
 description and obeys the ability's limits as `at_most`. `spec_of(&Open, &Abilities)` turns an opened edge back into a
-`Spec`; the stream's settings travel in `options["stream"]` (`options_of`).
+`Spec`; the stream's settings travel in `options["stream"]` (`options_of`), the format to make, of those the edge's
+covers, in `options["to"]`, and the device in `options["device"]`.
+
+A host that loaded an engine as a plugin has edges only: `abilities_of(&Edges) -> Abilities` reads them back at their
+own places (not the devices, nor the codecs an input may have), for `plan`; `open_of(ability, &Spec) -> Open` opens the
+way it chose.
 
 ## Planner
 
