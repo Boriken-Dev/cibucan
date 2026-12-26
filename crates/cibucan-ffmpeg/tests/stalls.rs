@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+mod support;
+
 use alloc::sync::Arc;
 use core::time::Duration;
 use std::path::PathBuf;
@@ -23,8 +25,7 @@ use cibucan_ffmpeg::steps::{DEVICES, Library, WorkerFlow};
 fn standin(name: &str, config: &str) -> (Folder, PathBuf) {
     let directory = Folder::new(&format!("stalls-{name}"));
     let program = directory.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(env!("CARGO_BIN_EXE_cibucan-ffmpeg-standin"), &program)
-        .expect("the stand-in copied");
+    support::place(env!("CARGO_BIN_EXE_cibucan-ffmpeg-standin"), &program);
     std::fs::write(directory.join("standin.cfg"), config).expect("its configuration");
     (directory, program)
 }

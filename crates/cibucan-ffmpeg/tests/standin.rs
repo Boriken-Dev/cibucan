@@ -2,6 +2,8 @@
 //! conversion that goes on on the processor when its device fails, bounds per device, and nothing of an item's text
 //! on a command line.
 
+mod support;
+
 use core::time::Duration;
 use std::path::PathBuf;
 
@@ -16,21 +18,9 @@ use cibucan_media::{ByteConverter, Spec, StreamSpec};
 fn standin(name: &str, config: &str) -> (Folder, PathBuf) {
     let directory = Folder::new(&format!("standin-{name}"));
     let program = directory.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
-    place(env!("CARGO_BIN_EXE_cibucan-ffmpeg-standin"), &program);
+    support::place(env!("CARGO_BIN_EXE_cibucan-ffmpeg-standin"), &program);
     std::fs::write(directory.join("standin.cfg"), config).expect("its configuration");
     (directory, program)
-}
-
-/// The stand-in put at `program`: a link where there are links, since a program copied while another thread starts a
-/// process can be held open by that process and refused when run.
-#[cfg(unix)]
-fn place(standin: &str, program: &std::path::Path) {
-    std::os::unix::fs::symlink(standin, program).expect("the stand-in linked");
-}
-
-#[cfg(not(unix))]
-fn place(standin: &str, program: &std::path::Path) {
-    std::fs::copy(standin, program).expect("the stand-in copied");
 }
 
 /// The command lines the stand-in was run with, each as its words.

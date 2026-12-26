@@ -4,6 +4,8 @@
 
 #![cfg(feature = "library")]
 
+mod support;
+
 use core::time::Duration;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -21,10 +23,7 @@ fn worker(name: &str, config: &str) -> (Folder, PathBuf) {
     let directory = Folder::new(&format!("devices-{name}"));
     let program = directory.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
     let standin = env!("CARGO_BIN_EXE_cibucan-ffmpeg-standin");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(standin, &program).expect("the stand-in linked");
-    #[cfg(not(unix))]
-    std::fs::copy(standin, &program).expect("the stand-in copied");
+    support::place(standin, &program);
     std::fs::write(directory.join("standin.cfg"), config).expect("its configuration");
     (directory, program)
 }
