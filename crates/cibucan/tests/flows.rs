@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use cibucan::guatiao::library::Kind;
 use cibucan::guatiao::library::kind::{kind_document, undescribed_kinds};
 use cibucan::guatiao::{Alloc, Map, Schema, Value};
-use cibucan::{KINDS, Run, Signal, Step, Target};
+use cibucan::{KINDS, Listing, Outlet, Run, Signal, Step, Target};
 use guatiao_serde::Presentation;
 use guatiao_serde::text::json;
 
@@ -135,6 +135,8 @@ fn every_kind_has_the_table_built_steps_were_built_against() {
         table::<dyn Run>(),
         table::<dyn Signal>(),
         table::<dyn Target>(),
+        table::<dyn Outlet>(),
+        table::<dyn Listing>(),
     ];
     assert_eq!(
         tables, PINNED,
@@ -142,11 +144,13 @@ fn every_kind_has_the_table_built_steps_were_built_against() {
     );
 }
 
-const PINNED: [(&str, bool, u32); 4] = [
+const PINNED: [(&str, bool, u32); 6] = [
     ("cibucan_converter", false, 2_246_187_106),
     ("cibucan_run", true, 2_210_935_257),
     ("cibucan_signal", true, 285_977_336),
     ("cibucan_target", true, 1_993_324_860),
+    ("cibucan_outlet", false, 3_837_283_314),
+    ("cibucan_listing", true, 2_561_230_587),
 ];
 
 fn required<T: Schema>() -> Vec<String> {
@@ -168,6 +172,7 @@ fn required<T: Schema>() -> Vec<String> {
 #[test]
 fn every_model_requires_the_keys_built_steps_send() {
     use cibucan::model::*;
+    use cibucan::outlet::{Asked, Item, Making, OutletInfo, Part, Piece, Pieces, Rendition, Track};
     use cibucan::plan::{Plan, Request, Source, Stage, Want};
     let found = vec![
         ("Described", required::<Described>()),
@@ -187,6 +192,15 @@ fn every_model_requires_the_keys_built_steps_send() {
         ("Source", required::<Source>()),
         ("Stage", required::<Stage>()),
         ("Plan", required::<Plan>()),
+        ("OutletInfo", required::<OutletInfo>()),
+        ("Asked", required::<Asked>()),
+        ("Item", required::<Item>()),
+        ("Rendition", required::<Rendition>()),
+        ("Track", required::<Track>()),
+        ("Pieces", required::<Pieces>()),
+        ("Piece", required::<Piece>()),
+        ("Making", required::<Making>()),
+        ("Part", required::<Part>()),
     ];
     let keys = |list: &[&str]| {
         list.iter()
@@ -211,6 +225,18 @@ fn every_model_requires_the_keys_built_steps_send() {
         ("Source", keys(&["at"])),
         ("Stage", keys(&["edges", "inputs", "step"])),
         ("Plan", keys(&["cost", "outputs", "stages"])),
+        (
+            "OutletInfo",
+            keys(&["entry", "format", "id", "takes", "title"]),
+        ),
+        ("Asked", keys(&["name"])),
+        ("Item", keys(&["renditions"])),
+        ("Rendition", keys(&["format", "id"])),
+        ("Track", keys(&["kind"])),
+        ("Pieces", keys(&["pieces"])),
+        ("Piece", keys(&["length_ms", "number", "start_ms"])),
+        ("Making", keys(&["number", "start_ms"])),
+        ("Part", keys(&["length_ms"])),
     ];
     assert_eq!(
         found, pinned,
@@ -241,7 +267,14 @@ fn the_committed_description_is_what_this_build_describes() {
         committed == fresh,
         "regenerate: CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --features testing --test flows"
     );
-    let names = ["cibucan_converter", "cibucan_run", "cibucan_signal"];
+    let names = [
+        "cibucan_converter",
+        "cibucan_run",
+        "cibucan_signal",
+        "cibucan_target",
+        "cibucan_outlet",
+        "cibucan_listing",
+    ];
     assert_eq!(
         undescribed_kinds(&kind_document(KINDS), names).expect("a document"),
         Vec::<&str>::new()

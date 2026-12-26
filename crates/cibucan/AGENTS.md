@@ -74,6 +74,43 @@ a timer. `testing::suite` checks every rule below on any step in one call.
 - **A device of the application's**: a `Target` may also name the device a run makes its surfaces on. A step that takes
   none, or none of that kind, answers unsupported.
 
+## Outlets (`outlet`)
+
+An item handed out in pieces that are each asked for by name. An outlet translates names; the host lists, makes and sends
+the pieces.
+
+```rust
+#[guatiao::kind(name = "cibucan_outlet")]
+pub trait Outlet: Send + Sync {
+    fn describe(&self) -> Result<OutletInfo, ProviderError>;
+    fn answer(&self, listing: Object<dyn Listing>, asked: Asked) -> Result<Answer, ProviderError>;
+}
+
+#[guatiao::kind(object, name = "cibucan_listing")]      // the host's, lent for one answer
+pub trait Listing: Send {
+    fn item(&mut self) -> Result<Item, ProviderError>;
+    fn pieces(&mut self, rendition: &str) -> Result<Pieces, ProviderError>;
+}
+
+pub enum Answer {                                       // as a map: tag `answer`
+    Text { format, body, keep_ms },                     // a list the outlet wrote; keep_ms 0: ask each time
+    Start { rendition },                                // what every piece of the rendition needs first
+    Piece { rendition, piece, part: Option<u32> },      // the host sends it, making it first if it must
+    Later { rendition, piece, part: Option<u32> },      // ask the same again once that is made or can no longer be
+    Missing,
+}
+```
+
+- An outlet keeps nothing between two calls: any copy of it, on any machine, answers the same for the same listing.
+- Busy, refused and failed are the host's to say. An item the outlet cannot hand out is unsupported.
+- `OutletInfo { id, title, format, entry, takes, live, whole, options }`; `Asked { name, query, options }`.
+- `Item { renditions, live, length_ms, query, now_unix_ms, clock }`; `Rendition { id, format, facts: Map, tracks:
+  Vec<Track>, beside, query }`; `Track { kind, facts: Map }`. The names of facts and kinds of tracks belong to whoever
+  defines the format; a host passes them on unread.
+- `Pieces { pieces, making: Option<Making>, ended, even_ms, part_ms, zero_unix_ms }`; `Piece { number, start_ms,
+  length_ms, jumped, parts }`; `Making { number, start_ms, parts, full }`; `Part { length_ms, begins }`.
+- An item that is whole lists every piece, made or not. Renditions need not be cut at the same places.
+
 ## Models (setup only, never per unit)
 
 - `Described { form, description: Map }`, `new(form)`, `with(property, value)`, `property(name)`.
