@@ -9,9 +9,11 @@ publish.workspace = true
 readme = "README.md"
 exclude = [".*", "*.local.*"]
 
+# Not documented: its page would take the place of the core library's, which has the same name.
 [[bin]]
 name = "cibucan"
 path = "src/main.rs"
+doc = false
 
 [features]
 default = []
