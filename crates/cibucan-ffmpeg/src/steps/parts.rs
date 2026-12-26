@@ -28,7 +28,7 @@ use ffmpeg::{
 use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
-use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, rate_of};
+use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, rate_of};
 use crate::arguments::Keyframes;
 use crate::raw;
 
@@ -2297,7 +2297,27 @@ pub(crate) struct Asked {
     pub preset: Option<String>,
     /// Each picture coded as soon as it comes, none held back to look ahead (`zerolatency`), where the encoder says.
     pub low_latency: bool,
+    /// Asked for no bit rate, an encoder that codes to a quality does (x264, x265, SVT-AV1, rav1e, libaom); the
+    /// others are given one for the size and rate of their pictures, as every encoder is without this.
+    pub to_quality: bool,
 }
+
+/// Whether an encoder codes to a quality of its own when no bit rate is asked.
+fn has_quality(name: &str) -> bool {
+    matches!(
+        name,
+        "libx264" | "libx265" | "libsvtav1" | "librav1e" | "libaom-av1"
+    )
+}
+
+/// How long an encoder may say it has no room for a picture, while what it made is taken from it, before that is
+/// the run's end.
+const FULL_FOR: core::time::Duration = core::time::Duration::from_secs(5);
+/// How long is waited between two tries at an encoder with no room: the libraries say when there is some no other
+/// way than by taking the picture.
+const FULL_TRY: core::time::Duration = core::time::Duration::from_millis(2);
+/// How far back a picture's time may be, in seconds, to be one out of order: a clock's jump is further.
+const LATE_SECONDS: i64 = 1;
 
 /// Runs `tried` with the libraries saying nothing: a codec of the system's that is not there, or does not open,
 /// says so loudly, and that is no error of the run's when another is tried after it.
@@ -2369,6 +2389,8 @@ pub(crate) struct Encode {
     /// Pictures in a format the encoder does not take, or sound in blocks it does not take, go through this first.
     convert: Option<filter::Graph>,
     converted_picture: frame::Video,
+    /// The converted picture waits for the encoder to have room.
+    converted_waits: bool,
     converted_sound: frame::Audio,
     packet: Packet,
     out: VecDeque<Unit>,
@@ -2387,6 +2409,8 @@ pub(crate) struct Encode {
     /// and the rate they said, in thousandths a second.
     first: Vec<(frame::Video, bool)>,
     rate_seen: Option<u32>,
+    /// The time of the last picture given, in nanoseconds.
+    last_ns: Option<i64>,
     /// The bit rate the encoder is opened anew with at the next picture: held while it runs.
     bit_rate_next: Option<u64>,
     /// Units given, units made, the changes of description told and the one to tell when the units before it
@@ -2453,6 +2477,7 @@ impl Encode {
             encoder: None,
             convert: None,
             converted_picture: frame::Video::empty(),
+            converted_waits: false,
             converted_sound: frame::Audio::empty(),
             packet: Packet::empty(),
             out: VecDeque::with_capacity(ROOM),
@@ -2465,6 +2490,7 @@ impl Encode {
             marks,
             first: Vec::new(),
             rate_seen: None,
+            last_ns: None,
             bit_rate_next: None,
             taken: 0,
             counts: Counts::default(),
@@ -2586,10 +2612,16 @@ impl Encode {
                 .unwrap_or(60)
                 .max(1),
         );
-        let bit_rate = self.asked.bit_rate.unwrap_or_else(|| {
-            u64::from(frame.width()) * u64::from(frame.height()) * u64::from(rate) / 1000 / 10
+        let bit_rate = self.asked.bit_rate.or_else(|| {
+            (!(self.asked.to_quality && has_quality(&self.name))).then(|| {
+                let (width, height) = (frame.width(), frame.height());
+                let kbps = bitrate_for(codec.id().name(), width, height, f64::from(rate) / 1000.0);
+                u64::from(kbps) * 1000
+            })
         });
-        made.set_bit_rate(usize::try_from(bit_rate).unwrap_or(usize::MAX));
+        if let Some(bit_rate) = bit_rate {
+            made.set_bit_rate(usize::try_from(bit_rate).unwrap_or(usize::MAX));
+        }
         let mut flags = codec::flag::Flags::empty();
         if self.asked.global_header {
             flags |= codec::flag::Flags::GLOBAL_HEADER;
@@ -2614,10 +2646,19 @@ impl Encode {
         let mut options = Dictionary::new();
         // As many threads as the encoder makes good use of, as the `ffmpeg` program asks.
         options.set("threads", "auto");
-        if matches!(
-            self.asked.keyframes,
-            Some(Keyframes::Clock { .. } | Keyframes::Found { .. })
-        ) {
+        if let Some(asked) = self.asked.bit_rate
+            && self.name != "libsvtav1"
+        {
+            // A rate asked for is a peak, over a buffer of two seconds of it. SVT-AV1 takes a peak that is its
+            // rate for a constant rate, which it makes only of pictures in order, and does not open.
+            options.set("maxrate", &asked.to_string());
+            options.set("bufsize", &asked.saturating_mul(2).to_string());
+        }
+        if self
+            .asked
+            .keyframes
+            .is_some_and(|rule| rule != Keyframes::Counted)
+        {
             // No picture coded by itself where the picture changes: another size of the same picture, made
             // elsewhere, need not see the change at the same one.
             options.set("sc_threshold", "0");
@@ -2681,7 +2722,7 @@ impl Encode {
             width: Some(frame.width()),
             height: Some(frame.height()),
             frame_rate: Some(rate),
-            bit_rate: Some(bit_rate),
+            bit_rate,
             alone: raw::intra_only(codec.id()).then_some(true),
             pixel_aspect: aspect.map(|(width, height)| PixelAspect { width, height }),
             rotation: picture.rotation,
@@ -2798,14 +2839,7 @@ impl Encode {
         }
         for (frame, key) in first {
             self.key_next = key;
-            if !self.send_picture(&frame)? {
-                self.drain()?;
-                if !self.send_picture(&frame)? {
-                    return Err(cibucan::error::internal(
-                        "the encoder took nothing after giving",
-                    ));
-                }
-            }
+            self.give_picture(&frame)?;
         }
         Ok(())
     }
@@ -2867,7 +2901,25 @@ impl Encode {
         Ok(())
     }
 
-    /// Sends what the conversion has, or `frame` itself, to the encoder. Answers whether it was taken.
+    /// Gives the encoder a picture. One of a device's or the system's may have no room until what it made is taken
+    /// from it, and for a while after: that is done, for as long as a picture may wait.
+    fn give_picture(&mut self, frame: &frame::Video) -> Result<(), ProviderError> {
+        let until = Instant::now() + FULL_FOR;
+        while !self.send_picture(frame)? {
+            self.drain_to(usize::MAX)?;
+            if Instant::now() >= until {
+                return Err(cibucan::error::internal(&format!(
+                    "the encoder `{}` had no room for a picture for {} s",
+                    self.name,
+                    FULL_FOR.as_secs()
+                )));
+            }
+            std::thread::sleep(FULL_TRY);
+        }
+        Ok(())
+    }
+
+    /// Sends `frame` to the encoder, converted first when it must be. Answers whether it was taken.
     fn send_picture(&mut self, frame: &frame::Video) -> Result<bool, ProviderError> {
         let key = core::mem::take(&mut self.key_next);
         let kind = if key {
@@ -2879,30 +2931,34 @@ impl Encode {
             return Err(cibucan::error::internal("no encoder"));
         };
         if let Some(graph) = self.convert.as_mut() {
-            let mut source = graph
-                .get("in")
-                .ok_or_else(|| cibucan::error::internal("no way in"))?;
-            self.converting
-                .time(|| source.source().add(frame))
-                .map_err(|why| failed("converting", why))?;
-            let mut sink = graph
-                .get("out")
-                .ok_or_else(|| cibucan::error::internal("no way out"))?;
-            while self
-                .converting
-                .time(|| sink.sink().frame(&mut self.converted_picture))
-                .is_ok()
-            {
-                self.converted_picture.set_kind(kind);
-                let sent = self
-                    .timing
-                    .time(|| encoder.send_frame(&self.converted_picture));
-                match sent {
-                    Ok(()) => {}
-                    Err(error) => return Err(failed("encoding", error)),
-                }
+            // A picture is converted once: one the encoder had no room for is given it again as it is.
+            if !core::mem::take(&mut self.converted_waits) {
+                let mut source = graph
+                    .get("in")
+                    .ok_or_else(|| cibucan::error::internal("no way in"))?;
+                self.converting
+                    .time(|| source.source().add(frame))
+                    .map_err(|why| failed("converting", why))?;
+                let mut sink = graph
+                    .get("out")
+                    .ok_or_else(|| cibucan::error::internal("no way out"))?;
+                self.converting
+                    .time(|| sink.sink().frame(&mut self.converted_picture))
+                    .map_err(|why| failed("converting", why))?;
             }
-            return Ok(true);
+            self.converted_picture.set_kind(kind);
+            return match self
+                .timing
+                .time(|| encoder.send_frame(&self.converted_picture))
+            {
+                Ok(()) => Ok(true),
+                Err(error) if again(&error) => {
+                    self.key_next |= key;
+                    self.converted_waits = true;
+                    Ok(false)
+                }
+                Err(error) => Err(failed("encoding", error)),
+            };
         }
         let sent = if key {
             let mut forced = frame.clone();
@@ -2958,7 +3014,12 @@ impl Encode {
     }
 
     fn drain(&mut self) -> Result<(), ProviderError> {
-        while self.out.len() < ROOM * 4 && !self.finished {
+        self.drain_to(ROOM * 4)
+    }
+
+    /// Takes what the encoder made until `room` units wait.
+    fn drain_to(&mut self, room: usize) -> Result<(), ProviderError> {
+        while self.out.len() < room && !self.finished {
             let received = match self.encoder.as_mut() {
                 Some(Encoder::Picture(encoder)) => self
                     .timing
@@ -3100,6 +3161,17 @@ impl Part for Encode {
             let (width, height) = shown(&picture);
             let mut frame = raw::picture_of(unit, format, width, height)
                 .ok_or_else(|| cibucan::error::bad_value("not a picture of this flow"))?;
+            // An encoder takes pictures in order, each after the last: one a little late has nowhere to go.
+            if let Some(at) = frame.pts() {
+                let now = at.rescale(self.time_base, NANOSECONDS);
+                if self
+                    .last_ns
+                    .is_some_and(|last| now <= last && last - now <= LATE_SECONDS * 1_000_000_000)
+                {
+                    return Ok(None);
+                }
+                self.last_ns = Some(now);
+            }
             // A rule marks which pictures are coded by themselves, by their time and whether the source's was.
             if let Some(marks) = self.marks.as_mut()
                 && let Some(at) = frame.pts()
@@ -3132,14 +3204,7 @@ impl Part for Encode {
             if self.encoder.is_none() {
                 self.open_picture(&frame)?;
             }
-            if !self.send_picture(&frame)? {
-                self.drain()?;
-                if !self.send_picture(&frame)? {
-                    return Err(cibucan::error::internal(
-                        "the encoder took nothing after giving",
-                    ));
-                }
-            }
+            self.give_picture(&frame)?;
         } else {
             let sound = read_sound(&input)
                 .ok_or_else(|| cibucan::error::bad_value("a sound encoder takes sound"))?;

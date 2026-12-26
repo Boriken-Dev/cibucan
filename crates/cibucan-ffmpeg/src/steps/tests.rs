@@ -534,6 +534,7 @@ fn asked(b_frames: u32, global_header: bool) -> Asked {
         rate_from_times: false,
         preset: None,
         low_latency: false,
+        to_quality: false,
     }
 }
 
@@ -1255,5 +1256,57 @@ fn the_systems_encoders_and_decoders_are_tried_first_and_ffmpegs_after_quietly()
         let (pictures, _) =
             super::run_part(&mut decode, &described.to_map(), packets).expect("decoded");
         assert_eq!(pictures.len(), 10);
+    });
+}
+
+#[test]
+fn an_encoder_asked_for_no_bit_rate_is_given_one_for_its_pictures_or_codes_to_a_quality() {
+    cibucan::testing::within(600, || {
+        let rate_of = |name: &str, bit_rate: Option<u64>, to_quality: bool| {
+            let asked = Asked {
+                bit_rate,
+                to_quality,
+                ..asked(0, false)
+            };
+            let mut encode = Encode::new(name, true, asked);
+            let units = (0..12)
+                .filter_map(|at| super::test_picture(320, 240, at))
+                .collect();
+            let (packets, described) =
+                super::run_part(&mut encode, &super::test_description(320, 240), units)
+                    .expect("encoded");
+            assert_eq!(packets.len(), 12, "{name}");
+            described
+                .and_then(|map| PacketDescription::of(&map))
+                .and_then(|packets| packets.bit_rate)
+        };
+        // No quality of its own: a rate for the size, however it is asked.
+        let given = u64::from(super::rules::bitrate_for("mpeg2video", 320, 240, 25.0)) * 1000;
+        assert_eq!(rate_of("mpeg2video", None, false), Some(given));
+        assert_eq!(rate_of("mpeg2video", None, true), Some(given));
+        assert_eq!(rate_of("mpeg2video", Some(500_000), true), Some(500_000));
+        let found = library().found().expect("found");
+        for name in ["libx264", "libsvtav1"] {
+            if found.encoders.iter().any(|proven| proven.name == name) {
+                assert_eq!(rate_of(name, None, true), None, "{name}");
+                assert_eq!(rate_of(name, Some(400_000), true), Some(400_000), "{name}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_picture_a_little_late_or_given_twice_is_left_out() {
+    cibucan::testing::within(600, || {
+        let mut encode = Encode::new("mpeg2video", true, asked(0, false));
+        // One twice, one late by two pictures.
+        let units = [100, 101, 101, 99, 102]
+            .into_iter()
+            .filter_map(|at| super::test_picture(64, 48, at))
+            .collect();
+        let (packets, _) = super::run_part(&mut encode, &super::test_description(64, 48), units)
+            .expect("encoded");
+        let starts: Vec<i64> = packets.iter().map(Unit::start).collect();
+        assert_eq!(starts, [100, 101, 102]);
     });
 }

@@ -137,6 +137,7 @@ impl Pipeline {
             rate_from_times: false,
             preset: None,
             low_latency: false,
+            to_quality: false,
         };
         let mut parts: Vec<Box<dyn Part>> = Vec::new();
         for edge in &open.edges {
