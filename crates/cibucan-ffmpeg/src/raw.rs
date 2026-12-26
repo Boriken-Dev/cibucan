@@ -1712,6 +1712,17 @@ pub(crate) fn parameters_colour(
     }
 }
 
+/// The codec the libraries call `name`, whether or not this build decodes it. A decoder may go by another name than its
+/// codec: `dts` is decoded by `dca`, and `av1` may be by `libdav1d` alone.
+pub(crate) fn codec_named(name: &str) -> Option<codec::Id> {
+    let name = alloc::ffi::CString::new(name).ok()?;
+    // SAFETY: a lookup in the libraries' static table of codecs by a string ended by a NUL; null for an unknown name.
+    unsafe {
+        let described = ffi::avcodec_descriptor_get_by_name(name.as_ptr());
+        (!described.is_null()).then(|| (*described).id.into())
+    }
+}
+
 /// Whether every packet of codec `id` stands alone: the libraries mark it as coded each by itself (PCM, a
 /// picture codec of still pictures).
 pub(crate) fn intra_only(id: codec::Id) -> bool {

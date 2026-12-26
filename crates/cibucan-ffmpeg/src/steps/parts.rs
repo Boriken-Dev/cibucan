@@ -320,10 +320,10 @@ pub(crate) fn rational_of(time_base: TimeBase) -> Rational {
     )
 }
 
-/// The codec the libraries know by `family` (their name for it: `h264`, `aac`).
+/// The codec the libraries know by `family`: their name for the codec (`h264`, `dts`), else for a decoder or an encoder.
 pub(crate) fn id_of(family: &str) -> Option<codec::Id> {
-    decoder::find_by_name(family)
-        .map(|found| found.id())
+    raw::codec_named(family)
+        .or_else(|| decoder::find_by_name(family).map(|found| found.id()))
         .or_else(|| encoder::find_by_name(family).map(|found| found.id()))
 }
 
