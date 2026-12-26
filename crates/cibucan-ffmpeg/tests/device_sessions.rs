@@ -8,6 +8,7 @@ use core::time::Duration;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use cibucan::testing::Folder;
 use cibucan_ffmpeg::steps::Library;
 use cibucan_ffmpeg::steps::sample::{self, Sample};
 use cibucan_ffmpeg::{FfmpegConfig, FfmpegConverter};
@@ -16,19 +17,16 @@ use cibucan_media::testing::drive;
 use cibucan_media::{ByteConverter, Spec};
 
 /// The stand-in as the worker, alone in a directory with its configuration beside it.
-fn worker(name: &str, config: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("cibucan-devices-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).expect("a directory");
+fn worker(name: &str, config: &str) -> (Folder, PathBuf) {
+    let directory = Folder::new(&format!("devices-{name}"));
     let program = directory.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
-    let _ = std::fs::remove_file(&program);
     let standin = env!("CARGO_BIN_EXE_cibucan-ffmpeg-standin");
     #[cfg(unix)]
     std::os::unix::fs::symlink(standin, &program).expect("the stand-in linked");
     #[cfg(not(unix))]
     std::fs::copy(standin, &program).expect("the stand-in copied");
     std::fs::write(directory.join("standin.cfg"), config).expect("its configuration");
-    program
+    (directory, program)
 }
 
 fn engine(mode: &str, worker: &std::path::Path) -> FfmpegConverter {
@@ -87,7 +85,7 @@ fn goes_on(engine: &FfmpegConverter, input: &[u8], why: &str) -> Option<Vec<u8>>
 #[test]
 fn a_device_that_stops_answering_is_left_in_its_time_and_the_processor_goes_on() {
     let input = input();
-    let silent = worker("silent", "device=silent\n");
+    let (_folder, silent) = worker("silent", "device=silent\n");
     let began = Instant::now();
     // The processor's conversion is the stand-in's as well: a copy.
     if let Some(output) = goes_on(&engine("worker", &silent), &input, "for 1.5 s") {
@@ -99,7 +97,7 @@ fn a_device_that_stops_answering_is_left_in_its_time_and_the_processor_goes_on()
 #[test]
 fn a_device_runs_in_the_worker_in_mode_library_too_and_this_process_goes_on() {
     let input = input();
-    let fails = worker("fails", "device=fails\n");
+    let (_folder, fails) = worker("fails", "device=fails\n");
     if let Some(output) = goes_on(&engine("library", &fails), &input, "the device is gone") {
         let tracks = sample::probe(&output).expect("a transport stream");
         assert_eq!((tracks[0].codec.as_str(), tracks[0].height), ("h264", 90));

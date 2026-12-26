@@ -29,6 +29,7 @@ guatiao = { workspace = true, features = ["load"] }
 clap = { workspace = true }
 
 [dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
 # Named so cargo builds their libraries, which the test puts beside the program; never named in code.
 cibucan-test-flonk-maker = { path = "../../testing/plugins/flonk-maker" }
 cibucan-test-flonk-reader = { path = "../../testing/plugins/flonk-reader" }

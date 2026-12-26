@@ -14,28 +14,26 @@ use std::time::Instant;
 use cibucan::guatiao::library::ProviderError;
 use cibucan::model::{Described, Limit, Open};
 use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
+use cibucan::testing::Folder;
 use cibucan::unit::{Slots, Unit, unit_of_vec};
 use cibucan::{BYTES, Source, into_run};
 use cibucan_ffmpeg::steps::{DEVICES, Library, WorkerFlow};
 
 /// The stand-in in a directory of its own for `name`, with `config` beside it.
-fn standin(name: &str, config: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("cibucan-stalls-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).expect("a directory");
+fn standin(name: &str, config: &str) -> (Folder, PathBuf) {
+    let directory = Folder::new(&format!("stalls-{name}"));
     let program = directory.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
-    let _ = std::fs::remove_file(&program);
     std::fs::copy(env!("CARGO_BIN_EXE_cibucan-ffmpeg-standin"), &program)
         .expect("the stand-in copied");
     std::fs::write(directory.join("standin.cfg"), config).expect("its configuration");
-    program
+    (directory, program)
 }
 
 #[test]
 fn a_candidate_that_never_answers_is_left_out_in_its_deadline_and_the_others_are_found() {
     cibucan::testing::within(120, || {
         // Every device's first proof, that it opens, never answers.
-        let worker = standin("proofs", "silent=opens\n");
+        let (_folder, worker) = standin("proofs", "silent=opens\n");
         let deadline = Duration::from_secs(1);
         let library = Library::proving(Some(worker), deadline);
         let began = Instant::now();
@@ -91,7 +89,7 @@ impl Drain for Nothing {
 #[test]
 fn a_worker_that_stops_giving_anything_is_ended_and_its_run_fails_in_words() {
     cibucan::testing::within(120, || {
-        let worker = standin("worker", "");
+        let (_folder, worker) = standin("worker", "");
         let open = Open {
             edges: vec!["split".to_string(), "join.video/mp2t".to_string()],
             inputs: vec![Described::new(BYTES)],
@@ -154,7 +152,7 @@ impl Drain for Counting {
 fn a_worker_that_wrote_all_it_had_and_never_exits_is_ended_and_its_run_finishes() {
     cibucan::testing::within(120, || {
         // It copies its input, says it finished, and never exits: a driver that hangs while the process ends.
-        let worker = standin("hangs", "steps=finishes\n");
+        let (_folder, worker) = standin("hangs", "steps=finishes\n");
         let open = Open {
             edges: vec!["split".to_string(), "join.video/mp2t".to_string()],
             inputs: vec![Described::new(BYTES)],

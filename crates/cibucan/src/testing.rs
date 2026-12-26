@@ -1235,3 +1235,73 @@ impl Feed for Given {
         Ok(!self.0.is_empty())
     }
 }
+
+/// A folder of a test's own in the system's temporary folder, made empty and removed with all it holds when this is
+/// dropped, whether the test passed or not. Declared before what runs from it, it goes after that ended.
+#[derive(Debug)]
+pub struct Folder(std::path::PathBuf);
+
+impl Folder {
+    /// The folder `cibucan-<name>-<process>-<number>`.
+    ///
+    /// # Panics
+    ///
+    /// When it cannot be made.
+    pub fn new(name: &str) -> Folder {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let number = MADE.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("cibucan-{name}-{}-{number}", std::process::id()));
+        // A process of this number may have been killed before it removed its own.
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("a folder of the test's own");
+        Folder(path)
+    }
+}
+
+impl core::ops::Deref for Folder {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // A program that was just ended may be held for a moment more, and is not removed until it is let go.
+        for _ in 0..40 {
+            match std::fs::remove_dir_all(&self.0) {
+                Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(core::time::Duration::from_millis(50));
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::Folder;
+
+    #[test]
+    fn a_tests_folder_goes_with_it_whether_it_passed_or_not() {
+        let folder = Folder::new("folder");
+        let path = folder.to_path_buf();
+        std::fs::create_dir(folder.join("within")).expect("made");
+        std::fs::write(folder.join("within/file"), b"left").expect("written");
+        drop(folder);
+        assert!(!path.exists());
+
+        let failed = Folder::new("folder");
+        let path = failed.to_path_buf();
+        let test = std::thread::spawn(move || {
+            let _folder = failed;
+            std::panic::resume_unwind(alloc::boxed::Box::new("a test that fails"));
+        });
+        assert!(test.join().is_err());
+        assert!(!path.exists());
+    }
+}

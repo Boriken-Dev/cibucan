@@ -154,7 +154,8 @@ Drain { take(output, Unit) -> Result<(), Gone>; described(output, &Map); end }`;
 signal}`.
 
 `testing` (feature): `suite(&dyn Step, &Open, &dyn Fn() -> Vec<Unit>)`, the rules every step keeps, for any engine;
-`within(seconds, body)`, a test's body failing with words rather than hanging; `PassStep` (a change after n units,
+`within(seconds, body)`, a test's body failing with words rather than hanging; `Folder::new(name)`, a folder of a
+test's own in the temporary folder, removed when dropped, passed or not (declare it before what runs from it); `PassStep` (a change after n units,
 alone, asking `MARK`; `TURN` changes while it runs), `HoldStep` (holds until its input ends or it is asked
 `GIVE_HELD`), `Queue`, `PoolFeed`, `CountingDrain`, `MockDevice` (late, shared and shown surfaces).
 

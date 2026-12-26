@@ -2,6 +2,7 @@
 //! know a form nothing else knows. It lists them, finds the ways, converts, refuses to write over a file and says
 //! when there is no way, each with its exit code and words.
 
+use cibucan::testing::Folder;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -43,10 +44,8 @@ fn library(stem: &str) -> PathBuf {
 }
 
 /// A folder of its own holding the program, and the plugin libraries of `stems` beside it.
-fn installed(name: &str, stems: &[&str]) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("cibucan-cli-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).expect("a folder");
+fn installed(name: &str, stems: &[&str]) -> Folder {
+    let folder = Folder::new(&format!("cli-{name}"));
     let program = PathBuf::from(env!("CARGO_BIN_EXE_cibucan"));
     std::fs::copy(&program, folder.join(program.file_name().expect("a name"))).expect("copied");
     for stem in stems {
@@ -116,7 +115,7 @@ fn the_program_converts_through_the_plugins_beside_it_and_says_what_it_cannot_do
         b"hello flonk wibble"
     );
     // Nothing is left under another name.
-    let left: Vec<String> = std::fs::read_dir(&folder)
+    let left: Vec<String> = std::fs::read_dir(&*folder)
         .expect("listed")
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -179,7 +178,6 @@ fn the_program_converts_through_the_plugins_beside_it_and_says_what_it_cannot_do
     );
     assert_eq!(code, 2, "{why}");
     assert!(why.contains("is not a file"), "{why}");
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]
@@ -189,7 +187,6 @@ fn without_engines_the_program_says_so() {
     let (code, _, why) = run(&folder, &["engines"]);
     assert_eq!(code, 3);
     assert!(why.contains("no engine is loaded"), "{why}");
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]
@@ -199,7 +196,6 @@ fn with_the_feature_ffmpeg_its_engine_is_built_in() {
     let (code, said, why) = run(&folder, &["engines"]);
     assert_eq!(code, 0, "{why}");
     assert!(said.contains("cibucan_ffmpeg (built in)"), "{said}");
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]
@@ -244,5 +240,4 @@ fn an_mp4_is_converted_whether_its_moov_comes_first_or_last() {
             .expect("a picture track");
         assert_eq!(pictures.count, 750, "moov {name}");
     }
-    let _ = std::fs::remove_dir_all(&folder);
 }

@@ -5,6 +5,7 @@
 use core::time::Duration;
 use std::path::PathBuf;
 
+use cibucan::testing::Folder;
 use cibucan_ffmpeg::{DeviceBound, FfmpegConfig, FfmpegConverter};
 use cibucan_media::limits::{Limits, MAX_HEIGHT};
 use cibucan_media::testing::drive;
@@ -12,16 +13,12 @@ use cibucan_media::testing::suite::{Case, converter};
 use cibucan_media::{ByteConverter, Spec, StreamSpec};
 
 /// A directory of its own for `name`, with the stand-in as `ffmpeg` in it and `config` beside it.
-fn standin(name: &str, config: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("cibucan-standin-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).expect("a directory");
+fn standin(name: &str, config: &str) -> (Folder, PathBuf) {
+    let directory = Folder::new(&format!("standin-{name}"));
     let program = directory.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
-    let _ = std::fs::remove_file(&program);
     place(env!("CARGO_BIN_EXE_cibucan-ffmpeg-standin"), &program);
     std::fs::write(directory.join("standin.cfg"), config).expect("its configuration");
-    let _ = std::fs::remove_file(directory.join("standin.log"));
-    program
+    (directory, program)
 }
 
 /// The stand-in put at `program`: a link where there are links, since a program copied while another thread starts a
@@ -125,7 +122,7 @@ fn smaller() -> Spec {
 
 #[test]
 fn the_provider_over_the_standin_passes_the_contract_suite() {
-    let program = standin("suite", BUILD);
+    let (_folder, program) = standin("suite", BUILD);
     let engine = provider(&program, |_| {});
     let case = Case {
         spec: Spec {
@@ -141,7 +138,7 @@ fn the_provider_over_the_standin_passes_the_contract_suite() {
 
 #[test]
 fn a_device_is_offered_only_once_it_has_proved_itself_and_one_that_fails_says_why() {
-    let program = standin("proved", BUILD);
+    let (_folder, program) = standin("proved", BUILD);
     let abilities = provider(&program, |_| {}).abilities().expect("an answer");
     let converting = abilities
         .abilities
@@ -169,7 +166,7 @@ fn a_device_is_offered_only_once_it_has_proved_itself_and_one_that_fails_says_wh
         proofs[0]
     );
 
-    let failing = standin("failing", &format!("{BUILD}fails=cuda\n"));
+    let (_folder, failing) = standin("failing", &format!("{BUILD}fails=cuda\n"));
     let abilities = provider(&failing, |_| {}).abilities().expect("an answer");
     assert!(
         abilities
@@ -193,7 +190,7 @@ fn a_device_is_offered_only_once_it_has_proved_itself_and_one_that_fails_says_wh
         abilities.failed[0]
     );
     // Told to stay off devices, none is tried.
-    let off = standin("off", BUILD);
+    let (_folder, off) = standin("off", BUILD);
     let abilities = provider(&off, |config| config.hardware = "off".to_string())
         .abilities()
         .expect("an answer");
@@ -208,7 +205,7 @@ fn a_device_is_offered_only_once_it_has_proved_itself_and_one_that_fails_says_wh
 #[test]
 fn a_device_that_fails_part_way_is_replaced_by_the_processor_and_not_offered_again() {
     // The device stops before a second place to cut was reached: what was written is given to the processor again.
-    let program = standin("fails", &format!("{BUILD}breaks_after=1000\n"));
+    let (_folder, program) = standin("fails", &format!("{BUILD}breaks_after=1000\n"));
     let engine = provider(&program, |_| {});
     let input = stream(30);
     let mut session = engine.open(smaller()).expect("a session");
@@ -251,7 +248,7 @@ fn a_device_that_fails_part_way_is_replaced_by_the_processor_and_not_offered_aga
 
 #[test]
 fn a_device_at_its_bound_sends_the_next_conversion_to_the_processor() {
-    let program = standin("bound", BUILD);
+    let (_folder, program) = standin("bound", BUILD);
     let engine = provider(&program, |config| {
         config.devices = vec![DeviceBound {
             device: "cuda:0".to_string(),
@@ -295,7 +292,7 @@ fn a_device_at_its_bound_sends_the_next_conversion_to_the_processor() {
 
 #[test]
 fn nothing_of_an_items_text_reaches_a_command_line() {
-    let program = standin("words", BUILD);
+    let (_folder, program) = standin("words", BUILD);
     let engine = provider(&program, |config| config.hardware = "off".to_string());
     let spec = Spec {
         from: "video/mp2t; codecs=\"mp4v.61\"; title=\"Late Show; rm -rf /\"".to_string(),
