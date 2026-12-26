@@ -1682,3 +1682,66 @@ pub(crate) fn set_stream_pixel_aspect(
     // SAFETY: the stream is borrowed mutably from its output; a plain field is written.
     unsafe { (*stream.as_mut_ptr()).sample_aspect_ratio = ratio_of(aspect) };
 }
+
+/// Degrees clockwise whoever shows a picture turns it, to the nearest quarter turn, from a display matrix of nine
+/// numbers.
+///
+/// # Safety
+///
+/// `matrix` points to nine readable `i32`.
+unsafe fn turn_of(matrix: *const i32) -> u32 {
+    // SAFETY: the caller's matrix is nine numbers; the libraries read them.
+    let counterclockwise = unsafe { ffi::av_display_rotation_get(matrix) };
+    if !counterclockwise.is_finite() {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let quarters = (-counterclockwise / 90.0).round() as i64;
+    u32::try_from(quarters.rem_euclid(4) * 90).unwrap_or(0)
+}
+
+/// How far a track of a container says its pictures are to be turned clockwise when shown, when it says.
+pub(crate) fn stream_rotation(stream: &format::stream::Stream<'_>) -> Option<u32> {
+    // SAFETY: the stream's parameters are alive for the borrow; the libraries look up their side data, whose size
+    // is checked before its nine numbers are read.
+    unsafe {
+        let parameters = stream.parameters();
+        let raw = parameters.as_ptr();
+        let found = ffi::av_packet_side_data_get(
+            (*raw).coded_side_data,
+            (*raw).nb_coded_side_data,
+            ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+        );
+        if found.is_null()
+            || (*found).size < 9 * core::mem::size_of::<i32>()
+            || (*found).data.is_null()
+        {
+            return None;
+        }
+        Some(turn_of((*found).data.cast::<i32>()))
+    }
+}
+
+/// Says in a track's parameters that its pictures are to be turned `turn` degrees clockwise when shown, as the
+/// containers write it; nothing for 0.
+pub(crate) fn set_parameters_rotation(parameters: &mut codec::Parameters, turn: u32) {
+    if turn % 360 == 0 {
+        return;
+    }
+    // SAFETY: the parameters are borrowed mutably; the libraries add side data of nine numbers to them, written
+    // by the libraries.
+    unsafe {
+        let raw = parameters.as_mut_ptr();
+        let made = ffi::av_packet_side_data_new(
+            &mut (*raw).coded_side_data,
+            &mut (*raw).nb_coded_side_data,
+            ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+            9 * core::mem::size_of::<i32>(),
+            0,
+        );
+        if !made.is_null() {
+            // The matrix turns clockwise by what it is set to; `ffmpeg` reads back the turn to make (`-get`).
+            ffi::av_display_rotation_set((*made).data.cast::<i32>(), f64::from(turn));
+        }
+    }
+}

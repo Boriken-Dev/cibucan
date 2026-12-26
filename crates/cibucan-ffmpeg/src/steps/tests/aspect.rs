@@ -55,7 +55,8 @@ fn a_scale_keeps_the_shape_a_picture_is_shown_in() {
             720,
             576,
             Some(25_000),
-            Some((64, 45))
+            Some((64, 45)),
+            0
         ),
         "scale=640:360,setsar=1"
     );
@@ -66,7 +67,8 @@ fn a_scale_keeps_the_shape_a_picture_is_shown_in() {
             1280,
             720,
             None,
-            Some((1, 1))
+            Some((1, 1)),
+            0
         )
         .starts_with("scale=640:720:force_original_aspect_ratio=decrease")
     );

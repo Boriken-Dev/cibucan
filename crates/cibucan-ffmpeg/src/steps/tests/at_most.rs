@@ -24,35 +24,39 @@ fn a_picture_is_lowered_by_at_most_and_made_by_exactly() {
     let rate = Some(24_000);
     // Rate.
     assert_eq!(
-        picture_graph(&most("frame_rate", 60_000), 640, 360, rate, None),
+        picture_graph(&most("frame_rate", 60_000), 640, 360, rate, None, 0),
         "null"
     );
     assert_eq!(
-        picture_graph(&most("frame_rate", 12_000), 640, 360, rate, None),
+        picture_graph(&most("frame_rate", 12_000), 640, 360, rate, None, 0),
         "fps=12000/1000"
     );
     assert_eq!(
-        picture_graph(&exactly("frame_rate", 60_000), 640, 360, rate, None),
+        picture_graph(&exactly("frame_rate", 60_000), 640, 360, rate, None, 0),
         "fps=60000/1000"
     );
     // A source that does not say its rate is left as it is under at most.
     assert_eq!(
-        picture_graph(&most("frame_rate", 12_000), 640, 360, None, None),
+        picture_graph(&most("frame_rate", 12_000), 640, 360, None, None, 0),
         "null"
     );
     // Size.
     assert_eq!(
-        picture_graph(&most("width", 1280), 640, 360, rate, None),
+        picture_graph(&most("width", 1280), 640, 360, rate, None, 0),
         "null"
     );
-    assert!(picture_graph(&most("width", 320), 640, 360, rate, None).starts_with("scale=320:360"));
+    assert!(
+        picture_graph(&most("width", 320), 640, 360, rate, None, 0).starts_with("scale=320:360")
+    );
     assert_eq!(
-        picture_graph(&most("height", 720), 640, 360, rate, None),
+        picture_graph(&most("height", 720), 640, 360, rate, None, 0),
         "null"
     );
-    assert!(picture_graph(&most("height", 180), 640, 360, rate, None).starts_with("scale=640:180"));
+    assert!(
+        picture_graph(&most("height", 180), 640, 360, rate, None, 0).starts_with("scale=640:180")
+    );
     assert_eq!(
-        picture_graph(&exactly("width", 1280), 640, 360, rate, None),
+        picture_graph(&exactly("width", 1280), 640, 360, rate, None, 0),
         "scale=1280:-2"
     );
 }

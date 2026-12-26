@@ -678,7 +678,11 @@ fn edges_of(found: &Found) -> Vec<Edge> {
             picture_property::FRAME_RATE,
             &[compare::AT_MOST, compare::EXACTLY],
         )
-        .obeying(picture_property::INTERLACED, &[compare::EXACTLY]);
+        .obeying(picture_property::INTERLACED, &[compare::EXACTLY])
+        .obeying(
+            picture_property::ROTATION,
+            &[compare::AT_MOST, compare::EXACTLY],
+        );
     edges.push(edge(
         "filter.picture",
         alloc::vec![Input::of(PICTURE)],
@@ -689,7 +693,10 @@ fn edges_of(found: &Found) -> Vec<Edge> {
     let sound_filter = Output::of(SAMPLES)
         .keeping(0)
         .sharing()
-        .obeying(sound_property::SAMPLE_RATE, &[compare::EXACTLY])
+        .obeying(
+            sound_property::SAMPLE_RATE,
+            &[compare::AT_MOST, compare::EXACTLY],
+        )
         .obeying(
             sound_property::CHANNELS,
             &[compare::AT_MOST, compare::EXACTLY],

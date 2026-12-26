@@ -170,6 +170,7 @@ pub(crate) fn same_pictures(old: &Map, new: &Map) -> bool {
                 && old.surface == new.surface
                 && old.time_base == new.time_base
                 && old.pixel_aspect == new.pixel_aspect
+                && old.rotation == new.rotation
         }
         _ => false,
     }
@@ -207,6 +208,7 @@ pub(crate) fn same_track(old: &PacketDescription, new: &PacketDescription, in_ba
         && old.sample_rate == new.sample_rate
         && old.channels == new.channels
         && old.pixel_aspect == new.pixel_aspect
+        && old.rotation == new.rotation
 }
 
 /// The descriptions a part's output said, each from the unit it begins at, so a run tells a change in its place:
@@ -425,6 +427,17 @@ fn picture_description(
     }
     Colour::of_frame(frame).into_description(&mut picture);
     picture.to_map()
+}
+
+/// `description` of pictures, said to be turned `rotation` degrees clockwise when shown.
+fn turned(description: Map, rotation: Option<u32>) -> Map {
+    match PictureDescription::of(&description) {
+        Some(mut picture) if picture.rotation != rotation => {
+            picture.rotation = rotation;
+            picture.to_map()
+        }
+        _ => description,
+    }
 }
 
 fn sound_description(frame: &frame::Audio, time_base: Rational) -> Map {
@@ -818,6 +831,7 @@ fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
             .then(|| raw::stream_pixel_aspect(stream))
             .flatten()
             .map(|(width, height)| PixelAspect { width, height }),
+        rotation: picture.then(|| raw::stream_rotation(stream)).flatten(),
         alone: raw::intra_only(parameters.id()).then_some(true),
         ..PacketDescription::default()
     };
@@ -1223,7 +1237,8 @@ impl Decode {
                         surface,
                     );
                     said.set("interlaced", interlaced);
-                    self.telling.say(said, false);
+                    let rotation = self.packets.as_ref().and_then(|packets| packets.rotation);
+                    self.telling.say(turned(said, rotation), false);
                 }
                 raw::picture_unit(&mut self.picture)
             } else {
@@ -1517,6 +1532,9 @@ pub mod picture_property {
     pub const FRAME_RATE: &str = "frame_rate";
     /// Whether interlaced: held `exactly false`, it deinterlaces.
     pub const INTERLACED: &str = "interlaced";
+    /// Degrees clockwise whoever shows the picture still turns it: held `exactly 0` (or `at_most 0`), the filter
+    /// turns it.
+    pub const ROTATION: &str = "rotation";
 }
 
 /// The properties a sound filter holds.
@@ -1558,14 +1576,30 @@ pub(crate) fn held_rate(holds: &[Limit], source: Option<u32>) -> Option<u32> {
         .filter(|rate| *rate > 0)
 }
 
+/// Degrees clockwise a filter holding `holds` turns a picture whose description says `rotation`: all of it when a
+/// limit holds the rotation to 0, else none. A limit to another turn is not one a filter makes.
+pub(crate) fn turn_now(holds: &[Limit], rotation: Option<u32>) -> u32 {
+    let rotation = rotation.unwrap_or(0) % 360;
+    if rotation == 0 {
+        return 0;
+    }
+    if held_value(holds, picture_property::ROTATION, Some(u64::from(rotation))) == Some(0) {
+        rotation
+    } else {
+        0
+    }
+}
+
 /// The libraries' graph that holds a picture to `holds`, from a picture of `width` by `height` at `rate` pictures
-/// a second in thousandths (`None` when unknown).
+/// a second in thousandths (`None` when unknown), whose pixels are `aspect`, turned `turn` degrees clockwise first
+/// ([`turn_now`]).
 pub(crate) fn picture_graph(
     holds: &[Limit],
     width: u32,
     height: u32,
     rate: Option<u32>,
     aspect: Option<(u32, u32)>,
+    turn: u32,
 ) -> String {
     use cibucan::model::compare;
     let mut steps: Vec<String> = Vec::new();
@@ -1582,6 +1616,22 @@ pub(crate) fn picture_graph(
         };
         steps.push(deinterlace.to_string());
     }
+    // Turned before it is scaled: the limits on size are of the picture as it is then.
+    let (width, height, aspect) = match turn {
+        90 => {
+            steps.push("transpose=clock".to_string());
+            (height, width, aspect.map(|(across, down)| (down, across)))
+        }
+        180 => {
+            steps.push("hflip,vflip".to_string());
+            (width, height, aspect)
+        }
+        270 => {
+            steps.push("transpose=cclock".to_string());
+            (height, width, aspect.map(|(across, down)| (down, across)))
+        }
+        _ => (width, height, aspect),
+    };
     let (mut most_w, mut most_h, mut exact_w, mut exact_h) = (None, None, None, None);
     for limit in held(holds, picture_property::WIDTH) {
         match limit.compare.as_str() {
@@ -1737,6 +1787,14 @@ impl Filter {
             .and_then(|picture| picture.frame_rate)
     }
 
+    /// How far the input's pictures are still to be turned clockwise when shown, when it says.
+    fn input_rotation(&self) -> Option<u32> {
+        self.input
+            .as_ref()
+            .and_then(PictureDescription::of)
+            .and_then(|picture| picture.rotation)
+    }
+
     fn graph_for_picture(
         &self,
         frame: &frame::Video,
@@ -1748,6 +1806,7 @@ impl Filter {
             frame.height(),
             self.source_rate(),
             raw::frame_pixel_aspect(frame),
+            turn_now(&self.holds, self.input_rotation()),
         );
         // The shape of a pixel goes in, so the filters keep the shown shape and say it of what they give.
         let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
@@ -1831,15 +1890,24 @@ impl Filter {
                         .and_then(PictureDescription::of)
                         .and_then(|picture| picture.frame_rate);
                     let held_rate = held_rate(&self.holds, rate);
-                    self.telling.say(
-                        picture_description(
-                            &self.picture_frame,
-                            time_base,
-                            held_rate.or(rate),
-                            None,
-                        ),
-                        false,
+                    // A picture turned here needs no more turning; else it still needs what it did.
+                    let input_rotation = self
+                        .input
+                        .as_ref()
+                        .and_then(PictureDescription::of)
+                        .and_then(|picture| picture.rotation);
+                    let rotation = if turn_now(&self.holds, input_rotation) == 0 {
+                        input_rotation
+                    } else {
+                        Some(0)
+                    };
+                    let said = picture_description(
+                        &self.picture_frame,
+                        time_base,
+                        held_rate.or(rate),
+                        None,
                     );
+                    self.telling.say(turned(said, rotation), false);
                 }
                 raw::picture_unit(&mut self.picture_frame)
             } else {
@@ -2298,6 +2366,7 @@ impl Encode {
             bit_rate: Some(bit_rate),
             alone: raw::intra_only(codec.id()).then_some(true),
             pixel_aspect: aspect.map(|(width, height)| PixelAspect { width, height }),
+            rotation: picture.rotation,
             ..PacketDescription::default()
         };
         framed(&mut packets, true);
@@ -2947,6 +3016,9 @@ impl Join {
                 .map(|aspect| (aspect.width, aspect.height));
             if let Some(aspect) = aspect {
                 raw::set_parameters_pixel_aspect(&mut parameters, aspect);
+            }
+            if picture && let Some(turn) = described.rotation {
+                raw::set_parameters_rotation(&mut parameters, turn);
             }
             let mut stream = output
                 .add_stream(encoder::find(codec::Id::None))
