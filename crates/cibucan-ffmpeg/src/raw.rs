@@ -1618,3 +1618,67 @@ pub(crate) fn sound_key(frame: &frame::Audio) -> [i64; 9] {
     // SAFETY: as above.
     frame_key(unsafe { frame.as_ptr() }, false)
 }
+
+/// A ratio the libraries say as the shape of a pixel: `None` when it is not stated (0 in either part).
+fn aspect_of(ratio: ffi::AVRational) -> Option<(u32, u32)> {
+    let width = u32::try_from(ratio.num).ok().filter(|part| *part > 0)?;
+    let height = u32::try_from(ratio.den).ok().filter(|part| *part > 0)?;
+    let mut reduced = (0, 0);
+    // SAFETY: plain arithmetic of the libraries' on numbers of ours.
+    unsafe {
+        ffi::av_reduce(
+            &mut reduced.0,
+            &mut reduced.1,
+            i64::from(width),
+            i64::from(height),
+            i64::from(i32::MAX),
+        );
+    }
+    Some((
+        u32::try_from(reduced.0).ok()?,
+        u32::try_from(reduced.1).ok()?,
+    ))
+}
+
+fn ratio_of((width, height): (u32, u32)) -> ffi::AVRational {
+    ffi::AVRational {
+        num: c_int::try_from(width).unwrap_or(1),
+        den: c_int::try_from(height).unwrap_or(1).max(1),
+    }
+}
+
+/// The shape of a pixel a picture says.
+pub(crate) fn frame_pixel_aspect(frame: &frame::Video) -> Option<(u32, u32)> {
+    // SAFETY: a plain read of the frame's field.
+    aspect_of(unsafe { (*frame.as_ptr()).sample_aspect_ratio })
+}
+
+/// Says the shape of `frame`'s pixels.
+pub(crate) fn set_frame_pixel_aspect(frame: &mut frame::Video, aspect: (u32, u32)) {
+    // SAFETY: a plain write of a field of the frame borrowed mutably.
+    unsafe { (*frame.as_mut_ptr()).sample_aspect_ratio = ratio_of(aspect) };
+}
+
+/// The shape of a pixel a track of a container says: the container's word first, else the stream's.
+pub(crate) fn stream_pixel_aspect(stream: &format::stream::Stream<'_>) -> Option<(u32, u32)> {
+    // SAFETY: the stream and its parameters are alive for the borrow; plain fields are read.
+    unsafe {
+        aspect_of((*stream.as_ptr()).sample_aspect_ratio)
+            .or_else(|| aspect_of((*stream.parameters().as_ptr()).sample_aspect_ratio))
+    }
+}
+
+/// Says the shape of a pixel in a track's parameters, as a container writes it.
+pub(crate) fn set_parameters_pixel_aspect(parameters: &mut codec::Parameters, aspect: (u32, u32)) {
+    // SAFETY: the parameters are borrowed mutably; a plain field is written.
+    unsafe { (*parameters.as_mut_ptr()).sample_aspect_ratio = ratio_of(aspect) };
+}
+
+/// Says the shape of a pixel of a track being written, where the containers that read it from the stream look.
+pub(crate) fn set_stream_pixel_aspect(
+    stream: &mut format::stream::StreamMut<'_>,
+    aspect: (u32, u32),
+) {
+    // SAFETY: the stream is borrowed mutably from its output; a plain field is written.
+    unsafe { (*stream.as_mut_ptr()).sample_aspect_ratio = ratio_of(aspect) };
+}

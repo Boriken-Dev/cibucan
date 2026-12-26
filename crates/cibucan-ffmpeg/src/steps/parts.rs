@@ -18,8 +18,8 @@ use cibucan::model::{Ask, Limit};
 use cibucan::unit::{Pool, Unit, unit_of_vec};
 use cibucan_media::formats::medium;
 use cibucan_media::forms::{
-    PacketDescription, PictureDescription, SoundDescription, TimeBase, Visible, detail, framing,
-    layout, property, request,
+    PacketDescription, PictureDescription, PixelAspect, SoundDescription, TimeBase, Visible,
+    detail, framing, layout, property, request,
 };
 use ffmpeg::util::error::EAGAIN;
 use ffmpeg::{Dictionary, Packet, Rational, codec, decoder, encoder, filter, format, frame, media};
@@ -169,6 +169,7 @@ pub(crate) fn same_pictures(old: &Map, new: &Map) -> bool {
                 && old.layout == new.layout
                 && old.surface == new.surface
                 && old.time_base == new.time_base
+                && old.pixel_aspect == new.pixel_aspect
         }
         _ => false,
     }
@@ -205,6 +206,7 @@ pub(crate) fn same_track(old: &PacketDescription, new: &PacketDescription, in_ba
         && old.height == new.height
         && old.sample_rate == new.sample_rate
         && old.channels == new.channels
+        && old.pixel_aspect == new.pixel_aspect
 }
 
 /// The descriptions a part's output said, each from the unit it begins at, so a run tells a change in its place:
@@ -400,6 +402,8 @@ fn picture_description(
         surface: surface.map(str::to_string),
         time_base: Some(time_base_of(time_base)),
         detail: Some(detail::PICTURE.to_string()),
+        pixel_aspect: raw::frame_pixel_aspect(frame)
+            .map(|(width, height)| PixelAspect { width, height }),
         ..PictureDescription::default()
     };
     if let Some(facts) = facts {
@@ -810,6 +814,10 @@ fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
         channels: (!picture && shape.channels > 0).then_some(shape.channels),
         bit_rate: (shape.bit_rate > 0).then_some(shape.bit_rate),
         language: stream.metadata().get("language").map(str::to_string),
+        pixel_aspect: picture
+            .then(|| raw::stream_pixel_aspect(stream))
+            .flatten()
+            .map(|(width, height)| PixelAspect { width, height }),
         alone: raw::intra_only(parameters.id()).then_some(true),
         ..PacketDescription::default()
     };
@@ -1194,6 +1202,14 @@ impl Decode {
             // Each frame is compared with what was said: new parameters in the stream are a change, told before
             // the first unit of the new one.
             let unit = if picture {
+                // The container's word on the shape of a pixel comes before the stream's, as `ffmpeg` has it.
+                if let Some(aspect) = self
+                    .packets
+                    .as_ref()
+                    .and_then(|packets| packets.pixel_aspect)
+                {
+                    raw::set_frame_pixel_aspect(&mut self.picture, (aspect.width, aspect.height));
+                }
                 let interlaced = self.interlaced || self.picture.is_interlaced();
                 let key = (raw::picture_key(&self.picture), interlaced);
                 if self.key != Some(key) {
@@ -1544,7 +1560,13 @@ pub(crate) fn held_rate(holds: &[Limit], source: Option<u32>) -> Option<u32> {
 
 /// The libraries' graph that holds a picture to `holds`, from a picture of `width` by `height` at `rate` pictures
 /// a second in thousandths (`None` when unknown).
-pub(crate) fn picture_graph(holds: &[Limit], width: u32, height: u32, rate: Option<u32>) -> String {
+pub(crate) fn picture_graph(
+    holds: &[Limit],
+    width: u32,
+    height: u32,
+    rate: Option<u32>,
+    aspect: Option<(u32, u32)>,
+) -> String {
     use cibucan::model::compare;
     let mut steps: Vec<String> = Vec::new();
     fn held<'a>(holds: &'a [Limit], property: &'a str) -> impl Iterator<Item = &'a Limit> {
@@ -1581,6 +1603,24 @@ pub(crate) fn picture_graph(holds: &[Limit], width: u32, height: u32, rate: Opti
             exact_w.map_or_else(|| "-2".to_string(), |w| w.to_string()),
             exact_h.map_or_else(|| "-2".to_string(), |h| h.to_string())
         ));
+    } else if (most_w.is_some_and(|w| u64::from(width) > w)
+        || most_h.is_some_and(|h| u64::from(height) > h))
+        && let Some((across, down)) = aspect.filter(|(across, down)| across != down)
+    {
+        // Pixels that are not square: the shown shape is fitted within the limits, in square pixels.
+        let shown_w = u128::from(width) * u128::from(across) / u128::from(down.max(1));
+        let shown_h = u128::from(height);
+        let bound_w = most_w.map_or(u128::MAX >> 64, u128::from);
+        let bound_h = most_h.map_or(u128::MAX >> 64, u128::from);
+        let (out_w, out_h) = if bound_w * shown_h <= bound_h * shown_w {
+            let out_w = bound_w.min(shown_w);
+            (out_w, shown_h * out_w / shown_w.max(1))
+        } else {
+            let out_h = bound_h.min(shown_h);
+            (shown_w * out_h / shown_h.max(1), out_h)
+        };
+        let even = |side: u128| (side & !1).max(2);
+        steps.push(format!("scale={}:{},setsar=1", even(out_w), even(out_h)));
     } else if most_w.is_some_and(|w| u64::from(width) > w)
         || most_h.is_some_and(|h| u64::from(height) > h)
     {
@@ -1707,9 +1747,12 @@ impl Filter {
             frame.width(),
             frame.height(),
             self.source_rate(),
+            raw::frame_pixel_aspect(frame),
         );
+        // The shape of a pixel goes in, so the filters keep the shown shape and say it of what they give.
+        let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
         let args = format!(
-            "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect=1/1",
+            "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={across}/{down}",
             frame.width(),
             frame.height(),
             ffmpeg::ffi::AVPixelFormat::from(frame.format()) as i32,
@@ -1899,6 +1942,9 @@ impl Part for Filter {
             }
             // What the flow states, else what the host said: the filters convert by it, never by a guess.
             Colour::of(&picture).or(&self.fallback).onto(&mut frame);
+            if let Some(aspect) = picture.pixel_aspect {
+                raw::set_frame_pixel_aspect(&mut frame, (aspect.width, aspect.height));
+            }
             if self.graph.is_none() {
                 self.graph = Some(
                     self.graph_for_picture(&frame, time_base)
@@ -2166,8 +2212,9 @@ impl Encode {
             } else {
                 takes[0]
             };
+            let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
             let args = format!(
-                "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect=1/1",
+                "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={across}/{down}",
                 frame.width(),
                 frame.height(),
                 ffmpeg::ffi::AVPixelFormat::from(frame.format()) as i32,
@@ -2214,6 +2261,13 @@ impl Encode {
         }
         // What the pictures state is what the stream says of itself.
         raw::encode_colour(&mut made, frame);
+        let aspect = raw::frame_pixel_aspect(frame);
+        if let Some(aspect) = aspect {
+            made.set_aspect_ratio(Rational(
+                i32::try_from(aspect.0).unwrap_or(1),
+                i32::try_from(aspect.1).unwrap_or(1),
+            ));
+        }
         let mut options = Dictionary::new();
         // As many threads as the encoder makes good use of, as the `ffmpeg` program asks.
         options.set("threads", "auto");
@@ -2243,6 +2297,7 @@ impl Encode {
             frame_rate: Some(rate),
             bit_rate: Some(bit_rate),
             alone: raw::intra_only(codec.id()).then_some(true),
+            pixel_aspect: aspect.map(|(width, height)| PixelAspect { width, height }),
             ..PacketDescription::default()
         };
         framed(&mut packets, true);
@@ -2587,6 +2642,9 @@ impl Part for Encode {
             // What the decoder said of a picture is not what an encoder is to make of it.
             frame.set_kind(ffmpeg::picture::Type::None);
             Colour::of(&picture).onto(&mut frame);
+            if let Some(aspect) = picture.pixel_aspect {
+                raw::set_frame_pixel_aspect(&mut frame, (aspect.width, aspect.height));
+            }
             if let Some(bit_rate) = self.bit_rate_next.take()
                 && self.encoder.is_some()
             {
@@ -2882,10 +2940,21 @@ impl Join {
                 described.setup.as_ref().map_or(&[][..], AsRef::as_ref),
             )
             .map_err(|why| failed("a track's setup", why))?;
+            let mut parameters = parameters;
+            let aspect = described
+                .pixel_aspect
+                .filter(|_| picture)
+                .map(|aspect| (aspect.width, aspect.height));
+            if let Some(aspect) = aspect {
+                raw::set_parameters_pixel_aspect(&mut parameters, aspect);
+            }
             let mut stream = output
                 .add_stream(encoder::find(codec::Id::None))
                 .map_err(|why| failed("a track could not be added", why))?;
             stream.set_parameters(parameters);
+            if let Some(aspect) = aspect {
+                raw::set_stream_pixel_aspect(&mut stream, aspect);
+            }
             stream.set_time_base(self.input_bases[at]);
             if let Some(language) = &described.language {
                 let mut metadata = Dictionary::new();
