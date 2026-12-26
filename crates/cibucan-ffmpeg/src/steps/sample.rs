@@ -272,6 +272,8 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
         preset: None,
         low_latency: false,
         to_quality: false,
+        language: None,
+        one_sound: false,
     };
     let lead = i64::from(sample.sound_lead) * i64::from(sample.rate);
     let mut tracks: Vec<(Map, Vec<Unit>)> = Vec::new();

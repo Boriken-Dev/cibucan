@@ -535,6 +535,8 @@ fn asked(b_frames: u32, global_header: bool) -> Asked {
         preset: None,
         low_latency: false,
         to_quality: false,
+        language: None,
+        one_sound: false,
     }
 }
 

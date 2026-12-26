@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 use cibucan::guatiao::Map;
 use cibucan::model::{Described, Limit, Open, compare};
 use cibucan::unit::{Unit, unit_of_vec};
-use cibucan_media::forms::{PACKETS, SoundDescription, TimeBase, speaker};
+use cibucan_media::forms::{PACKETS, PacketDescription, SoundDescription, TimeBase, speaker};
 
-use super::super::parts::{Asked, Decode, Encode};
+use super::super::parts::{Asked, Decode, Encode, Part};
 use super::super::run_part;
 use super::{drive, library, tracks_of};
 
@@ -206,5 +206,106 @@ fn aac_of_eight_channels_is_decoded_and_mixed_down_by_its_speakers() {
         let (described, packets) = encoded("aac", &SEVEN, speaker::BACK_RIGHT);
         let stereo = mixed_to_stereo(&described, packets);
         assert!(stereo[1] > 0.1 && stereo[0] < 0.02, "{stereo:?}");
+    });
+}
+
+#[test]
+fn an_encoder_codes_sound_at_a_rate_it_takes_in_the_time_of_its_input() {
+    cibucan::testing::within(600, || {
+        // Opus knows no 44.1 kHz, and the pictures' clock counts the sound: a second is still one.
+        let (description, units) = tone(&["FL", "FR"], "FL", 40);
+        let mut said = SoundDescription::of(&description).expect("sound");
+        said.sample_rate = 44_100;
+        said.time_base = Some(TimeBase::of(1, 90_000));
+        let units = units
+            .into_iter()
+            .enumerate()
+            .map(|(at, mut unit)| {
+                unit.set_place(at as i64 * 1536 * 90_000 / 44_100, 0);
+                unit
+            })
+            .collect();
+        let has = |name: &str| {
+            let found = library().found().expect("found");
+            found.encoders.iter().any(|proven| proven.name == name)
+        };
+        let (name, rate) = if has("libopus") {
+            ("libopus", 48_000)
+        } else {
+            ("aac", 44_100)
+        };
+        let mut encode = Encode::new(
+            name,
+            false,
+            Asked {
+                language: Some("spa".to_string()),
+                ..Asked::default()
+            },
+        );
+        let (packets, described) =
+            run_part(&mut encode, &said.to_map(), units).expect("encoded");
+        let described = PacketDescription::of(&described.expect("described")).expect("packets");
+        assert_eq!(described.sample_rate, Some(rate), "{name}");
+        assert_eq!(described.language.as_deref(), Some("spa"));
+        let last = packets.last().expect("packets");
+        let ends = (last.start() + last.length() as i64) as f64
+            * f64::from(described.time_base.num)
+            / f64::from(described.time_base.den);
+        let lasts = 40.0 * 1536.0 / 44_100.0;
+        assert!((ends - lasts).abs() < 0.05, "{name}: {ends} s of {lasts}");
+    });
+}
+
+#[test]
+fn surround_whose_sides_are_said_as_such_is_coded_as_the_usual_one_by_aac() {
+    cibucan::testing::within(600, || {
+        let (described, packets) = encoded("aac", &SIDE, "SL");
+        let (sound, units) = decoded(&described, packets);
+        assert_eq!(
+            speakers_of(&sound),
+            Some(BACK.iter().map(ToString::to_string).collect())
+        );
+        let heard = levels(&sound, &units);
+        assert!(heard[4] > 0.2 && heard[5] < 0.05, "{heard:?}");
+    });
+}
+
+#[test]
+fn sound_that_changes_goes_on_in_the_encoder_it_began_with_when_asked() {
+    cibucan::testing::within(600, || {
+        let (surround, first) = tone(&SIDE, "FC", 30);
+        let (stereo, second) = tone(&["FL", "FR"], "FL", 30);
+        let mut encode = Encode::new(
+            "aac",
+            false,
+            Asked {
+                global_header: true,
+                one_sound: true,
+                ..Asked::default()
+            },
+        );
+        let mut packets = Vec::new();
+        for (described, units, from) in [(surround, first, 0), (stereo, second, 30 * 1536)] {
+            encode.described(0, &described).expect("it goes on");
+            for mut unit in units {
+                unit.set_place(unit.start() + from, 1536);
+                assert!(encode.put(0, unit).expect("taken").is_none());
+                while let Some(packet) = encode.take(0).expect("given") {
+                    packets.push(packet);
+                }
+            }
+        }
+        encode.end(0).expect("ended");
+        while let Some(packet) = encode.take(0).expect("given") {
+            packets.push(packet);
+        }
+        assert_eq!(encode.changes(0), 0);
+        let described = encode.describe(0).expect("described");
+        let (sound, units) = decoded(&described, packets);
+        let said = SoundDescription::of(&sound).expect("sound");
+        assert_eq!(said.channels, 6);
+        let seconds = units.iter().map(|unit| unit.parts()[0].len).sum::<u64>() as f64
+            / (6.0 * 4.0 * 48_000.0);
+        assert!((seconds - 1.92).abs() < 0.08, "{seconds} s");
     });
 }

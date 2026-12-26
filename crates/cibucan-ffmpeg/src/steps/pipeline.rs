@@ -138,6 +138,8 @@ impl Pipeline {
             preset: None,
             low_latency: false,
             to_quality: false,
+            language: None,
+            one_sound: false,
         };
         let mut parts: Vec<Box<dyn Part>> = Vec::new();
         for edge in &open.edges {

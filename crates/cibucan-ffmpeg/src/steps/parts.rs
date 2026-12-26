@@ -2300,6 +2300,43 @@ pub(crate) struct Asked {
     /// Asked for no bit rate, an encoder that codes to a quality does (x264, x265, SVT-AV1, rav1e, libaom); the
     /// others are given one for the size and rate of their pictures, as every encoder is without this.
     pub to_quality: bool,
+    /// The language of the track it codes, said of its packets.
+    pub language: Option<String>,
+    /// Sound that changes its rate, channels or samples goes on in the encoder it began with, brought to what that
+    /// was: a broadcast goes from surround to stereo and back between a programme and what interrupts it. Else the
+    /// encoder opens anew, or refuses where its setup was said once.
+    pub one_sound: bool,
+}
+
+/// The layouts sound of so many channels is coded with where the encoder does not take its own, the one wanted
+/// first and then what it is brought down to. Surround whose side channels are named as such is one AAC writes only
+/// as a layout of its own that many decoders refuse; naming them as the usual surround costs nothing.
+fn usual_layouts(channels: u16) -> Vec<ffmpeg::ChannelLayout> {
+    use ffmpeg::ChannelLayout;
+    let surround = [
+        ChannelLayout::_5POINT1_BACK,
+        ChannelLayout::_5POINT1,
+        ChannelLayout::STEREO,
+    ];
+    match channels {
+        1 => alloc::vec![ChannelLayout::MONO, ChannelLayout::STEREO],
+        6 => surround.to_vec(),
+        8 => [ChannelLayout::_7POINT1]
+            .into_iter()
+            .chain(surround)
+            .collect(),
+        _ => alloc::vec![ChannelLayout::STEREO, ChannelLayout::MONO],
+    }
+}
+
+/// What a sound encoder takes: its samples, rate and layout as a graph of filters is told it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SoundForm {
+    sample: format::Sample,
+    rate: u32,
+    layout: String,
+    /// Samples it takes at a time; 0 for any.
+    block: u32,
 }
 
 /// Whether an encoder codes to a quality of its own when no bit rate is asked.
@@ -2392,6 +2429,9 @@ pub(crate) struct Encode {
     /// The converted picture waits for the encoder to have room.
     converted_waits: bool,
     converted_sound: frame::Audio,
+    /// What the sound encoder takes, once open; and the time base of the sound given.
+    sound_form: Option<SoundForm>,
+    sound_base: Rational,
     packet: Packet,
     out: VecDeque<Unit>,
     time_base: Rational,
@@ -2479,6 +2519,8 @@ impl Encode {
             converted_picture: frame::Video::empty(),
             converted_waits: false,
             converted_sound: frame::Audio::empty(),
+            sound_form: None,
+            sound_base: Rational(1, 1),
             packet: Packet::empty(),
             out: VecDeque::with_capacity(ROOM),
             time_base: Rational(1, 1),
@@ -2726,6 +2768,7 @@ impl Encode {
             alone: raw::intra_only(codec.id()).then_some(true),
             pixel_aspect: aspect.map(|(width, height)| PixelAspect { width, height }),
             rotation: picture.rotation,
+            language: self.asked.language.clone(),
             ..PacketDescription::default()
         };
         framed(&mut packets, true);
@@ -2744,51 +2787,83 @@ impl Encode {
             .encoder()
             .audio()
             .map_err(|why| failed("an encoder", why))?;
-        let takes: Vec<format::Sample> = codec
-            .audio()
-            .ok()
+        let takes = codec.audio().ok();
+        let samples: Vec<format::Sample> = takes
+            .as_ref()
             .and_then(|audio| audio.formats().map(Iterator::collect))
             .unwrap_or_default();
-        let sample = if takes.is_empty() || takes.contains(&frame.format()) {
+        let sample = if samples.is_empty() || samples.contains(&frame.format()) {
             frame.format()
         } else {
-            takes[0]
+            samples[0]
         };
-        made.set_rate(i32::try_from(frame.rate()).unwrap_or(48_000));
-        if !raw::encode_layout(&mut made, frame) {
-            return Err(cibucan::error::internal(
-                "the sound's layout could not be told",
-            ));
-        }
+        // The sound's own rate where the encoder takes it, else 48 kHz, else the first it has.
+        let rates: Vec<i32> = takes
+            .as_ref()
+            .and_then(|audio| audio.rates().map(Iterator::collect))
+            .unwrap_or_default();
+        let own = i32::try_from(frame.rate()).unwrap_or(48_000);
+        let rate = match rates.as_slice() {
+            [] => own,
+            rates if rates.contains(&own) => own,
+            rates if rates.contains(&48_000) => 48_000,
+            rates => rates[0],
+        };
+        // Its own layout where the encoder lists it; else the usual one of as many channels.
+        let listed: Vec<u64> = takes
+            .as_ref()
+            .and_then(|audio| audio.channel_layouts().map(Iterator::collect))
+            .map(|layouts: Vec<ffmpeg::ChannelLayout>| {
+                layouts.iter().map(ffmpeg::ChannelLayout::bits).collect()
+            })
+            .unwrap_or_default();
+        let channels = frame.channels();
+        let keeps = if listed.is_empty() {
+            !matches!(channels, 6 | 8)
+        } else {
+            listed.contains(&frame.channel_layout().bits())
+        };
+        let usual = usual_layouts(channels)
+            .into_iter()
+            .find(|layout| listed.is_empty() || listed.contains(&layout.bits()))
+            .filter(|_| !keeps);
+        let (layout, channels) = match usual {
+            Some(layout) => {
+                made.set_channel_layout(layout);
+                (
+                    format!("0x{:x}", layout.bits()),
+                    u32::try_from(layout.channels()).unwrap_or(2),
+                )
+            }
+            None => {
+                if !raw::encode_layout(&mut made, frame) {
+                    return Err(cibucan::error::internal(
+                        "the sound's layout could not be told",
+                    ));
+                }
+                (frame_layout(frame), u32::from(channels))
+            }
+        };
+        made.set_rate(rate);
         made.set_format(sample);
-        made.set_time_base(Rational(1, i32::try_from(frame.rate()).unwrap_or(48_000)));
-        made.set_bit_rate(
-            usize::try_from(self.asked.bit_rate.unwrap_or(160_000)).unwrap_or(160_000),
-        );
+        made.set_time_base(Rational(1, rate));
+        let bit_rate = self.asked.bit_rate.unwrap_or(160_000);
+        made.set_bit_rate(usize::try_from(bit_rate).unwrap_or(160_000));
         if self.asked.global_header {
             made.set_flags(codec::flag::Flags::GLOBAL_HEADER);
         }
         let opened = made
             .open_with(Dictionary::new())
             .map_err(|why| failed(&format!("`{}` did not open", self.name), why))?;
-        self.time_base = Rational(1, i32::try_from(frame.rate()).unwrap_or(48_000));
-        let args = format!(
-            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
-            1,
-            frame.rate(),
-            frame.rate(),
-            frame.format().name(),
-            frame_layout(frame)
-        );
-        let spec = format!("aformat=sample_fmts={}", sample.name());
-        let mut graph = graph_of("abuffer", &args, "abuffersink", &spec)
-            .map_err(|why| failed("a conversion for the encoder", why))?;
-        if opened.frame_size() > 0
-            && let Some(mut sink) = graph.get("out")
-        {
-            sink.sink().set_frame_size(opened.frame_size());
-        }
-        self.convert = Some(graph);
+        self.time_base = Rational(1, rate);
+        let rate = u32::try_from(rate).unwrap_or(48_000);
+        self.sound_form = Some(SoundForm {
+            sample,
+            rate,
+            layout,
+            block: opened.frame_size(),
+        });
+        self.convert_sound(frame)?;
         let parameters = codec::Parameters::from(&opened);
         let setup = raw::setup_of(&parameters);
         self.description = Some(
@@ -2797,15 +2872,46 @@ impl Encode {
                 medium: medium::SOUND.to_string(),
                 time_base: time_base_of(self.time_base),
                 setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
-                sample_rate: Some(frame.rate()),
-                channels: Some(u32::from(frame.channels())),
-                bit_rate: self.asked.bit_rate.or(Some(160_000)),
+                sample_rate: Some(rate),
+                channels: Some(channels),
+                bit_rate: Some(bit_rate),
+                language: self.asked.language.clone(),
                 alone: raw::intra_only(codec.id()).then_some(true),
                 ..PacketDescription::default()
             }
             .to_map(),
         );
         self.encoder = Some(Encoder::Sound(opened));
+        Ok(())
+    }
+
+    /// Makes the filters that bring sound like `frame` to what the encoder takes.
+    fn convert_sound(&mut self, frame: &frame::Audio) -> Result<(), ProviderError> {
+        let form = self
+            .sound_form
+            .as_ref()
+            .ok_or_else(|| cibucan::error::internal("no sound encoder"))?;
+        // The filters count in samples.
+        let args = format!(
+            "time_base=1/{rate}:sample_rate={rate}:sample_fmt={}:channel_layout={}",
+            frame.format().name(),
+            frame_layout(frame),
+            rate = frame.rate(),
+        );
+        let spec = format!(
+            "aformat=sample_fmts={}:sample_rates={}:channel_layouts={}",
+            form.sample.name(),
+            form.rate,
+            form.layout
+        );
+        let mut graph = graph_of("abuffer", &args, "abuffersink", &spec)
+            .map_err(|why| failed("a conversion for the encoder", why))?;
+        if form.block > 0
+            && let Some(mut sink) = graph.get("out")
+        {
+            sink.sink().set_frame_size(form.block);
+        }
+        self.convert = Some(graph);
         Ok(())
     }
 
@@ -2996,7 +3102,11 @@ impl Encode {
         let mut sink = graph
             .get("out")
             .ok_or_else(|| cibucan::error::internal("no way out"))?;
+        let counted = sink.sink().time_base();
         while sink.sink().frame(&mut self.converted_sound).is_ok() {
+            let at = self.converted_sound.pts();
+            self.converted_sound
+                .set_pts(at.map(|at| at.rescale(counted, self.time_base)));
             self.timing
                 .time(|| encoder.send_frame(&self.converted_sound))
                 .map_err(|why| failed("encoding", why))?;
@@ -3121,7 +3231,10 @@ impl Part for Encode {
             } else {
                 same_sound(now, description)
             };
-            if !same {
+            if !same && !self.picture && self.asked.one_sound {
+                // The encoder goes on: new filters bring the new sound to what it takes.
+                self.convert = None;
+            } else if !same {
                 self.begin_kept()?;
                 if self.asked.global_header {
                     // The setup was said once, up front, for a container: a new one would need a new container.
@@ -3139,7 +3252,12 @@ impl Part for Encode {
         } else {
             read_sound(description).and_then(|sound| sound.time_base)
         };
-        self.time_base = time_base.map_or(Rational(1, 90_000), rational_of);
+        let time_base = time_base.map_or(Rational(1, 90_000), rational_of);
+        if self.picture {
+            self.time_base = time_base;
+        } else {
+            self.sound_base = time_base;
+        }
         self.input = Some(description.clone());
         Ok(())
     }
@@ -3216,7 +3334,7 @@ impl Part for Encode {
                     } else {
                         sound.channels.max(1) as usize
                     });
-            let frame = raw::sound_of(
+            let mut frame = raw::sound_of(
                 unit,
                 sample,
                 (sound.channels, sound.speakers.as_deref()),
@@ -3224,8 +3342,13 @@ impl Part for Encode {
                 frames,
             )
             .ok_or_else(|| cibucan::error::bad_value("not sound of this flow"))?;
+            let counted = Rational(1, i32::try_from(frame.rate()).unwrap_or(48_000).max(1));
+            let at = frame.pts();
+            frame.set_pts(at.map(|at| at.rescale(self.sound_base, counted)));
             if self.encoder.is_none() {
                 self.open_sound(&frame)?;
+            } else if self.convert.is_none() {
+                self.convert_sound(&frame)?;
             }
             self.send_sound(Some(&frame))?;
         }
