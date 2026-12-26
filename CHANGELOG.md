@@ -75,6 +75,9 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-kit`: `slice::mp4`, and `slice::open` on an MP4: a plain or fragmented MP4 read as a fragmented one
   from the last sync picture at or before a time, its edit lists counted in, its tables walked as it is read.
   `SliceError::NotMp4` replaces `SliceError::Mp4`.
+- `cibucan-cli`: the program `cibucan`: `engines`, `ways FILE` and `convert IN OUT` (`--to`, `--from`, `--limit`,
+  `--device`, `--engine`, `--force`) over the plugin libraries beside it, written beside the target and renamed when
+  whole, with exit codes and words.
 - `cibucan-ffmpeg`: `steps::sample::plain_mp4` writes a stream again as a plain MP4, its `moov` first or last.
 
 ### Changed
