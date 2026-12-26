@@ -448,10 +448,40 @@ fn b_pictures_are_shown_after_their_decoding_and_the_slice_begins_where_one_is_s
         assert_eq!(begins, 2_000, "version {}", u8::from(ctts_v1));
         let (samples, _) = fragments(&bytes, &[1000]);
         assert_eq!(samples[0].index, 50);
-        // Decoded at 2000, shown at 2000 + 80 - 80.
-        assert_eq!((samples[0].dts, samples[0].pts), (2_000, 2_000));
-        assert_eq!((samples[1].dts, samples[1].pts), (2_040, 2_080));
+        // Shown at 2000 + 80 - 80, and decoded 80 before.
+        assert_eq!((samples[0].dts, samples[0].pts), (1_920, 2_000));
+        assert_eq!((samples[1].dts, samples[1].pts), (1_960, 2_080));
+        // From 0, what is decoded before it is decoded at its first ticks, and shown when it was.
+        let (begins, bytes) = sliced(mp4(&[track.clone()], true), 0);
+        assert_eq!(begins, 0);
+        let (samples, _) = fragments(&bytes, &[1000]);
+        let first: Vec<(u64, i64)> = (samples[..5].iter())
+            .map(|sample| (sample.dts, sample.pts))
+            .collect();
+        assert_eq!(first, [(0, 0), (1, 80), (2, 40), (40, 160), (80, 120)]);
     }
+}
+
+#[test]
+fn a_picture_its_tables_show_before_it_is_decoded_is_decoded_early_enough() {
+    // Offsets below zero instead of an edit list: the times shown are the same.
+    let mut track = pictures(100, 25);
+    for (at, sample) in track.samples.iter_mut().enumerate() {
+        sample.offset = match (at % 25, at % 2) {
+            (0, _) => 0,
+            (_, 1) => 40,
+            _ => -40,
+        };
+    }
+    track.ctts_v1 = true;
+    let (begins, bytes) = sliced(mp4(&[track], true), 2_500);
+    assert_eq!(begins, 2_000);
+    let (samples, _) = fragments(&bytes, &[1000]);
+    let first: Vec<(u64, i64)> = (samples[..3].iter())
+        .map(|sample| (sample.dts, sample.pts))
+        .collect();
+    assert_eq!(first, [(1_960, 2_000), (2_000, 2_080), (2_040, 2_040)]);
+    assert!(samples.iter().all(|sample| sample.pts >= sample.dts as i64));
 }
 
 #[test]

@@ -175,3 +175,6 @@ All notable changes to this project are documented here. The format is based on
   pictures, which cannot be decoded, at times before the clock's beginning. They are not given.
 - `cibucan-ffmpeg`: with FFmpeg 7 a picture of two fields, and a key frame, were not known as such once handed from one
   step to the next: interlaced pictures were coded as whole ones. Both are read by the flags every FFmpeg keeps.
+- `cibucan-kit`: an MP4 with B pictures, sliced from a time, was written with pictures shown before they are decoded,
+  which the format allows and FFmpeg reads late: the picture came two pictures or so after the sound. They are
+  decoded earlier instead, and no offset is below zero.

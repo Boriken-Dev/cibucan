@@ -6,7 +6,9 @@
 //! about two seconds and a bounded number of bytes each, each track's samples of that time in it. The first is the
 //! last sample of the picture a decoder can begin at, at or before the time; each other track begins at its sample
 //! that is shown then. An edit list is honoured in the times written, and not carried: an empty edit moves a track's
-//! times later, a media time moves them earlier.
+//! times later, a media time moves them earlier. No sample is written as shown before it is decoded, which readers
+//! disagree on in fragments: a track of B pictures is decoded early enough instead, and what would be decoded before
+//! zero is decoded a tick apart from zero on.
 //!
 //! Pictures, sound and text are carried (`vide`, `soun`, `sbtl`, `subt`, `text`, `clcp`); other tracks (a time code,
 //! hints, metadata) are left out. A text sample (a chapter, a subtitle) shown when the slice begins may have begun
@@ -278,6 +280,8 @@ struct Track {
     /// What the edit list moves the track's times by, in its timescale: later by `delay`, earlier by `shift`.
     delay: u64,
     shift: i64,
+    /// How long before its decoding time the earliest of its samples is shown by the tables, in its timescale.
+    ahead: i64,
 }
 
 fn version(bytes: &[u8], body: &Range<usize>) -> u8 {
@@ -419,6 +423,12 @@ fn track_of(moov: &[u8], trak: &Inner, movie_scale: u32) -> Result<Option<Track>
         Some(elst) => edits(moov, &elst.body, movie_scale, timescale)?,
         None => (0, 0),
     };
+    let ahead = ctts.as_ref().map_or(0, |table| {
+        (0..table.count)
+            .filter_map(|index| be32(moov, table.entry(moov, index)? + 4))
+            .map(|offset| -i64::from(offset as i32))
+            .fold(0, i64::max)
+    });
     Ok(Some(Track {
         id,
         timescale,
@@ -439,6 +449,7 @@ fn track_of(moov: &[u8], trak: &Inner, movie_scale: u32) -> Result<Option<Track>
         wide,
         delay,
         shift,
+        ahead,
     }))
 }
 
@@ -685,15 +696,42 @@ pub(super) struct Fragments<R> {
     walks: Vec<Walk>,
     /// Each track's next sample, read and not yet written.
     next: Vec<Option<Sample>>,
+    /// The decoding time each track's last sample was written with.
+    last: Vec<Option<u64>>,
     out: Cursor<Vec<u8>>,
     sequence: u32,
     /// Where the fragment being made ends, in milliseconds of the tracks' written times.
     until_ms: u64,
 }
 
-/// A sample's written decoding time: its own, later by the track's empty edits.
-fn written_dts(track: &Track, sample: &Sample) -> u64 {
-    sample.dts.saturating_add(track.delay)
+/// `sample` as it is written after one written at `last`: `dts` its decoding time with the track's edits honoured,
+/// `shown` how far after it it is shown, never less than 0, and `duration` to the next sample's decoding time.
+fn written(track: &Track, sample: &Sample, last: Option<u64>) -> Sample {
+    let shown = shown_at(track, sample);
+    let exact = shown
+        .saturating_sub(sample.shown)
+        .saturating_sub(track.ahead);
+    // Before zero, where a fragment's time cannot be, and until the times written there are passed.
+    let moved = match (u64::try_from(exact), last) {
+        (Ok(exact), Some(last)) if exact < last => Some(last.saturating_add(1)),
+        (Ok(_), _) => None,
+        (Err(_), last) => Some(last.map_or(0, |last| last.saturating_add(1))),
+    };
+    let dts = moved.unwrap_or(u64::try_from(exact).unwrap_or(0));
+    let at = i64::try_from(dts).unwrap_or(i64::MAX);
+    let duration = match moved {
+        None => sample.duration,
+        Some(_) => {
+            let ends = exact.saturating_add(i64::from(sample.duration));
+            u32::try_from(ends.saturating_sub(at)).unwrap_or(0).max(1)
+        }
+    };
+    Sample {
+        dts,
+        shown: shown.saturating_sub(at).max(0),
+        duration,
+        ..*sample
+    }
 }
 
 /// Whether the first `mdat` of `file` comes before its `moov`, or it has none.
@@ -825,6 +863,7 @@ pub(super) fn open<R: Read + Seek>(
         length,
         moov: moov_bytes,
         next: alloc::vec![None; tracks.len()],
+        last: alloc::vec![None; tracks.len()],
         tracks,
         walks,
         out: Cursor::new(prologue),
@@ -908,8 +947,9 @@ impl<R: Read + Seek> Fragments<R> {
             if shown < begins {
                 // Written at `begins`: its decoding time there, shown when decoded, for the rest of its time.
                 let delay = i64::try_from(track.delay).unwrap_or(i64::MAX);
-                sample.dts = u64::try_from(begins.saturating_sub(delay)).unwrap_or(0);
-                sample.shown = track.shift;
+                let own = begins.saturating_sub(delay).saturating_add(track.shift);
+                sample.dts = u64::try_from(own).unwrap_or(0);
+                sample.shown = 0;
                 sample.duration = u32::try_from(ends.saturating_sub(begins)).unwrap_or(0);
                 self.next[at] = Some(sample);
             }
@@ -922,11 +962,11 @@ impl<R: Read + Seek> Fragments<R> {
     fn earliest_ms(&self) -> Option<u64> {
         self.tracks
             .iter()
-            .zip(&self.next)
-            .filter_map(|(track, next)| {
-                let sample = next.as_ref()?;
+            .zip(self.next.iter().zip(&self.last))
+            .filter_map(|(track, (next, last))| {
+                let sample = written(track, next.as_ref()?, *last);
                 Some(millis(
-                    i64::try_from(written_dts(track, sample)).unwrap_or(i64::MAX),
+                    i64::try_from(sample.dts).unwrap_or(i64::MAX),
                     track.timescale,
                 ))
             })
@@ -954,8 +994,9 @@ impl<R: Read + Seek> Fragments<R> {
             let mut run = Vec::new();
             while let Some(sample) = self.next[at] {
                 let track = &self.tracks[at];
+                let sample = written(track, &sample, self.last[at]);
                 let time = millis(
-                    i64::try_from(written_dts(track, &sample)).unwrap_or(i64::MAX),
+                    i64::try_from(sample.dts).unwrap_or(i64::MAX),
                     track.timescale,
                 );
                 let same = run
@@ -975,6 +1016,7 @@ impl<R: Read + Seek> Fragments<R> {
                 bytes += u64::from(sample.size);
                 count += 1;
                 run.push(sample);
+                self.last[at] = Some(sample.dts);
                 self.next[at] = self.walks[at].next(track, &self.moov, self.length)?;
             }
             if !run.is_empty() {
@@ -990,7 +1032,7 @@ impl<R: Read + Seek> Fragments<R> {
         Ok(true)
     }
 
-    /// The `moof` of `runs`, then their `mdat`, read from the file.
+    /// The `moof` of `runs`, their samples as they are written, then their `mdat`, read from the file.
     fn moof(&mut self, runs: &[(usize, Vec<Sample>)], bytes: u64) -> Result<Vec<u8>, SliceError> {
         let trafs = |offsets: &[u32]| {
             let mut all = Vec::new();
@@ -1000,12 +1042,7 @@ impl<R: Read + Seek> Fragments<R> {
                 let mut tfhd = track.id.to_be_bytes().to_vec();
                 tfhd.extend_from_slice(&first.description.to_be_bytes());
                 let mut traf = full(b"tfhd", 0, 0x02_0002, &tfhd);
-                traf.extend(full(
-                    b"tfdt",
-                    1,
-                    0,
-                    &written_dts(track, &first).to_be_bytes(),
-                ));
+                traf.extend(full(b"tfdt", 1, 0, &first.dts.to_be_bytes()));
                 let mut trun = (run.len() as u32).to_be_bytes().to_vec();
                 trun.extend_from_slice(&offset.to_be_bytes());
                 for sample in run {
@@ -1017,11 +1054,8 @@ impl<R: Read + Seek> Fragments<R> {
                         0x0101_0000
                     };
                     trun.extend_from_slice(&flags.to_be_bytes());
-                    let shown = sample.shown.saturating_sub(track.shift);
-                    trun.extend_from_slice(
-                        &(shown.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
-                            .to_be_bytes(),
-                    );
+                    let shown = i32::try_from(sample.shown).unwrap_or(i32::MAX);
+                    trun.extend_from_slice(&shown.to_be_bytes());
                 }
                 traf.extend(full(b"trun", 1, 0x00_0F01, &trun));
                 all.extend(boxed(b"traf", &traf));
