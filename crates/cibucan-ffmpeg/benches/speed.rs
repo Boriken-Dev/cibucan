@@ -4,9 +4,11 @@
 //! CIBUCAN_BENCH_FFMPEG=/path/to/ffmpeg cargo bench -p cibucan-ffmpeg --bench speed
 //! ```
 //!
-//! Inputs are made here: 120 pictures at 30 a second with sound, 720p, 1080p and 4K, still (a gradient that moves) and
-//! busy (new noise in every picture). Each is converted H.264 to H.264 at a rate, and copied, through cibucan in this
-//! process, through the worker, and by `ffmpeg` itself; 1080p also on the device that proved itself. Then one decode
+//! Inputs are made here: 120 pictures at 30 a second with sound (40 at 4K, to stay under a gigabyte), 720p, 1080p
+//! and 4K, still (a gradient that moves) and busy (new noise in every picture, about a megabyte a 1080p picture,
+//! which no rate holds down). Each is converted H.264 to H.264 at a rate, and copied, through cibucan in this
+//! process, through the worker, and by `ffmpeg` itself; 1080p still also on the device that proved itself (busy
+//! pictures are more than this machine's device takes, under `ffmpeg` as well: see the README). Then one decode
 //! feeds three encodes through shares, against three whole runs at once. Printed as Markdown tables.
 
 #![allow(missing_docs)]
@@ -32,7 +34,9 @@ use cibucan_ffmpeg::steps::{Library, Pipeline, Timing, WorkerFlow};
 use cibucan_media::forms::{PICTURE, PictureDescription, TimeBase, layout};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+/// Pictures of each input, and of 4K ones.
 const PICTURES: u32 = 120;
+const PICTURES_4K: u32 = 40;
 const RATE: u32 = 30;
 
 struct Bytes(Vec<Unit>);
@@ -114,7 +118,21 @@ fn open(edges: &[&str], holds: Vec<Limit>) -> Open {
 }
 
 /// Runs `runs` (each a whole chain over `input`) at once in this process; answers the cost and the timings.
+/// Runs of each way: the one of median time is kept, as one run on a busy machine is too uneven to compare.
+const TIMES: usize = 3;
+
+/// `measure` run [`TIMES`] times: the run of median time.
+fn median<T>(mut measure: impl FnMut() -> T, wall: impl Fn(&T) -> Duration) -> T {
+    let mut runs: Vec<T> = (0..TIMES).map(|_| measure()).collect();
+    runs.sort_by_key(|run| wall(run));
+    runs.swap_remove(TIMES / 2)
+}
+
 fn in_process(library: &Library, runs: &[Open], input: &[u8]) -> (Cost, Vec<Timing>) {
+    median(|| in_process_once(library, runs, input), |run| run.0.wall)
+}
+
+fn in_process_once(library: &Library, runs: &[Open], input: &[u8]) -> (Cost, Vec<Timing>) {
     let timings = Arc::new(Mutex::new(Vec::new()));
     let mut chain = Chain::new(Options::default());
     let mut counts = Vec::new();
@@ -191,6 +209,10 @@ fn measured_here(work: impl FnOnce()) -> Cost {
 
 /// Runs `open` in the worker over `input`.
 fn in_worker(open: &Open, input: &[u8]) -> Cost {
+    median(|| in_worker_once(open, input), |cost| cost.wall)
+}
+
+fn in_worker_once(open: &Open, input: &[u8]) -> Cost {
     let waker = Waker::new();
     let wake = {
         let waker = waker.clone();
@@ -237,6 +259,13 @@ fn in_worker(open: &Open, input: &[u8]) -> Cost {
 
 /// Runs the `ffmpeg` program with `arguments` between its standard input and output, `runs` at once.
 fn by_ffmpeg(ffmpeg: &str, arguments: &[String], input: &[u8], runs: usize) -> Cost {
+    median(
+        || by_ffmpeg_once(ffmpeg, arguments, input, runs),
+        |cost| cost.wall,
+    )
+}
+
+fn by_ffmpeg_once(ffmpeg: &str, arguments: &[String], input: &[u8], runs: usize) -> Cost {
     let began = Instant::now();
     let mut running = Vec::new();
     for _ in 0..runs {
@@ -322,8 +351,8 @@ fn stages(timings: &[Timing]) -> String {
         .join(", ")
 }
 
-fn row(what: &str, way: &str, cost: Cost, control: Option<Cost>, timings: &str) {
-    let fps = f64::from(PICTURES) / cost.wall.as_secs_f64();
+fn row(pictures: u32, what: &str, way: &str, cost: Cost, control: Option<Cost>, timings: &str) {
+    let fps = f64::from(pictures) / cost.wall.as_secs_f64();
     let against = control.map_or("".to_string(), |control| {
         format!(
             "{:+.1}%",
@@ -372,13 +401,14 @@ fn main() {
         (1920, 1080, 5_000),
         (3840, 2160, 15_000),
     ] {
+        let pictures = if height > 1080 { PICTURES_4K } else { PICTURES };
         for busy in [false, true] {
             let made = Instant::now();
             let input = sample::make(
                 &library,
                 &Sample {
                     rate: RATE,
-                    pictures: PICTURES,
+                    pictures,
                     busy,
                     encoder: Some(software.clone()),
                     bit_rate: Some(kbps * 2000),
@@ -417,9 +447,16 @@ fn main() {
             let (here, timings) = in_process(&library, &[open(&edges, holds.clone())], &input);
             let worker = in_worker(&open(&edges, holds.clone()), &input);
             let what = format!("{name} → H.264 {kbps}k");
-            row(&what, "cibucan", here, Some(control), &stages(&timings));
-            row(&what, "worker", worker, Some(control), "");
-            row(&what, "ffmpeg", control, None, "");
+            row(
+                pictures,
+                &what,
+                "cibucan",
+                here,
+                Some(control),
+                &stages(&timings),
+            );
+            row(pictures, &what, "worker", worker, Some(control), "");
+            row(pictures, &what, "ffmpeg", control, None, "");
 
             let copy_words: Vec<String> = ["-c", "copy", "-f", "mpegts"]
                 .iter()
@@ -433,11 +470,23 @@ fn main() {
             );
             let worker = in_worker(&open(&["split", "join2.video/mp2t"], Vec::new()), &input);
             let what = format!("{name} copy");
-            row(&what, "cibucan", here, Some(control), &stages(&timings));
-            row(&what, "worker", worker, Some(control), "");
-            row(&what, "ffmpeg", control, None, "");
+            row(
+                pictures,
+                &what,
+                "cibucan",
+                here,
+                Some(control),
+                &stages(&timings),
+            );
+            row(pictures, &what, "worker", worker, Some(control), "");
+            row(pictures, &what, "ffmpeg", control, None, "");
 
-            if let (Some(device), Some(encoder), 1080) = (device, surface_encoder, height) {
+            if let (Some(_), Some(_), 1080, true) = (device, surface_encoder, height, busy) {
+                eprintln!(
+                    "{name} on the device: not run; its pictures are more than the device's decoder takes, and \
+                     its encoder stops answering on them, under `ffmpeg` as well"
+                );
+            } else if let (Some(device), Some(encoder), 1080) = (device, surface_encoder, height) {
                 let decode = format!("decode.{}", device.kind);
                 let encode = format!("encode.{}", encoder.name);
                 let edges = [
@@ -469,9 +518,16 @@ fn main() {
                 let (here, timings) = in_process(&library, &[open(&edges, holds.clone())], &input);
                 let worker = in_worker(&open(&edges, holds.clone()), &input);
                 let what = format!("{name} → {} on {}", encoder.name, device.kind);
-                row(&what, "cibucan", here, Some(control), &stages(&timings));
-                row(&what, "worker", worker, Some(control), "");
-                row(&what, "ffmpeg", control, None, "");
+                row(
+                    pictures,
+                    &what,
+                    "cibucan",
+                    here,
+                    Some(control),
+                    &stages(&timings),
+                );
+                row(pictures, &what, "worker", worker, Some(control), "");
+                row(pictures, &what, "ffmpeg", control, None, "");
             }
 
             if (height, busy) == (1080, false) {
@@ -483,6 +539,19 @@ fn main() {
 
 /// `ffmpeg` decoding on `device`, its pictures left on `surface`.
 fn by_ffmpeg_on(
+    ffmpeg: &str,
+    device: &str,
+    surface: &str,
+    arguments: &[String],
+    input: &[u8],
+) -> Cost {
+    median(
+        || by_ffmpeg_on_once(ffmpeg, device, surface, arguments, input),
+        |cost| cost.wall,
+    )
+}
+
+fn by_ffmpeg_on_once(
     ffmpeg: &str,
     device: &str,
     surface: &str,
@@ -633,12 +702,13 @@ fn tee(library: &Library, ffmpeg: &str, software: &str, kbps: u64, input: &[u8])
     let control = by_ffmpeg(ffmpeg, &words, input, 3);
     let what = "1080p still: 1 decode → 3 encodes";
     row(
+        PICTURES,
         what,
         "cibucan, shared",
         shared,
         Some(control),
         &stages(&timings.lock().unwrap()),
     );
-    row(what, "cibucan, 3 runs", three, Some(control), "");
-    row(what, "ffmpeg, 3 runs", control, None, "");
+    row(PICTURES, what, "cibucan, 3 runs", three, Some(control), "");
+    row(PICTURES, what, "ffmpeg, 3 runs", control, None, "");
 }
