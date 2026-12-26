@@ -33,6 +33,19 @@ struct Route {
     ended: bool,
 }
 
+impl Route {
+    fn between(from: (usize, u32), to: (usize, u32)) -> Route {
+        Route {
+            from,
+            to,
+            held: None,
+            described: false,
+            seen: 0,
+            ended: false,
+        }
+    }
+}
+
 /// One or several steps of FFmpeg's, joined, as a run.
 pub struct Pipeline {
     parts: Vec<Box<dyn Part>>,
@@ -150,28 +163,14 @@ impl Pipeline {
         }
         let mut routes = Vec::new();
         for at in 1..parts.len() {
-            routes.push(Route {
-                from: (at - 1, 0),
-                to: (at, 0),
-                held: None,
-                described: false,
-                seen: 0,
-                ended: false,
-            });
+            routes.push(Route::between((at - 1, 0), (at, 0)));
         }
         let last = parts.len() - 1;
         let mut inputs: Vec<(usize, u32)> =
             (0..parts[0].inputs()).map(|input| (0, input)).collect();
         if last > 0 && parts[last].inputs() > 1 {
             if open.edges[0] == "split" {
-                routes.push(Route {
-                    from: (0, 1),
-                    to: (last, 1),
-                    held: None,
-                    described: false,
-                    seen: 0,
-                    ended: false,
-                });
+                routes.push(Route::between((0, 1), (last, 1)));
             } else {
                 inputs.push((last, 1));
             }
@@ -203,6 +202,60 @@ impl Pipeline {
             }
         }
         Ok(pipeline)
+    }
+
+    /// A run of `parts`, each named for a person, whose units go where `routes` say: from a part's output to an input
+    /// of a later part. It takes nothing from outside; what the last part gives is its output.
+    pub(crate) fn of_parts(
+        parts: Vec<Box<dyn Part>>,
+        names: Vec<String>,
+        routes: &[((usize, u32), (usize, u32))],
+        wake: Wake,
+    ) -> Pipeline {
+        Pipeline {
+            parts,
+            routes: routes
+                .iter()
+                .map(|(from, to)| Route::between(*from, *to))
+                .collect(),
+            inputs: Vec::new(),
+            ready: Vec::new(),
+            changed: Vec::new(),
+            told: Vec::new(),
+            seen: Vec::new(),
+            said: Vec::new(),
+            asks: Vec::new(),
+            giving: None,
+            failed: None,
+            wake,
+            taken: 0,
+            given: 0,
+            watched: super::watch::doing(|| format!("a run of {names:?}, opened")),
+            edges: names,
+            report: None,
+        }
+    }
+
+    /// The next unit of its first output, when it has one now.
+    ///
+    /// # Errors
+    ///
+    /// Why the run failed.
+    pub(crate) fn next_unit(&mut self) -> Result<Option<Unit>, ProviderError> {
+        self.pump()?;
+        // Nobody of a run of parts feeds it from outside: what its parts ask is heard by them alone.
+        self.asks.clear();
+        let unit = self.ready.first_mut().and_then(VecDeque::pop_front);
+        self.given += u64::from(unit.is_some());
+        if unit.is_some() {
+            self.changed[0] = false;
+        }
+        Ok(unit)
+    }
+
+    /// Whether its first output was given to its end.
+    pub(crate) fn over(&self) -> bool {
+        self.ready.first().is_none_or(VecDeque::is_empty) && self.parts[self.last()].ended(0)
     }
 
     /// Hands its timings to `report` when it is dropped.

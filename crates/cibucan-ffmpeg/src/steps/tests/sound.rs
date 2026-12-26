@@ -10,6 +10,7 @@ use cibucan_media::forms::{PACKETS, PacketDescription, SoundDescription, TimeBas
 
 use super::super::parts::{Asked, Decode, Encode, Part};
 use super::super::run_part;
+use super::super::sample::{self, Sample};
 use super::{drive, library, tracks_of};
 
 const SIDE: [&str; 6] = ["FL", "FR", "FC", "LFE", "SL", "SR"];

@@ -167,7 +167,7 @@ pub fn capabilities() -> Result<TranscoderCapabilities, String> {
 /// What a conversion says of itself on standard error, where that is
 /// read: which codec it found to use. Nothing in a host, whose
 /// standard error is its log.
-fn told(what: &str) {
+pub(crate) fn told(what: &str) {
     if SAYS.load(core::sync::atomic::Ordering::Relaxed) {
         eprintln!("{what}");
     }

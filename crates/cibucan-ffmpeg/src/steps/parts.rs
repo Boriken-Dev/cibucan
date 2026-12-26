@@ -30,6 +30,7 @@ use ffmpeg_next as ffmpeg;
 use super::colour::Colour;
 use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, rate_of};
 use crate::arguments::{BLANK, Keyframes, fitted_to_multiples};
+use crate::library::told;
 use crate::raw;
 
 /// Surfaces a decoder on a device keeps beyond what it needs itself: what may be held downstream at once.
@@ -618,6 +619,18 @@ impl SplitShared {
 /// What the libraries read: the units offered, in order, waiting for more.
 struct UnitReader(Arc<SplitShared>);
 
+/// A reader of the split's own, read no more once the split was dropped.
+struct OwnReader(Box<dyn std::io::Read + Send>, Arc<SplitShared>);
+
+impl std::io::Read for OwnReader {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.state().cancelled {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.0.read(into)
+    }
+}
+
 impl std::io::Read for UnitReader {
     fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
         let mut state = self.0.state();
@@ -761,7 +774,10 @@ impl Split {
         let thread = std::thread::Builder::new()
             .name("cibucan FFmpeg split".to_string())
             .spawn(move || {
-                let reader = reader.unwrap_or_else(|| Box::new(UnitReader(Arc::clone(&read))));
+                let reader: Box<dyn std::io::Read + Send> = match reader {
+                    Some(reader) => Box::new(OwnReader(reader, Arc::clone(&read))),
+                    None => Box::new(UnitReader(Arc::clone(&read))),
+                };
                 let outcome = split(reader, &read, &timed, &reading);
                 let mut state = read.state();
                 if let Err(why) = outcome
@@ -1376,7 +1392,6 @@ impl Decode {
     }
 
     /// A decoder in memory that tries the system's decoders of `names` first, quietly, for the codec they decode.
-    #[cfg_attr(not(test), expect(dead_code, reason = "a conversion's pipeline uses it next"))]
     pub(crate) fn trying_system(names: &[&str]) -> Decode {
         Decode {
             system: names.iter().map(ToString::to_string).collect(),
@@ -1473,6 +1488,7 @@ impl Decode {
                 let mut made = context.decoder();
                 made.set_packet_time_base(self.time_base);
                 if let Some(opened) = quietly(|| made.open_as(found).ok()?.video().ok()) {
+                    told(&format!("the picture is decoded by `{name}`"));
                     self.decoder = Some(Decoder::Picture(opened));
                     return Ok(());
                 }
@@ -2885,6 +2901,7 @@ impl Encode {
             };
             match opened {
                 Ok(()) => {
+                    told(&format!("the picture is encoded by `{name}`"));
                     // Opened anew later, it is this one.
                     self.names = alloc::vec![name.clone()];
                     return Ok(());

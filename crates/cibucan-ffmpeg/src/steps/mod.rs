@@ -8,6 +8,7 @@
 //! other edges (`joins = "ffmpeg"`), so neighbours the planner hands over as one stage run as one [`Pipeline`].
 
 mod colour;
+pub(crate) mod conversion;
 mod parts;
 mod pipeline;
 mod prove;
