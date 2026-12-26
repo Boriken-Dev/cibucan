@@ -184,6 +184,7 @@ pub(crate) fn same_sound(old: &Map, new: &Map) -> bool {
                 && old.planar == new.planar
                 && old.format == new.format
                 && old.time_base == new.time_base
+                && old.speakers == new.speakers
         }
         _ => false,
     }
@@ -347,9 +348,90 @@ fn sound_description(frame: &frame::Audio, time_base: Rational) -> Map {
         planar: sample.is_planar(),
         format: Some(sample_name(sample).to_string()),
         time_base: Some(time_base_of(time_base)),
-        ..SoundDescription::default()
+        speakers: raw::speakers_of(frame),
     }
     .to_map()
+}
+
+/// The libraries' text for the layout of `frame`'s channels.
+fn frame_layout(frame: &frame::Audio) -> String {
+    raw::layout_text(
+        raw::speakers_of(frame).as_deref(),
+        u32::from(frame.channels()),
+    )
+}
+
+/// The samples' format of the same kind, interleaved.
+fn packed(sample: format::Sample) -> format::Sample {
+    use format::sample::Type::Packed;
+    match sample {
+        format::Sample::U8(_) => format::Sample::U8(Packed),
+        format::Sample::I16(_) => format::Sample::I16(Packed),
+        format::Sample::I32(_) => format::Sample::I32(Packed),
+        format::Sample::I64(_) => format::Sample::I64(Packed),
+        format::Sample::F32(_) => format::Sample::F32(Packed),
+        format::Sample::F64(_) => format::Sample::F64(Packed),
+        format::Sample::None => format::Sample::None,
+    }
+}
+
+/// Planar sound of more channels than a unit has parts, interleaved into one part: the one copy it costs, made by
+/// the libraries' own conversion.
+struct Packer {
+    graph: Option<(String, filter::Graph)>,
+    frame: frame::Audio,
+}
+
+impl Packer {
+    fn new() -> Packer {
+        Packer {
+            graph: None,
+            frame: frame::Audio::empty(),
+        }
+    }
+
+    /// Whether `frame` must be interleaved to fit a unit.
+    fn needed(frame: &frame::Audio) -> bool {
+        frame.format().is_planar() && usize::from(frame.channels()) > cibucan::unit::MAX_PARTS
+    }
+
+    /// `frame` interleaved, in a frame of its own.
+    fn pack(
+        &mut self,
+        frame: &frame::Audio,
+        time_base: Rational,
+    ) -> Result<&mut frame::Audio, ProviderError> {
+        let args = format!(
+            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
+            time_base.numerator(),
+            time_base.denominator().max(1),
+            frame.rate(),
+            frame.format().name(),
+            frame_layout(frame)
+        );
+        if self.graph.as_ref().is_none_or(|(made, _)| *made != args) {
+            let spec = format!("aformat=sample_fmts={}", packed(frame.format()).name());
+            let graph = graph_of("abuffer", &args, "abuffersink", &spec)
+                .map_err(|why| failed("sound could not be interleaved", why))?;
+            self.graph = Some((args, graph));
+        }
+        let Some((_, graph)) = self.graph.as_mut() else {
+            return Err(cibucan::error::internal("no conversion"));
+        };
+        graph
+            .get("in")
+            .ok_or_else(|| cibucan::error::internal("no way in"))?
+            .source()
+            .add(frame)
+            .map_err(|why| failed("sound could not be interleaved", why))?;
+        graph
+            .get("out")
+            .ok_or_else(|| cibucan::error::internal("no way out"))?
+            .sink()
+            .frame(&mut self.frame)
+            .map_err(|why| failed("sound could not be interleaved", why))?;
+        Ok(&mut self.frame)
+    }
 }
 
 fn read_sound(description: &Map) -> Option<SoundDescription> {
@@ -793,6 +875,7 @@ pub(crate) struct Decode {
     decoder: Option<Decoder>,
     picture: frame::Video,
     sound: frame::Audio,
+    packer: Packer,
     out: VecDeque<Unit>,
     kept: VecDeque<Unit>,
     given: Option<i64>,
@@ -819,6 +902,7 @@ impl Decode {
             decoder: None,
             picture: frame::Video::empty(),
             sound: frame::Audio::empty(),
+            packer: Packer::new(),
             out: VecDeque::with_capacity(ROOM),
             kept: VecDeque::with_capacity(64),
             given: None,
@@ -982,16 +1066,18 @@ impl Decode {
                 }
                 raw::picture_unit(&mut self.picture)
             } else {
+                let frame = if Packer::needed(&self.sound) {
+                    self.packer.pack(&self.sound, self.time_base)?
+                } else {
+                    &mut self.sound
+                };
                 if self.description.is_none() {
-                    self.description = Some(sound_description(&self.sound, self.time_base));
+                    self.description = Some(sound_description(frame, self.time_base));
                 }
-                raw::sound_unit(&mut self.sound)
+                raw::sound_unit(frame)
             };
-            let unit = unit.ok_or_else(|| {
-                cibucan::error::unsupported(
-                    "a decoded frame does not fit a unit (more than four planes)",
-                )
-            })?;
+            let unit = unit
+                .ok_or_else(|| cibucan::error::internal("a decoded frame does not fit a unit"))?;
             self.out.push_back(unit);
         }
         Ok(())
@@ -1346,14 +1432,11 @@ pub(crate) fn sound_graph(holds: &[Limit]) -> String {
             }
             sound_property::CHANNELS => {
                 if let Some(channels) = number(limit) {
-                    let layout = match channels {
-                        1 => "mono",
-                        2 => "stereo",
-                        6 => "5.1",
-                        8 => "7.1",
-                        _ => "stereo",
-                    };
-                    format.push(format!("channel_layouts={layout}"));
+                    let channels = u32::try_from(channels).unwrap_or(2);
+                    format.push(format!(
+                        "channel_layouts={}",
+                        raw::layout_text(None, channels)
+                    ));
                 }
             }
             sound_property::FORMAT => {
@@ -1388,6 +1471,7 @@ pub(crate) struct Filter {
     out: VecDeque<Unit>,
     picture_frame: frame::Video,
     sound_frame: frame::Audio,
+    packer: Packer,
     finished: bool,
     flushed: bool,
     description: Option<Map>,
@@ -1406,6 +1490,7 @@ impl Filter {
             out: VecDeque::with_capacity(ROOM),
             picture_frame: frame::Video::empty(),
             sound_frame: frame::Audio::empty(),
+            packer: Packer::new(),
             finished: false,
             flushed: false,
             description: None,
@@ -1438,12 +1523,12 @@ impl Filter {
     ) -> Result<filter::Graph, ffmpeg::Error> {
         let spec = sound_graph(&self.holds);
         let args = format!(
-            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}c",
+            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
             time_base.numerator(),
             time_base.denominator().max(1),
             frame.rate(),
             frame.format().name(),
-            frame.channels()
+            frame_layout(frame)
         );
         graph_of("abuffer", &args, "abuffersink", &spec)
     }
@@ -1506,10 +1591,15 @@ impl Filter {
                 }
                 raw::picture_unit(&mut self.picture_frame)
             } else {
+                let frame = if Packer::needed(&self.sound_frame) {
+                    self.packer.pack(&self.sound_frame, time_base)?
+                } else {
+                    &mut self.sound_frame
+                };
                 if self.description.is_none() {
-                    self.description = Some(sound_description(&self.sound_frame, time_base));
+                    self.description = Some(sound_description(frame, time_base));
                 }
-                raw::sound_unit(&mut self.sound_frame)
+                raw::sound_unit(frame)
             };
             let unit = unit
                 .ok_or_else(|| cibucan::error::internal("a filtered frame does not fit a unit"))?;
@@ -1607,8 +1697,14 @@ impl Part for Filter {
                     } else {
                         sound.channels.max(1) as usize
                     });
-            let frame = raw::sound_of(unit, sample, sound.channels, sound.sample_rate, frames)
-                .ok_or_else(|| cibucan::error::bad_value("not sound of this flow"))?;
+            let frame = raw::sound_of(
+                unit,
+                sample,
+                (sound.channels, sound.speakers.as_deref()),
+                sound.sample_rate,
+                frames,
+            )
+            .ok_or_else(|| cibucan::error::bad_value("not sound of this flow"))?;
             if self.graph.is_none() {
                 self.graph = Some(
                     self.graph_for_sound(&frame, time_base)
@@ -1939,7 +2035,11 @@ impl Encode {
             takes[0]
         };
         made.set_rate(i32::try_from(frame.rate()).unwrap_or(48_000));
-        made.set_channel_layout(ffmpeg::ChannelLayout::default(i32::from(frame.channels())));
+        if !raw::encode_layout(&mut made, frame) {
+            return Err(cibucan::error::internal(
+                "the sound's layout could not be told",
+            ));
+        }
         made.set_format(sample);
         made.set_time_base(Rational(1, i32::try_from(frame.rate()).unwrap_or(48_000)));
         made.set_bit_rate(
@@ -1953,12 +2053,12 @@ impl Encode {
             .map_err(|why| failed(&format!("`{}` did not open", self.name), why))?;
         self.time_base = Rational(1, i32::try_from(frame.rate()).unwrap_or(48_000));
         let args = format!(
-            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}c",
+            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
             1,
             frame.rate(),
             frame.rate(),
             frame.format().name(),
-            frame.channels()
+            frame_layout(frame)
         );
         let spec = format!("aformat=sample_fmts={}", sample.name());
         let mut graph = graph_of("abuffer", &args, "abuffersink", &spec)
@@ -2263,8 +2363,14 @@ impl Part for Encode {
                     } else {
                         sound.channels.max(1) as usize
                     });
-            let frame = raw::sound_of(unit, sample, sound.channels, sound.sample_rate, frames)
-                .ok_or_else(|| cibucan::error::bad_value("not sound of this flow"))?;
+            let frame = raw::sound_of(
+                unit,
+                sample,
+                (sound.channels, sound.speakers.as_deref()),
+                sound.sample_rate,
+                frames,
+            )
+            .ok_or_else(|| cibucan::error::bad_value("not sound of this flow"))?;
             if self.encoder.is_none() {
                 self.open_sound(&frame)?;
             }

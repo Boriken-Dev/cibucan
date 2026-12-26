@@ -934,3 +934,50 @@ fn d3d11_pictures_say_what_a_receiver_needs() {
             .expect("given back from another thread");
     });
 }
+
+/// What a container holds: each track's description and its packets.
+fn tracks_of(bytes: &[u8]) -> Vec<(Map, Vec<Unit>)> {
+    let mut split = Split::start(Arc::new(|| {})).expect("a split");
+    split.described(0, &Map::new()).expect("described");
+    let mut packets: Vec<Vec<Unit>> = Vec::new();
+    let take = |split: &mut Split, packets: &mut Vec<Vec<Unit>>| {
+        for output in 0..split.outputs() {
+            while let Some(packet) = split.take(output).expect("packets") {
+                if packets.len() <= output as usize {
+                    packets.resize_with(output as usize + 1, Vec::new);
+                }
+                packets[output as usize].push(packet);
+            }
+        }
+    };
+    for chunk in Bytes::of(bytes).0.into_iter().rev() {
+        let mut unit = Some(chunk);
+        while let Some(held) = unit.take() {
+            unit = split.put(0, held).expect("taken");
+            take(&mut split, &mut packets);
+            if unit.is_some() {
+                std::thread::yield_now();
+            }
+        }
+    }
+    split.end(0).expect("ended");
+    while (0..split.outputs()).any(|output| !split.ended(output)) || split.outputs() == 0 {
+        split.check().expect("a container that can be read");
+        take(&mut split, &mut packets);
+        std::thread::yield_now();
+    }
+    take(&mut split, &mut packets);
+    packets.resize_with(split.outputs() as usize, Vec::new);
+    packets
+        .into_iter()
+        .enumerate()
+        .map(|(output, units)| {
+            (
+                split.describe(output as u32).expect("a described track"),
+                units,
+            )
+        })
+        .collect()
+}
+
+mod sound;

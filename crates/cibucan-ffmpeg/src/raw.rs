@@ -768,11 +768,11 @@ pub(crate) fn picture_of(
 }
 
 /// The sound a unit holds: a new reference when it is one of ours, else a frame over its memory (no copy) of
-/// `format`, `channels`, `rate` and `samples`.
+/// `format`, `channels` on `speakers` (else their usual layout), `rate` and `samples`.
 pub(crate) fn sound_of(
     unit: Unit,
     format: format::Sample,
-    channels: u32,
+    (channels, speakers): (u32, Option<&[alloc::string::String]>),
     rate: u32,
     samples: usize,
 ) -> Option<frame::Audio> {
@@ -793,7 +793,7 @@ pub(crate) fn sound_of(
         (*raw).format = ffi::AVSampleFormat::from(format) as c_int;
         (*raw).nb_samples = c_int::try_from(samples).ok()?;
         (*raw).sample_rate = c_int::try_from(rate).ok()?;
-        ffi::av_channel_layout_default(&mut (*raw).ch_layout, c_int::try_from(channels).ok()?);
+        fill_layout(&mut (*raw).ch_layout, speakers, channels);
         (*raw).pts = start;
         if !wrap_planes(raw, unit, planes) {
             return None;
@@ -1450,5 +1450,116 @@ pub(crate) fn intra_only(id: codec::Id) -> bool {
     unsafe {
         let described = ffi::avcodec_descriptor_get(id.into());
         !described.is_null() && (*described).props & ffi::AV_CODEC_PROP_INTRA_ONLY as c_int != 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Where each channel of sound is heard: a layout of the libraries' and the speakers a flow names, both ways.
+
+/// The speakers of `layout` by the libraries' names for them (`FL`, `FR`, `FC`, `LFE`, `SL`, …, which are the
+/// names a flow uses); `None` when its order is not stated or a channel is no speaker.
+///
+/// # Safety
+///
+/// `layout` is a live, initialised layout.
+unsafe fn speakers_in(layout: *const ffi::AVChannelLayout) -> Option<Vec<alloc::string::String>> {
+    // SAFETY: by this function's contract; a name is written into a buffer of ours, ended by a NUL.
+    unsafe {
+        if (*layout).order == ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC
+            || (*layout).order == ffi::AVChannelOrder::AV_CHANNEL_ORDER_AMBISONIC
+        {
+            return None;
+        }
+        let count = u32::try_from((*layout).nb_channels).ok()?;
+        let mut speakers = Vec::with_capacity(count as usize);
+        for at in 0..count {
+            let channel = ffi::av_channel_layout_channel_from_index(layout, at);
+            // Below 0: none; from `AV_CHAN_UNUSED` on: no speaker.
+            if (channel as c_int) < 0
+                || (channel as c_int) >= ffi::AVChannel::AV_CHAN_UNUSED as c_int
+            {
+                return None;
+            }
+            let mut name = [0 as core::ffi::c_char; 32];
+            if ffi::av_channel_name(name.as_mut_ptr(), name.len(), channel) < 0 {
+                return None;
+            }
+            let text = core::ffi::CStr::from_ptr(name.as_ptr()).to_str().ok()?;
+            speakers.push(text.into());
+        }
+        Some(speakers)
+    }
+}
+
+/// The speakers of a frame of sound, as [`speakers_in`].
+pub(crate) fn speakers_of(frame: &frame::Audio) -> Option<Vec<alloc::string::String>> {
+    // SAFETY: the frame is alive for the borrow, and its layout with it.
+    unsafe { speakers_in(&(*frame.as_ptr()).ch_layout) }
+}
+
+/// Fills `layout` with `speakers` when they make one of `channels` the libraries know, else the libraries' usual
+/// layout of that many channels.
+///
+/// # Safety
+///
+/// `layout` is a live layout, which is uninitialised first.
+unsafe fn fill_layout(
+    layout: *mut ffi::AVChannelLayout,
+    speakers: Option<&[alloc::string::String]>,
+    channels: u32,
+) {
+    let named = speakers
+        .filter(|speakers| speakers.len() == channels as usize)
+        .and_then(|speakers| alloc::ffi::CString::new(speakers.join("+")).ok());
+    // SAFETY: by this function's contract; a layout read from a NUL-ended name, else made from a count.
+    unsafe {
+        ffi::av_channel_layout_uninit(layout);
+        if let Some(named) = named
+            && ffi::av_channel_layout_from_string(layout, named.as_ptr()) >= 0
+            && u32::try_from((*layout).nb_channels).ok() == Some(channels)
+        {
+            return;
+        }
+        ffi::av_channel_layout_uninit(layout);
+        ffi::av_channel_layout_default(layout, c_int::try_from(channels).unwrap_or(2));
+    }
+}
+
+/// The libraries' text for the layout of `speakers` (`FL+FR+FC+LFE+SL+SR`), else for their usual layout of
+/// `channels` (`5.1`): what a graph of filters is told.
+pub(crate) fn layout_text(
+    speakers: Option<&[alloc::string::String]>,
+    channels: u32,
+) -> alloc::string::String {
+    // SAFETY: a layout of our own, filled, described into a buffer of ours ended by a NUL, then freed.
+    unsafe {
+        let mut layout: ffi::AVChannelLayout = core::mem::zeroed();
+        fill_layout(&mut layout, speakers, channels);
+        let mut text = [0 as core::ffi::c_char; 256];
+        let written = ffi::av_channel_layout_describe(&layout, text.as_mut_ptr(), text.len());
+        ffi::av_channel_layout_uninit(&mut layout);
+        if written < 0 {
+            return alloc::format!("{channels}c");
+        }
+        core::ffi::CStr::from_ptr(text.as_ptr())
+            .to_str()
+            .map_or_else(
+                |_| alloc::format!("{channels}c"),
+                alloc::string::ToString::to_string,
+            )
+    }
+}
+
+// Tells an encoder not yet open that its sound is laid out as `frame`'s.
+pub(crate) fn encode_layout(
+    encoder: &mut ffmpeg::encoder::audio::Audio,
+    frame: &frame::Audio,
+) -> bool {
+    // SAFETY: the encoder's context is ours and not open yet; the copy replaces its layout.
+    unsafe {
+        ffi::av_channel_layout_copy(
+            &mut (*encoder.as_mut_ptr()).ch_layout,
+            &(*frame.as_ptr()).ch_layout,
+        ) >= 0
     }
 }
