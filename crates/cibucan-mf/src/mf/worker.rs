@@ -147,7 +147,6 @@ pub(crate) struct Worker {
     /// It failed, or gives nothing any more: some do not come back from that however they are told to.
     broken: bool,
     wanted: Wanted,
-    platform: Arc<Platform>,
     gpu: Option<Arc<Gpu>>,
     to: To,
     room: Arc<Room>,
@@ -198,6 +197,10 @@ pub(crate) struct Worker {
     silent: u32,
     failures: u32,
     out: u64,
+
+    /// Last, so it is dropped last: `copies` may hold the last of the device, and samples of Media Foundation's, which
+    /// go before it is shut down.
+    platform: Arc<Platform>,
 }
 
 impl Worker {

@@ -116,10 +116,23 @@ pub(crate) struct Transform {
     _platform: Arc<Platform>,
 }
 
+/// A decoder that is listed, and not made yet.
 struct Candidate {
     name: String,
-    transform: IMFTransform,
+    /// What makes it, and shuts it down after; none for the H.264 decoder, made by its class.
     activate: Option<IMFActivate>,
+}
+
+impl Candidate {
+    fn make(&self) -> windows::core::Result<IMFTransform> {
+        // SAFETY: plain calls; the class is Media Foundation's own H.264 decoder.
+        unsafe {
+            match &self.activate {
+                Some(activate) => activate.ActivateObject(),
+                None => CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER),
+            }
+        }
+    }
 }
 
 fn subtype(codec: Codec) -> GUID {
@@ -132,17 +145,10 @@ fn subtype(codec: Codec) -> GUID {
 
 fn candidates(codec: Codec) -> Result<Vec<Candidate>, Fault> {
     if codec == Codec::H264 {
-        // SAFETY: the class is Media Foundation's own H.264 decoder.
-        let made: windows::core::Result<IMFTransform> =
-            unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) };
-        return Ok(made
-            .map(|transform| Candidate {
-                name: "Microsoft H.264 decoder".to_string(),
-                transform,
-                activate: None,
-            })
-            .into_iter()
-            .collect());
+        return Ok(alloc::vec![Candidate {
+            name: "Microsoft H.264 decoder".to_string(),
+            activate: None,
+        }]);
     }
     /// Every kind of transform, those a system hides from a plain listing too.
     const EVERY: MFT_ENUM_FLAG = MFT_ENUM_FLAG(0x3F);
@@ -169,12 +175,8 @@ fn candidates(codec: Codec) -> Result<Vec<Candidate>, Fault> {
             let Some(activate) = list.add(at).read() else {
                 continue;
             };
-            let Ok(transform) = activate.ActivateObject::<IMFTransform>() else {
-                continue;
-            };
             found.push(Candidate {
                 name: friendly(&activate).unwrap_or_else(|| codec.spoken().to_string()),
-                transform,
                 activate: Some(activate),
             });
         }
@@ -218,8 +220,12 @@ impl Transform {
         }
         let mut whys = Vec::new();
         for candidate in candidates(wanted.codec)? {
+            // One at a time: each that is made must be shut down, which `Transform` does.
+            let Ok(transform) = candidate.make() else {
+                continue;
+            };
             let name = candidate.name.clone();
-            match Transform::settled(platform, gpu, wanted, candidate) {
+            match Transform::settled(platform, gpu, wanted, candidate, transform) {
                 Ok(transform) => return Ok(transform),
                 Err(why) => whys.push(format!("{name}: {}", why.message())),
             }
@@ -251,9 +257,10 @@ impl Transform {
         gpu: Option<&Arc<Gpu>>,
         wanted: Wanted,
         candidate: Candidate,
+        transform: IMFTransform,
     ) -> Result<Transform, Fault> {
         let mut made = Transform {
-            transform: candidate.transform,
+            transform,
             activate: candidate.activate,
             name: candidate.name,
             codec: wanted.codec,
