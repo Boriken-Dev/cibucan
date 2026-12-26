@@ -75,8 +75,8 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-kit`: `slice::mp4`, and `slice::open` on an MP4: a plain or fragmented MP4 read as a fragmented one
   from the last sync picture at or before a time, its edit lists counted in, its tables walked as it is read.
   `SliceError::NotMp4` replaces `SliceError::Mp4`.
-- `cibucan-kit`: `Fallback` gives up on a conversion that takes input and gives nothing for `QUIET` (30 s,
-  `quiet_for`), and goes on on the next candidate; its caller is woken when that time passes.
+- `cibucan-kit`: `Fallback` gives up on a conversion that stopped answering for `QUIET` (30 s, `quiet_for`), and
+  goes on on the next candidate; its caller is woken when that time passes.
 - `cibucan-cli`: the program `cibucan`: `engines`, `ways FILE` and `convert IN OUT` (`--to`, `--from`, `--limit`,
   `--device`, `--engine`, `--force`) over the plugin libraries beside it, written beside the target and renamed when
   whole, with exit codes and words.
@@ -130,3 +130,6 @@ All notable changes to this project are documented here. The format is based on
   one a process, under a 10 s deadline, and left out in words when it does not answer; in mode `library` a whole
   chain on a device runs in the worker, and a worker that gives nothing for 30 s while it is given input is ended
   and its run fails.
+- `cibucan-kit`: `Fallback` gave up on a source that paused: its quiet time ran from the first write while no input
+  came. It now runs only while the conversion refuses input offered to it or its input has ended, and begins anew
+  whenever it takes input or gives output; the FFmpeg worker's watch counts the same way.

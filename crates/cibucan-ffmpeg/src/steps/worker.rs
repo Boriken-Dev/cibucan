@@ -1,9 +1,11 @@
 //! A whole chain of FFmpeg's steps in the worker program: the host's run writes the container's bytes to the
 //! worker's standard input and reads the made container's bytes from its standard output, and nothing else crosses.
 //! The worker runs the chain as one [`Pipeline`] on the core's runner. Both sides wait on their own primitives,
-//! woken when bytes or room come. One thread of the host's watches the worker: a worker from which nothing came for
-//! [`QUIET`] while it was given input and its output was being read (a device's encoder that stopped answering) is
-//! ended, and the run fails in words.
+//! woken when bytes or room come. One thread of the host's watches the worker: one that stopped answering (a device's
+//! encoder that blocks) is ended, and the run fails in words. A worker has stopped answering when, while its output
+//! is being read, it neither takes the input offered to it nor gives output for [`QUIET`], or gives nothing for that
+//! time after its input ended; the time begins anew whenever it takes input or gives output, so a source that pauses
+//! is not a worker that stopped. The kit's `Fallback` counts a conversion's quiet time the same way.
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -34,7 +36,8 @@ const UNIT_BYTES: usize = 256 * 1024;
 /// Units waiting each way.
 const ROOM: usize = 16;
 
-/// How long a worker may give nothing while it is given input and its output is read before it is ended.
+/// How long a worker may neither take the input offered to it nor give output, or give nothing after its input
+/// ended, while its output is read, before it is ended.
 pub const QUIET: Duration = Duration::from_secs(30);
 
 /// The worker's words for `open`: `steps <edge>... -- <hold>... -- <option>...`, a hold `property:compare:value`
@@ -218,7 +221,8 @@ struct State {
     input_ended: bool,
     /// The writer holds a unit it is writing to the worker.
     writing: bool,
-    /// Since when nothing came while the worker was given input and its output was read.
+    /// Since when the worker neither took the input offered to it nor gave output, or gave nothing after its input
+    /// ended, while its output was read.
     quiet_since: Option<Instant>,
     quiet: Duration,
     output: VecDeque<Unit>,
@@ -335,7 +339,13 @@ impl WorkerFlow {
                     match unit {
                         Some(unit) => {
                             let written = stdin.write_all(unit.bytes(0).unwrap_or(&[]));
-                            writing.state().writing = false;
+                            {
+                                // It took input: its quiet time begins anew.
+                                let mut state = writing.state();
+                                state.writing = false;
+                                state.quiet_since = None;
+                            }
+                            writing.changed.notify_all();
                             if written.is_err() {
                                 return;
                             }
@@ -435,8 +445,9 @@ impl WorkerFlow {
     }
 }
 
-/// Ends the worker once it gave nothing for its quiet time while it was given input and its output was being read.
-/// Waits on the state's condition, woken by every change, and for no longer than the time left.
+/// Ends the worker once it stopped answering for its quiet time: offered input it does not take, or its input ended,
+/// and nothing given, while its output is being read. Waits on the state's condition, woken by every change, and for
+/// no longer than the time left.
 fn watch(shared: &Shared) {
     let mut state = shared.state();
     loop {
@@ -458,9 +469,15 @@ fn watch(shared: &Shared) {
         let left = state.quiet.saturating_sub(since.elapsed());
         if left.is_zero() {
             let quiet = state.quiet.as_secs();
-            state.failed = Some(format!(
-                "the worker gave nothing for {quiet} s while it was given input, and was ended"
-            ));
+            state.failed = Some(if state.input_ended {
+                format!(
+                    "the worker gave nothing for {quiet} s after its input ended, and was ended"
+                )
+            } else {
+                format!(
+                    "the worker neither took the input offered to it nor gave anything for {quiet} s, and was ended"
+                )
+            });
             drop(state);
             let _ = shared
                 .child
@@ -488,8 +505,7 @@ impl WorkerFlow {
             .id()
     }
 
-    /// Ends the worker once it gave nothing for `quiet` while it was given input and its output was read, in place
-    /// of [`QUIET`].
+    /// Ends the worker once it stopped answering for `quiet`, in place of [`QUIET`].
     #[must_use]
     pub fn quiet_for(self, quiet: Duration) -> WorkerFlow {
         self.shared.state().quiet = quiet;

@@ -11,9 +11,12 @@
 //!   the same picture;
 //! - otherwise the session ends with why.
 //!
-//! A conversion that took input and gave nothing for [`QUIET`] (or what [`Fallback::quiet_for`] says), while its
-//! output was asked for, has failed: it is left, and gone on from as above. A thread waits for that time on a
-//! condition and wakes the caller's signal when it passes.
+//! A conversion that stopped answering has failed: one that neither takes the input offered to it nor gives output
+//! for [`QUIET`] (or what [`Fallback::quiet_for`] says), or gives nothing for that time after its input ended. The
+//! time runs only while it refuses input that is offered (a write that took none, or it is not writable when asked)
+//! or its input has ended, and begins anew whenever it takes input or gives output: a source that pauses is not a
+//! conversion that stopped. It is left, and gone on from as above. A thread waits for that time on a condition and
+//! wakes the caller's signal when it passes.
 //!
 //! Each failure is told to the caller with the candidate it was on, so a device that fails is not offered again.
 
@@ -35,7 +38,8 @@ use core::time::Duration;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-/// How long a conversion may give nothing while it is given input and its output is asked for.
+/// How long a conversion may neither take the input offered to it nor give output, or give nothing after its input
+/// ended, before it is taken to have stopped answering.
 pub const QUIET: Duration = Duration::from_secs(30);
 
 /// How much input is kept, until the first output is handed on, to give a replacement again.
@@ -88,10 +92,10 @@ pub struct Fallback {
     resume_ms: Option<u64>,
     /// The signal its caller gave, handed on to each session it runs on; `None` while none was given.
     told: Option<Arc<Told>>,
-    /// How long the conversion may give nothing, since when it took input with nothing out since, and what wakes
-    /// the caller when that time passes.
+    /// How long the conversion may stop answering; since when it refused input offered to it, or since its input
+    /// ended, with nothing taken or given since; and what wakes the caller when that time passes.
     quiet: Duration,
-    taken_since: Option<Instant>,
+    refused_since: Option<Instant>,
     alarm: Option<Alarm>,
 }
 
@@ -203,7 +207,7 @@ impl Fallback {
                         resume_ms: None,
                         told: None,
                         quiet: QUIET,
-                        taken_since: None,
+                        refused_since: None,
                         alarm: None,
                     });
                 }
@@ -229,29 +233,38 @@ impl Fallback {
             .unwrap_or(false)
     }
 
-    /// Gives up on a conversion that gives nothing for `quiet` while it takes input, rather than [`QUIET`].
+    /// Gives up on a conversion that stops answering for `quiet`, rather than [`QUIET`].
     #[must_use]
     pub fn quiet_for(mut self, quiet: Duration) -> Fallback {
         self.quiet = quiet;
         self
     }
 
-    /// The conversion took input: from now, unless it already was, it has `quiet` to give something.
-    fn taken(&mut self) {
-        if self.taken_since.is_none() {
+    /// The conversion refused input offered to it, or its input ended: from now, unless the time already runs, it
+    /// has `quiet` to take or give something.
+    fn refused(&mut self) {
+        if self.refused_since.is_none() {
             let now = Instant::now();
-            self.taken_since = Some(now);
+            self.refused_since = Some(now);
             if let Some(alarm) = &self.alarm {
                 alarm.set(now.checked_add(self.quiet));
             }
         }
     }
 
-    /// Something came out, or nothing is waited for: no time runs.
+    /// It took input or gave output, or nothing is waited for of it: no time runs.
     fn not_waiting(&mut self) {
-        self.taken_since = None;
+        self.refused_since = None;
         if let Some(alarm) = &self.alarm {
             alarm.set(None);
+        }
+    }
+
+    /// It took input or gave output: the time begins anew, at once when its input has ended.
+    fn answered(&mut self) {
+        self.not_waiting();
+        if self.input_ended {
+            self.refused();
         }
     }
 
@@ -303,7 +316,9 @@ impl Fallback {
         let before = self.replayed;
         let pushed = self.push_replay_inner();
         if self.replayed > before {
-            self.taken();
+            self.answered();
+        } else if !self.caught_up() {
+            self.refused();
         }
         pushed
     }
@@ -395,12 +410,14 @@ impl Fallback {
         self.ready.extend(bytes);
     }
 
-    /// Reads what the conversion has, once, and answers whether it has ended.
-    fn pull(&mut self, timeout_ms: u32) -> Result<bool, ProviderError> {
+    /// Reads what the conversion has, once, and answers whether it has ended. `writable`: the caller asks whether it
+    /// may write, so a conversion that is not writable now refuses input offered to it.
+    fn pull(&mut self, timeout_ms: u32, writable: bool) -> Result<bool, ProviderError> {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(false);
         };
-        let polled = inner.poll(readiness::READABLE, timeout_ms);
+        let interest = readiness::READABLE | if writable { readiness::WRITABLE } else { 0 };
+        let polled = inner.poll(interest, timeout_ms);
         let ready = match polled {
             Ok(ready) => ready,
             Err(why) => {
@@ -408,13 +425,24 @@ impl Fallback {
                 return Ok(false);
             }
         };
+        if writable && ready & readiness::ENDED == 0 {
+            if ready & readiness::WRITABLE == 0 {
+                self.refused();
+            } else {
+                // It takes input again: what it refused before was taken.
+                self.not_waiting();
+            }
+        }
         if ready & readiness::READABLE != 0 {
+            let Some(inner) = self.inner.as_mut() else {
+                return Ok(false);
+            };
             let mut buffer = alloc::vec![0u8; READ_BYTES];
             match inner.read(&mut buffer) {
                 Ok(got) => {
                     let got = usize::try_from(got).unwrap_or(0);
                     if got > 0 {
-                        self.not_waiting();
+                        self.answered();
                     }
                     self.take(&buffer[..got]);
                 }
@@ -461,18 +489,28 @@ impl Session for Fallback {
             self.not_waiting();
         }
         if self.state == State::Running && self.ready.is_empty() {
-            if let Some(since) = self.taken_since
+            if self.input_ended {
+                // Nothing is waited for but its output.
+                self.refused();
+            }
+            if let Some(since) = self.refused_since
                 && since.elapsed() >= self.quiet
             {
-                self.failing(format!(
-                    "it gave nothing for {} s while it took input",
-                    self.quiet.as_secs_f64()
-                ))?;
+                let seconds = self.quiet.as_secs_f64();
+                self.failing(if self.input_ended {
+                    format!("it gave nothing for {seconds} s after its input ended")
+                } else {
+                    format!(
+                        "it neither took the input offered to it nor gave anything for {seconds} s"
+                    )
+                })?;
             }
             if !self.caught_up() {
                 self.push_replay()?;
             }
-            if self.pull(timeout_ms)? {
+            let writable =
+                interest & readiness::WRITABLE != 0 && !self.input_ended && self.caught_up();
+            if self.pull(timeout_ms, writable)? {
                 self.state = State::Over;
             }
         }
@@ -511,7 +549,9 @@ impl Session for Fallback {
             Ok(took) => {
                 let took_bytes = usize::try_from(took).unwrap_or(0);
                 if took_bytes > 0 {
-                    self.taken();
+                    self.answered();
+                } else if !src.is_empty() {
+                    self.refused();
                 }
                 if let Some(replay) = self.replay.as_mut() {
                     if replay.len() + took_bytes > REPLAY_BYTES {

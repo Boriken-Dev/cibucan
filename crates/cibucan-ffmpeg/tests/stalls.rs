@@ -128,10 +128,9 @@ fn a_worker_that_stops_giving_anything_is_ended_and_its_run_fails_in_words() {
         let began = Instant::now();
         let ended = chain.start().expect("started").wait();
         match ended {
+            // Offered input it does not take, or given all of it and giving nothing: either way it stopped.
             Ended::Failed { error, .. } => assert!(
-                error
-                    .message()
-                    .contains("the worker gave nothing for 2 s while it was given input"),
+                error.message().contains("for 2 s") && error.message().contains("was ended"),
                 "{}",
                 error.message()
             ),

@@ -359,3 +359,88 @@ fn the_quiet_time_passing_wakes_a_caller_that_waits_on_its_signal() {
     session.poll(readiness::READABLE, 0).expect("polls");
     assert_eq!(session.current(), "software");
 }
+
+/// A conversion that gives nothing until it has `hold` bytes, or its input ended: an encoder that needs a few
+/// pictures before its first packet.
+struct Holding {
+    inner: Copying,
+    waiting: Vec<u8>,
+    hold: usize,
+}
+
+impl Session for Holding {
+    fn poll(&mut self, interest: u32, timeout_ms: u32) -> Result<u32, ProviderError> {
+        self.inner.poll(interest, timeout_ms)
+    }
+    fn read(&mut self, dst: &mut [u8]) -> Result<i64, ProviderError> {
+        self.inner.read(dst)
+    }
+    fn write(&mut self, src: &[u8]) -> Result<i64, ProviderError> {
+        self.waiting.extend_from_slice(src);
+        if self.waiting.len() >= self.hold {
+            let waiting = core::mem::take(&mut self.waiting);
+            assert_eq!(self.inner.write(&waiting)?, waiting.len() as i64);
+        }
+        Ok(src.len() as i64)
+    }
+    fn end_input(&mut self) -> Result<(), ProviderError> {
+        let waiting = core::mem::take(&mut self.waiting);
+        self.inner.write(&waiting)?;
+        self.inner.end_input()
+    }
+    fn info(&mut self) -> Result<SessionInfo, ProviderError> {
+        self.inner.info()
+    }
+    fn close(&mut self) -> Result<(), ProviderError> {
+        self.inner.close()
+    }
+}
+
+#[test]
+fn a_source_that_pauses_longer_than_the_quiet_time_keeps_its_conversion() {
+    let input = stream(0, 20_000);
+    let failed: Failures = Arc::default();
+    let fails = Arc::clone(&failed);
+    let mut session = Fallback::open(
+        vec!["gpu".to_string(), "software".to_string()],
+        TS,
+        false,
+        Box::new(
+            |_candidate: &str, _at: Option<u64>| -> Result<Object<dyn Session>, ProviderError> {
+                Ok(Holding {
+                    inner: copying(),
+                    waiting: Vec::new(),
+                    hold: 4096,
+                }
+                .into_object())
+            },
+        ),
+        Box::new(move |candidate: &str, why: &str| {
+            fails
+                .lock()
+                .unwrap()
+                .push((candidate.to_string(), why.to_string()))
+        }),
+    )
+    .expect("one opens")
+    .quiet_for(Duration::from_millis(200));
+    // One packet, then nothing for three times the quiet time, while the session is polled as a pump polls it.
+    assert_eq!(session.write(&input[..188]).expect("taken"), 188);
+    let paused = std::time::Instant::now();
+    while paused.elapsed() < Duration::from_millis(600) {
+        let ready = session
+            .poll(readiness::READABLE | readiness::WRITABLE, 20)
+            .expect("polls");
+        assert_ne!(ready & readiness::WRITABLE, 0, "it takes input");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The source comes again: the same conversion takes it, and gives all of it.
+    let output = drive(&mut session, &input[188..], Duration::from_secs(10)).expect("converted");
+    assert_eq!(output, input);
+    assert_eq!(session.current(), "gpu");
+    assert!(
+        failed.lock().unwrap().is_empty(),
+        "{:?}",
+        failed.lock().unwrap()
+    );
+}

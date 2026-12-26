@@ -36,9 +36,12 @@ stream ends. `Fallback` hands it on to each session it runs on.
 silently) and hands output on in whole pieces between places a decoder can begin at. A failure before any output
 replays what was written (up to `REPLAY_BYTES`) to the next; after, with `input_again`, it asks for the input again
 (`readiness::AGAIN`) from the first piece not handed on and drops the replacement's output before that time; else it
-ends with why. `current()` is the candidate converting. A conversion that took input and gave nothing for `QUIET`
-(30 s; `quiet_for(Duration)`) while its output was asked for has failed, and is gone on from in the same way; a
-thread waits on a condition for that time and wakes the caller's signal when it passes.
+ends with why. `current()` is the candidate converting. A conversion that stopped answering has failed, and is gone on from in the
+same way: one that neither takes the input offered to it nor gives output for `QUIET` (30 s; `quiet_for(Duration)`),
+or gives nothing for that time after its input ended. The time runs only while it refuses input offered to it (a
+write that took none, or not writable when asked) or its input has ended, and begins anew whenever it takes input or
+gives output: a source that pauses is not a conversion that stopped. A thread waits on a condition for that time and
+wakes the caller's signal when it passes.
 
 ## Streams followed and cut
 
