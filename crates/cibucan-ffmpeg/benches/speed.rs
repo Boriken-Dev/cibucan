@@ -89,7 +89,11 @@ fn watch(pid: u32, done: Arc<AtomicBool>) -> std::thread::JoinHandle<(u64, u64)>
 }
 
 /// Watches as [`watch`] does, every `every`.
-fn watch_every(pid: u32, done: Arc<AtomicBool>, every: Duration) -> std::thread::JoinHandle<(u64, u64)> {
+fn watch_every(
+    pid: u32,
+    done: Arc<AtomicBool>,
+    every: Duration,
+) -> std::thread::JoinHandle<(u64, u64)> {
     std::thread::spawn(move || {
         let pid = Pid::from_u32(pid);
         let mut system = System::new();
