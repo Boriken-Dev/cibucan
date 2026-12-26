@@ -79,7 +79,17 @@ fn a_track_that_never_shows_is_left_out_and_what_shows_later_is_dropped() {
 
 #[test]
 fn what_is_written_goes_forward_and_what_has_no_time_is_not_written() {
-    let mut tracks = made("video/mp4");
+    // Matroska keeps when a picture is shown and not when it is decoded: read back, only pictures coded in the order
+    // they are shown say what order they were written in.
+    let bytes = sample::make(
+        library(),
+        &Sample {
+            b_frames: Some(0),
+            ..Sample::new("video/mp4", 320, 180)
+        },
+    )
+    .expect("made");
+    let mut tracks = tracks_of(&bytes);
     let (_, _) = tracks.pop().expect("sound");
     let (picture, mut pictures) = tracks.pop().expect("a picture");
     // The tenth is at the time of the ninth.

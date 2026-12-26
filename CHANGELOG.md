@@ -168,3 +168,8 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-cli`: `convert` of an MP4 whose `moov` comes last failed without `--from`: the file was fed as a stream,
   which cannot be placed until its tables come. Such a file is read through `cibucan_kit::slice::open` at 0
   (`slice::moov_last`); one whose `moov` comes first is fed as it is.
+- `cibucan-ffmpeg`: a decoder of the system's that opens where the machine has none (Quick Sync's, in a build that has
+  it) refused every packet, and a session that passes over damage ended with nothing decoded. Until such a decoder
+  gives its first picture its packets are kept, and FFmpeg's own decoder goes on with them.
+- `cibucan-ffmpeg`: a broadcast joined where pictures sent after the first key frame are shown before it gave those
+  pictures, which cannot be decoded, at times before the clock's beginning. They are not given.

@@ -13,11 +13,14 @@ use super::super::rules::Clock;
 use super::super::sample::{self, Sample};
 use super::library;
 
-/// What a split given `bytes` gives, every track: its description and its packets' times in milliseconds.
+/// When a packet is shown and when it is decoded, in milliseconds.
+pub(super) type Times = (i64, i64);
+
+/// What a split given `bytes` gives, every track: its description and its packets' times.
 pub(super) fn split_all(
     bytes: &[u8],
     reading: Reading,
-) -> Result<Vec<(PacketDescription, Vec<i64>)>, String> {
+) -> Result<Vec<(PacketDescription, Vec<Times>)>, String> {
     let woken = Arc::new((Mutex::new(0u64), Condvar::new()));
     let waker = Arc::clone(&woken);
     let mut split = Split::with(
@@ -33,7 +36,7 @@ pub(super) fn split_all(
         .rev()
         .map(|chunk| unit_of_vec(chunk.to_vec()))
         .collect();
-    let mut taken: Vec<(PacketDescription, Vec<i64>)> = Vec::new();
+    let mut taken: Vec<(PacketDescription, Vec<Times>)> = Vec::new();
     let mut ended_input = false;
     loop {
         let seen = *woken.0.lock().unwrap();
@@ -65,7 +68,8 @@ pub(super) fn split_all(
                 .map_err(|why| why.message().to_string())?
             {
                 let base = described.time_base;
-                times.push(unit.start() * 1000 * i64::from(base.num) / i64::from(base.den.max(1)));
+                let ms = |at: i64| at * 1000 * i64::from(base.num) / i64::from(base.den.max(1));
+                times.push((ms(unit.start()), ms(unit.order())));
             }
         }
         if outputs > 0 && (0..outputs).all(|at| split.ended(at)) {
@@ -85,11 +89,12 @@ pub(super) fn split_all(
     }
 }
 
-/// The earliest time any track begins at, in milliseconds.
-fn first_ms(tracks: &[(PacketDescription, Vec<i64>)]) -> i64 {
+/// The earliest time anything of any track is decoded at, in milliseconds: what a clock is counted from when the
+/// picture is not placed by when it is shown, which is later where pictures are coded out of order.
+fn first_ms(tracks: &[(PacketDescription, Vec<Times>)]) -> i64 {
     tracks
         .iter()
-        .filter_map(|(_, times)| times.iter().min().copied())
+        .filter_map(|(_, times)| times.iter().map(|(_, decoded)| *decoded).min())
         .min()
         .expect("a time")
 }
@@ -129,7 +134,7 @@ fn every_track_is_placed_on_one_clock_the_inputs_counted_or_begun_at_a_time() {
     for ((_, before), (_, after)) in as_is.iter().zip(&begun) {
         assert_eq!(before.len(), after.len());
         let moved = 600_000 - first_ms(&as_is);
-        for (old, new) in before.iter().zip(after) {
+        for ((old, _), (new, _)) in before.iter().zip(after) {
             assert!(
                 (new - old - moved).abs() <= 1,
                 "{old} to {new}, not by {moved}"

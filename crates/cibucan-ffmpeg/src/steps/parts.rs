@@ -684,7 +684,7 @@ pub(crate) struct Reading {
     /// again, [`FAILED_READS`] times in a row.
     pub damaged: bool,
     /// The picture is placed by when it is shown, as what decodes it needs, and one that comes before any a decoder
-    /// can begin at begins no clock; else by when it is decoded.
+    /// can begin at, or needs one that did, is not given; else by when it is decoded.
     pub shown: bool,
 }
 
@@ -962,6 +962,9 @@ fn split(
     // Pictures before one a decoder can begin at, while the clock is to begin with what is shown first.
     let mut leading = by_shown && matches!(reading.clock, Clock::Counted | Clock::Began(_));
     let mut led = 0;
+    // When the picture the clock begins with is shown: one after it that is shown before it needs what came before
+    // the stream was joined, and cannot be decoded.
+    let mut begins_at: Option<i64> = None;
     {
         let mut state = shared.state();
         state.outputs = outputs;
@@ -994,7 +997,16 @@ fn split(
             led += 1;
             if packet.is_key() || led > LEADING {
                 leading = false;
+                begins_at = packet.pts().filter(|_| packet.is_key());
             } else {
+                continue;
+            }
+        } else if place == 0
+            && let Some(begins) = begins_at
+        {
+            if packet.is_key() {
+                begins_at = None;
+            } else if packet.pts().is_some_and(|shown| shown < begins) {
                 continue;
             }
         }
@@ -1311,6 +1323,9 @@ pub(crate) struct Decode {
     device: Option<(Arc<raw::Device>, String)>,
     /// Decoders of the system's tried first, quietly, by name; FFmpeg's own after.
     system: Vec<String>,
+    /// The decoder open is one of the system's and has given nothing yet: some open where the machine has none and
+    /// refuse the first packet, so what it is given is kept for FFmpeg's own until it gives a picture.
+    unproven: bool,
     /// What a decoder in memory refuses is a stream's damage, and is passed over.
     damaged: bool,
     /// How many packets were refused, the last with why.
@@ -1359,6 +1374,7 @@ impl Decode {
         Decode {
             device,
             system: Vec::new(),
+            unproven: false,
             damaged: false,
             refused: (0, String::new()),
             next: None,
@@ -1408,7 +1424,8 @@ impl Decode {
 
     /// Whether what the decoder refuses now is passed over: in memory, there is no other to go on with.
     fn passes_over(&mut self, why: &ffmpeg::Error) -> bool {
-        let passes = self.damaged && (self.device.is_none() || self.fell_back.is_some());
+        let passes =
+            self.damaged && !self.unproven && (self.device.is_none() || self.fell_back.is_some());
         if passes {
             self.refused.0 += 1;
             self.refused.1 = why.to_string();
@@ -1492,6 +1509,7 @@ impl Decode {
                 if let Some(opened) = quietly(|| made.open_as(found).ok()?.video().ok()) {
                     told(&format!("the picture is decoded by `{name}`"));
                     self.decoder = Some(Decoder::Picture(opened));
+                    self.unproven = true;
                     return Ok(());
                 }
             }
@@ -1527,13 +1545,40 @@ impl Decode {
         Ok(())
     }
 
-    /// Leaves the device: a decoder in memory, given the packets since the last place it can begin at.
+    /// Leaves the device, or a decoder of the system's that gave nothing: FFmpeg's own decoder in memory, given the
+    /// packets since the last place it can begin at, and told the end when that was already sent.
     fn fall_back(&mut self, why: &ffmpeg::Error) -> Result<(), ProviderError> {
-        if self.device.is_none() || self.fell_back.is_some() {
+        if core::mem::take(&mut self.unproven) {
+            told(&format!("the system's decoder gave nothing: {why}"));
+            self.system.clear();
+        } else if self.device.is_none() || self.fell_back.is_some() {
             return Err(failed("decoding", why));
+        } else {
+            self.fell_back = Some(why.to_string());
         }
-        self.fell_back = Some(why.to_string());
         self.open(false)?;
+        self.replay()?;
+        if self.eof || self.giving {
+            self.send_end()?;
+        }
+        Ok(())
+    }
+
+    /// Tells the decoder that no packet follows.
+    fn send_end(&mut self) -> Result<(), ProviderError> {
+        let sent = match self.decoder.as_mut() {
+            Some(Decoder::Picture(decoder)) => decoder.send_eof(),
+            Some(Decoder::Sound(decoder)) => decoder.send_eof(),
+            None => return Ok(()),
+        };
+        match sent {
+            Err(why) if self.unproven => self.fall_back(&why),
+            sent => sent.map_err(|why| failed("the decoder's end", why)),
+        }
+    }
+
+    /// Gives a decoder just opened the packets kept.
+    fn replay(&mut self) -> Result<(), ProviderError> {
         if !self.kept_whole {
             // Not every packet since the last place to begin at was kept: what comes is dropped until the next,
             // and the first unit after says the gap.
@@ -1610,6 +1655,14 @@ impl Decode {
             match received {
                 Ok(()) => {}
                 Err(error) if again(&error) => return Ok(()),
+                Err(why @ ffmpeg::Error::Eof) if self.unproven && self.sent > 0 => {
+                    self.fall_back(&why)?;
+                    continue;
+                }
+                // Damage at the beginning is no word on the decoder: its end is, if it comes with nothing given.
+                Err(ffmpeg::Error::InvalidData) if self.unproven && self.damaged && !self.eof => {
+                    return Ok(());
+                }
                 Err(ffmpeg::Error::Eof) if self.giving => {
                     // Everything held was given: the decoder is made ready for packets again.
                     self.giving = false;
@@ -1672,6 +1725,9 @@ impl Decode {
                 continue;
             }
             self.given = at.or(self.given);
+            if core::mem::take(&mut self.unproven) {
+                self.kept.clear();
+            }
             // Each frame is compared with what was said: new parameters in the stream are a change, told before
             // the first unit of the new one.
             let unit = if picture {
@@ -1794,8 +1850,9 @@ impl Part for Decode {
             self.drain()?;
             return Ok(Some(unit));
         }
-        if self.device.is_some() && self.fell_back.is_none() {
-            if unit.flags() & cibucan::unit::flags::BEGINS != 0 {
+        if self.unproven || (self.device.is_some() && self.fell_back.is_none()) {
+            // One that gave nothing yet is left with every packet, not the last pictures alone.
+            if unit.flags() & cibucan::unit::flags::BEGINS != 0 && !self.unproven {
                 self.kept.clear();
                 self.kept_whole = true;
             }
@@ -1816,15 +1873,11 @@ impl Part for Decode {
             return Ok(());
         }
         self.eof = true;
-        let sent = match self.decoder.as_mut() {
-            Some(Decoder::Picture(decoder)) => decoder.send_eof(),
-            Some(Decoder::Sound(decoder)) => decoder.send_eof(),
-            None => {
-                self.finished = true;
-                return Ok(());
-            }
-        };
-        sent.map_err(|why| failed("the decoder's end", why))?;
+        if self.decoder.is_none() {
+            self.finished = true;
+            return Ok(());
+        }
+        self.send_end()?;
         self.drain()
     }
 
@@ -1864,13 +1917,11 @@ impl Part for Decode {
         if self.eof || self.giving {
             return Ok(());
         }
-        let sent = match self.decoder.as_mut() {
-            Some(Decoder::Picture(decoder)) => decoder.send_eof(),
-            Some(Decoder::Sound(decoder)) => decoder.send_eof(),
-            None => return Ok(()),
-        };
-        sent.map_err(|why| failed("the decoder's end", why))?;
+        if self.decoder.is_none() {
+            return Ok(());
+        }
         self.giving = true;
+        self.send_end()?;
         self.drain()
     }
 
@@ -3824,6 +3875,8 @@ impl Part for Encode {
     #[cfg(test)]
     fn stand_in(&mut self, gives: fn(u64) -> bool) {
         self.counts.gives = Some(gives);
+        // Named to ask for the stand-in: no encoder's own.
+        self.asked.preset = None;
     }
 }
 

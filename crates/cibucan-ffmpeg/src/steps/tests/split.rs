@@ -142,13 +142,40 @@ fn a_damaged_broadcast_is_read_on_to_its_end_and_pictures_begin_where_one_can_be
         },
     )
     .expect("made");
-    let tracks = split_all(&longer[longer.len() / 4 / 188 * 188..], reading).expect("joined");
+    let joined = &longer[longer.len() / 4 / 188 * 188..];
+    let tracks = split_all(joined, reading.clone()).expect("joined");
     let (described, times) = &tracks[0];
     assert_eq!(described.medium, medium::PICTURE);
-    assert_eq!(times.iter().min(), Some(&0));
+    let first = |times: &[(i64, i64)]| times.iter().map(|(shown, _)| *shown).min();
+    assert_eq!(first(times), Some(0));
     assert!(
         (45..=52).contains(&times.len()),
         "{} pictures from the second key frame",
         times.len()
     );
+    // MPEG-2 as it is broadcast: pictures sent after a key frame are shown before it, made from ones before it.
+    // Where that key frame is the first there is, they cannot be decoded and are not given.
+    let open = sample::make(
+        library(),
+        &Sample {
+            pictures: 100,
+            sound: false,
+            encoder: Some("mpeg2video".to_string()),
+            b_frames: Some(2),
+            ..Sample::new("video/mp2t", 320, 180)
+        },
+    )
+    .expect("made");
+    let joined = &open[open.len() / 4 / 188 * 188..];
+    let everything = Reading {
+        clock: Clock::AsIs,
+        shown: false,
+        ..reading.clone()
+    };
+    let all = split_all(joined, everything).expect("joined");
+    let given = split_all(joined, reading).expect("joined");
+    let times = &given[0].1;
+    assert_eq!(first(times), Some(0), "{times:?}");
+    assert_eq!(times[0].0, 0, "the key frame is the first shown");
+    assert!(times.len() > 30 && times.len() < all[0].1.len());
 }
