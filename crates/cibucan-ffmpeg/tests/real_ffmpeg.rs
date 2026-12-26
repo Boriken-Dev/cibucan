@@ -525,3 +525,67 @@ fn a_session_nobody_reads_stops_taking_input() {
         );
     }
 }
+
+/// A plain MP4 of `seconds` with a keyframe every two seconds, its `moov` first or last, as ffmpeg writes one.
+fn plain_mp4(seconds: u32, moov_first: bool) -> Vec<u8> {
+    let path = std::env::temp_dir().join(format!(
+        "cibucan-real-{}-{moov_first}.mp4",
+        std::process::id()
+    ));
+    let picture = format!("testsrc2=s=640x360:r=25:d={seconds}");
+    let sound = format!("sine=d={seconds}");
+    let status = Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &sound])
+        .args(h264())
+        .args(["-g", "50", "-keyint_min", "50", "-c:a", "aac"])
+        .args(if moov_first {
+            &["-movflags", "+faststart"][..]
+        } else {
+            &[][..]
+        })
+        .arg(&path)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    let bytes = std::fs::read(&path).expect("written");
+    let _ = std::fs::remove_file(&path);
+    bytes
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn an_mp4_sliced_from_a_time_is_read_by_ffprobe_from_there_in_step() {
+    for moov_first in [true, false] {
+        let file = plain_mp4(10, moov_first);
+        for at in [0, 5_000, 9_900] {
+            let mut slice =
+                cibucan_kit::slice::open(std::io::Cursor::new(file.clone()), at).expect("sliced");
+            let mut bytes = Vec::new();
+            slice.read_to_end(&mut bytes).expect("read");
+            let begins = slice.begins_at_ms() as f64 / 1000.0;
+            assert!(begins <= at as f64 / 1000.0 + 0.05, "{begins} for {at}");
+            let first = |streams: &str| -> f64 {
+                probed("frame=pts_time", streams, &bytes)
+                    .first()
+                    .and_then(|time| time.parse().ok())
+                    .unwrap_or(f64::NAN)
+            };
+            let (picture, sound) = (first("v:0"), first("a:0"));
+            assert!(
+                (picture - begins).abs() < 0.04,
+                "moov first {moov_first}, at {at}: picture at {picture} of {begins}"
+            );
+            assert!(
+                (sound - picture).abs() < 0.05,
+                "moov first {moov_first}, at {at}: sound at {sound}, picture at {picture}"
+            );
+            let pictures = probed("frame=pts_time", "v:0", &bytes).len();
+            let expected = ((10.0 - begins) * 25.0).round() as usize;
+            assert!(
+                pictures.abs_diff(expected) <= 1,
+                "{pictures} pictures of {expected}"
+            );
+        }
+    }
+}

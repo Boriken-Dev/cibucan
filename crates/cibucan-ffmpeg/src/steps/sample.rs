@@ -581,3 +581,83 @@ pub fn probe(bytes: &[u8]) -> Result<Vec<Probed>, String> {
     }
     Ok(found)
 }
+
+/// `bytes` of any container the libraries read, written again as a plain MP4: its tables in one `moov`, at the
+/// beginning (`moov_first`) or at the end, as most files are. Pictures and sound are copied, nothing else is.
+///
+/// # Errors
+///
+/// A container the libraries cannot read or write as MP4, in words.
+pub fn plain_mp4(bytes: &[u8], moov_first: bool) -> Result<Vec<u8>, String> {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let name = format!(
+        "cibucan-sample-{}-{}",
+        std::process::id(),
+        MADE.fetch_add(1, Ordering::Relaxed)
+    );
+    let from = std::env::temp_dir().join(format!("{name}.in"));
+    let to = std::env::temp_dir().join(format!("{name}.mp4"));
+    std::fs::write(&from, bytes).map_err(|why| why.to_string())?;
+    let written = write_plain(&from, &to, moov_first)
+        .and_then(|()| std::fs::read(&to).map_err(|why| why.to_string()));
+    let _ = std::fs::remove_file(&from);
+    let _ = std::fs::remove_file(&to);
+    written
+}
+
+fn write_plain(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    moov_first: bool,
+) -> Result<(), String> {
+    let said = |why: ffmpeg::Error| why.to_string();
+    let mut input = format::input(&from).map_err(said)?;
+    let mut output = format::output_as(&to, "mp4").map_err(said)?;
+    let mut map = Vec::new();
+    for stream in input.streams() {
+        let kind = stream.parameters().medium();
+        if !matches!(
+            kind,
+            ffmpeg::media::Type::Video | ffmpeg::media::Type::Audio
+        ) {
+            map.push(None);
+            continue;
+        }
+        let mut made = output
+            .add_stream(ffmpeg::encoder::find(ffmpeg::codec::Id::None))
+            .map_err(said)?;
+        made.set_parameters(stream.parameters());
+        made.set_time_base(stream.time_base());
+        map.push(Some((made.index(), stream.time_base())));
+    }
+    let mut options = ffmpeg::Dictionary::new();
+    if moov_first {
+        options.set("movflags", "faststart");
+    }
+    output.write_header_with(options).map_err(said)?;
+    let bases: Vec<Option<(usize, ffmpeg::Rational, ffmpeg::Rational)>> = map
+        .iter()
+        .map(|mapped| {
+            mapped.map(|(index, from)| {
+                (
+                    index,
+                    from,
+                    output
+                        .stream(index)
+                        .map_or(from, |stream| stream.time_base()),
+                )
+            })
+        })
+        .collect();
+    for (stream, mut packet) in input.packets() {
+        let Some(Some((index, from, to))) = bases.get(stream.index()).copied() else {
+            continue;
+        };
+        packet.rescale_ts(from, to);
+        packet.set_position(-1);
+        packet.set_stream(index);
+        packet.write_interleaved(&mut output).map_err(said)?;
+    }
+    output.write_trailer().map_err(said)
+}

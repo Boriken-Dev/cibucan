@@ -8,9 +8,11 @@
 //! forward from an estimate made by the duration, halving the stretch looked in, a bounded number of times; and the
 //! last cluster at or before the time whose first picture a decoder can begin at is taken where one is seen.
 //!
-//! **MP4** is refused ([`SliceError::Mp4`]): its samples are found through tables in one box that covers the whole
-//! file, and a stream from the middle would be a fragmented rewrite of them. A host converts an MP4 from its beginning,
-//! or as a file the engine seeks in.
+//! **MP4** ([`mp4`]): its samples are found through tables in one box that covers the whole file, so a stream from
+//! the middle is a fragmented MP4 rewritten from them: `ftyp`, a `moov` with the tracks as they are and `mvex`, then
+//! `moof` and `mdat` of about two seconds each, from the last picture a decoder can begin at, at or before the time.
+//! The samples keep their times on the item's clock, edit lists counted in. A file already fragmented is copied from
+//! the fragment at or before the time.
 //!
 //! `matroska-demuxer` reads the tracks, the scale of the clock and the duration; where the elements lie in the file,
 //! which it does not say, is read here by walking them.
@@ -21,6 +23,8 @@ use core::fmt;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use matroska_demuxer::{MatroskaFile, TrackType};
+
+mod mp4;
 
 const EBML: u32 = 0x1A45_DFA3;
 const SEGMENT: u32 = 0x1853_8067;
@@ -62,8 +66,8 @@ pub enum SliceError {
     Io(io::Error),
     /// It is not a Matroska file this reads: what is wrong, in words.
     NotMatroska(String),
-    /// It is an MP4, which is not sliced.
-    Mp4,
+    /// It is not an MP4 this reads: what is wrong, in words.
+    NotMp4(String),
     /// No cluster was found at or before the time, within the bounds of looking.
     NoCluster,
 }
@@ -73,7 +77,7 @@ impl fmt::Display for SliceError {
         match self {
             SliceError::Io(why) => write!(f, "the file could not be read: {why}"),
             SliceError::NotMatroska(why) => write!(f, "not a Matroska file this reads: {why}"),
-            SliceError::Mp4 => f.write_str("an MP4 is not sliced: convert it from its beginning"),
+            SliceError::NotMp4(why) => write!(f, "not an MP4 file this reads: {why}"),
             SliceError::NoCluster => f.write_str("no cluster was found at or before the time"),
         }
     }
@@ -91,8 +95,17 @@ impl From<io::Error> for SliceError {
 #[derive(Debug)]
 pub struct Slice<R> {
     begins_at_ms: u64,
-    prologue: Cursor<Vec<u8>>,
-    rest: io::Take<R>,
+    body: Body<R>,
+}
+
+/// What a slice reads: bytes made first, then the file's own; or fragments made from an MP4's tables.
+#[derive(Debug)]
+enum Body<R> {
+    Copy {
+        prologue: Cursor<Vec<u8>>,
+        rest: io::Take<R>,
+    },
+    Fragments(alloc::boxed::Box<mp4::Fragments<R>>),
 }
 
 impl<R> Slice<R> {
@@ -102,17 +115,22 @@ impl<R> Slice<R> {
     }
 }
 
-impl<R: Read> Read for Slice<R> {
+impl<R: Read + Seek> Read for Slice<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let read = self.prologue.read(buffer)?;
-        if read > 0 {
-            return Ok(read);
+        match &mut self.body {
+            Body::Copy { prologue, rest } => {
+                let read = prologue.read(buffer)?;
+                if read > 0 {
+                    return Ok(read);
+                }
+                rest.read(buffer)
+            }
+            Body::Fragments(fragments) => fragments.read(buffer),
         }
-        self.rest.read(buffer)
     }
 }
 
-/// Opens `file` as a stream from `at_ms` on, whatever it is: Matroska is sliced, MP4 refused.
+/// Opens `file` as a stream from `at_ms` on, whatever it is: an MP4 by its boxes, else Matroska.
 ///
 /// # Errors
 ///
@@ -121,10 +139,20 @@ pub fn open<R: Read + Seek>(mut file: R, at_ms: u64) -> Result<Slice<R>, SliceEr
     let mut head = [0u8; 12];
     file.seek(SeekFrom::Start(0))?;
     let got = read_up_to(&mut file, &mut head)?;
-    if got >= 8 && &head[4..8] == b"ftyp" {
-        return Err(SliceError::Mp4);
+    if mp4::looks_like(&head[..got]) {
+        return self::mp4(file, at_ms);
     }
     matroska(file, at_ms)
+}
+
+/// Opens an MP4 `file` as a fragmented MP4 from the last sync picture at or before `at_ms`.
+///
+/// # Errors
+///
+/// [`SliceError`].
+pub fn mp4<R: Read + Seek>(file: R, at_ms: u64) -> Result<Slice<R>, SliceError> {
+    let (begins_at_ms, body) = mp4::open(file, at_ms)?;
+    Ok(Slice { begins_at_ms, body })
 }
 
 /// Opens a Matroska `file` as a stream from the cluster at or before `at_ms`.
@@ -253,8 +281,10 @@ pub fn matroska<R: Read + Seek>(mut file: R, at_ms: u64) -> Result<Slice<R>, Sli
     file.seek(SeekFrom::Start(chosen))?;
     Ok(Slice {
         begins_at_ms,
-        prologue: Cursor::new(prologue),
-        rest: file.take(segment_end - chosen),
+        body: Body::Copy {
+            prologue: Cursor::new(prologue),
+            rest: file.take(segment_end - chosen),
+        },
     })
 }
 

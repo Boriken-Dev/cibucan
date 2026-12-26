@@ -188,13 +188,13 @@ fn without_cues_a_cluster_that_does_not_begin_with_a_keyframe_is_passed_over() {
 }
 
 #[test]
-fn an_mp4_is_refused_and_so_is_what_is_not_matroska() {
+fn an_mp4_without_a_movie_is_refused_and_so_is_what_is_not_matroska() {
     let mut mp4 = vec![0, 0, 0, 24];
     mp4.extend_from_slice(b"ftypisom");
     mp4.extend_from_slice(&[0; 12]);
     assert!(matches!(
         slice::open(Cursor::new(mp4), 0),
-        Err(SliceError::Mp4)
+        Err(SliceError::NotMp4(_))
     ));
     assert!(matches!(
         slice::open(Cursor::new(b"not a film".to_vec()), 0),
