@@ -347,6 +347,7 @@ fn sound_description(frame: &frame::Audio, time_base: Rational) -> Map {
         planar: sample.is_planar(),
         format: Some(sample_name(sample).to_string()),
         time_base: Some(time_base_of(time_base)),
+        ..SoundDescription::default()
     }
     .to_map()
 }

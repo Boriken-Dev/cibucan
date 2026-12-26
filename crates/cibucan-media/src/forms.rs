@@ -636,6 +636,62 @@ impl<'a> PictureView<'a> {
     }
 }
 
+/// What a sample is ([`SoundDescription::format`]): open names, these the usual ones. Every sample is little-endian,
+/// whatever it came as: a step that is given others turns them.
+pub mod sample {
+    /// Unsigned, 8 bits.
+    pub const U8: &str = "u8";
+    /// Signed, 16 bits.
+    pub const S16: &str = "s16";
+    /// Signed, 24 bits in 3 bytes.
+    pub const S24: &str = "s24";
+    /// Signed, 24 bits in the low three of 4 bytes, the high byte not read. 24 bits in the high three are
+    /// [`S32`], its low byte zero.
+    pub const S24_LOW: &str = "s24-low";
+    /// Signed, 32 bits.
+    pub const S32: &str = "s32";
+    /// Signed, 64 bits.
+    pub const S64: &str = "s64";
+    /// Floating point, 32 bits, full scale at 1.
+    pub const F32: &str = "f32";
+    /// Floating point, 64 bits, full scale at 1.
+    pub const F64: &str = "f64";
+
+    /// The bytes of one sample of `format`; `None` for a name that is not one of these.
+    pub fn bytes(format: &str) -> Option<u32> {
+        Some(match format {
+            U8 => 1,
+            S16 => 2,
+            S24 => 3,
+            S24_LOW | S32 | F32 => 4,
+            S64 | F64 => 8,
+            _ => return None,
+        })
+    }
+}
+
+/// Where a channel of sound is heard ([`SoundDescription::speakers`]): open names, these FFmpeg's.
+pub mod speaker {
+    /// Front left.
+    pub const FRONT_LEFT: &str = "FL";
+    /// Front right.
+    pub const FRONT_RIGHT: &str = "FR";
+    /// Front centre: most of a film's speech, and mono.
+    pub const FRONT_CENTRE: &str = "FC";
+    /// The low-frequency effects.
+    pub const LOW: &str = "LFE";
+    /// Back left.
+    pub const BACK_LEFT: &str = "BL";
+    /// Back right.
+    pub const BACK_RIGHT: &str = "BR";
+    /// Back centre.
+    pub const BACK_CENTRE: &str = "BC";
+    /// Side left.
+    pub const SIDE_LEFT: &str = "SL";
+    /// Side right.
+    pub const SIDE_RIGHT: &str = "SR";
+}
+
 /// What every block of sound of a flow is. Every block stands alone, which its map says
 /// ([`ALONE`](cibucan::model::property::ALONE)).
 #[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
@@ -646,13 +702,17 @@ pub struct SoundDescription {
     pub channels: u32,
     /// Bytes of one sample of one channel: 2 for 16-bit, 4 for 32-bit float.
     pub bytes: u32,
-    /// Whether each channel is its own part.
+    /// Whether each channel is its own part: of four channels at most, a unit having no more parts. More channels are
+    /// interleaved in one part.
     #[map(default)]
     pub planar: bool,
-    /// What a sample is: `s16`, `s32`, `f32`, `f64`, `u8`; by `bytes` alone when absent (integers).
+    /// What a sample is: [`sample`]. Absent: a signed integer of `bytes`, unsigned when it is one byte.
     pub format: Option<String>,
-    /// What a unit's place counts.
+    /// What a unit's place counts. Absent: frames of samples, one for each `1 / sample_rate` of a second.
     pub time_base: Option<TimeBase>,
+    /// Where each channel is heard, in the order they come: [`speaker`]. Absent: one channel is mono, two are left then
+    /// right, and of more it is not stated.
+    pub speakers: Option<Vec<String>>,
 }
 
 impl SoundDescription {
@@ -682,12 +742,23 @@ pub struct SoundLayout {
 }
 
 impl SoundLayout {
-    /// The layout a flow's description says, checked.
+    /// The layout a flow's description says, checked. `None` when it cannot hold: no channels, a [`sample`] of other
+    /// `bytes`, planar with more channels than a unit has parts, or [`speakers`](SoundDescription::speakers) of another
+    /// number than its channels.
     pub fn of(description: &Map) -> Option<SoundLayout> {
         let description = SoundDescription::from_value(&Value::from(description.clone())).ok()?;
         let fits = description.channels > 0
             && description.bytes > 0
-            && (!description.planar || description.channels as usize <= cibucan::unit::MAX_PARTS);
+            && (!description.planar || description.channels as usize <= cibucan::unit::MAX_PARTS)
+            && description
+                .format
+                .as_deref()
+                .and_then(sample::bytes)
+                .is_none_or(|bytes| bytes == description.bytes)
+            && description
+                .speakers
+                .as_ref()
+                .is_none_or(|speakers| speakers.len() == description.channels as usize);
         fits.then_some(SoundLayout { description })
     }
 
@@ -844,6 +915,63 @@ mod tests {
             ),
             "a private format has no planes to read"
         );
+    }
+
+    #[test]
+    fn a_sound_that_cannot_hold_has_no_layout() {
+        let film = SoundDescription {
+            sample_rate: 48_000,
+            channels: 6,
+            bytes: 4,
+            format: Some(sample::F32.to_string()),
+            speakers: Some(
+                [
+                    speaker::FRONT_LEFT,
+                    speaker::FRONT_RIGHT,
+                    speaker::FRONT_CENTRE,
+                    speaker::LOW,
+                    speaker::SIDE_LEFT,
+                    speaker::SIDE_RIGHT,
+                ]
+                .map(str::to_string)
+                .to_vec(),
+            ),
+            ..SoundDescription::default()
+        };
+        let layout = |sound: &SoundDescription| SoundLayout::of(&sound.to_map());
+        assert_eq!(layout(&film).expect("holds").description, film);
+        assert!(
+            layout(&SoundDescription {
+                bytes: 2,
+                ..film.clone()
+            })
+            .is_none(),
+            "f32 is four bytes"
+        );
+        assert!(
+            layout(&SoundDescription {
+                channels: 2,
+                ..film.clone()
+            })
+            .is_none(),
+            "six speakers for two channels"
+        );
+        assert!(
+            layout(&SoundDescription {
+                planar: true,
+                ..film.clone()
+            })
+            .is_none(),
+            "a unit has four parts"
+        );
+        for (format, bytes) in [(sample::S24, 3), (sample::S24_LOW, 4), ("acme-adpcm", 1)] {
+            let sound = SoundDescription {
+                bytes,
+                format: Some(format.to_string()),
+                ..film.clone()
+            };
+            assert!(layout(&sound).is_some(), "{format}");
+        }
     }
 
     #[test]

@@ -499,6 +499,7 @@ fn test_sound_description() -> Map {
         planar: true,
         format: Some("f32".to_string()),
         time_base: Some(TimeBase::of(1, 48_000)),
+        ..cibucan_media::forms::SoundDescription::default()
     };
     sound
         .to_value()

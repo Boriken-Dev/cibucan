@@ -54,6 +54,7 @@ All notable changes to this project are documented here. The format is based on
   primaries and transfer; the visible part; a pixel's shape and how to turn it; the device, readers and how many
   units may be held; what an alpha means, and `opaque` for a device's private format. `surface` names the surface
   kinds (`d3d11`, `cvpixelbuffer`, `ahardwarebuffer`, `mediacodec_output`) and fences once.
+  `SoundDescription` says where each channel is heard and its samples' formats, 24-bit ones included.
   `PacketDescription` says when packets stand alone, how H.264 and HEVC are framed, and their colour;
   `property::BIT_RATE`, `request::KEY_FRAME`; `TimeBase::{millis, place}`.
 - `cibucan-ffmpeg`: the live contract: colour both ways, a filter to RGB by what is stated or the host's options, a

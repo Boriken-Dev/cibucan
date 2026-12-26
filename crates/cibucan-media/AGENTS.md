@@ -116,8 +116,12 @@ before it is refused at load.
   form); `framing::of_setup(codec, setup)` tells it where the setup decides it. The colour fields as a picture's.
 - `PictureLayout::of(&Map)` checks a description once per flow; then `view(&Unit) -> Result<Option<PictureView>>`
   checks only that the unit's parts are long enough. `PictureView::{width, height, plane(at), row(at, y)}`.
-- `SoundDescription { sample_rate, channels, bytes, planar, format, time_base }` (`to_map`, `of`),
-  `SoundLayout::of(&Map)`, `frames(&Unit)`; `format` names the sample (`f32`, `s16`) when bytes alone do not.
+- `SoundDescription { sample_rate, channels, bytes, planar, format, time_base, speakers }` (`to_map`, `of`).
+  `format`: `sample::{U8, S16, S24, S24_LOW, S32, S64, F32, F64}`, little-endian, absent an integer of `bytes`.
+  `speakers`: where each channel is heard, in order (`speaker::{FRONT_LEFT = "FL", …}`); absent, one is mono, two are
+  left then right, more is not stated. `time_base` absent: a place counts frames of samples. `planar`: a part a
+  channel, four at most. `SoundLayout::of(&Map)` refuses what cannot hold (a format of other `bytes`, speakers of
+  another number); `frames(&Unit)`.
 - **Settled**: `PacketDescription`'s and `SoundDescription`'s names, as written into a flow's map, are settled: a host
   of another language may copy them as text. A field may be added, optional and absent meaning "not stated"; none is
   renamed, removed or given another meaning. `PictureDescription` is settled the same way.
