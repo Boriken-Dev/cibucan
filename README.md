@@ -77,6 +77,8 @@ python tools/build.py
 cargo test --workspace --no-default-features --features cibucan/testing,cibucan-media/testing
 ```
 
+Rust 1.89 is the oldest taken; the toolchain in `tools/sdk.lock` is the one tested.
+
 The FFmpeg engine's `library` feature needs the development files of libavformat, libavcodec, libavfilter and
 libavutil, and libclang. Its tests on a real FFmpeg are ignored unless asked for:
 `CIBUCAN_TEST_FFMPEG=/usr/bin/ffmpeg cargo test -p cibucan-ffmpeg --test real_ffmpeg -- --ignored`.
@@ -84,3 +86,6 @@ libavutil, and libclang. Its tests on a real FFmpeg are ignored unless asked for
 ## License
 
 MPL-2.0: see [LICENSE](https://github.com/Boriken-Dev/cibucan/blob/main/LICENSE).
+[CONTRIBUTING.md](https://github.com/Boriken-Dev/cibucan/blob/main/CONTRIBUTING.md) says what that asks of a change.
+FFmpeg is not part of this repository: a build links the FFmpeg it is given, under that FFmpeg's own licence (LGPL or
+GPL, by how it was built).
