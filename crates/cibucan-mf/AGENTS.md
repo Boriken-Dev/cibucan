@@ -38,6 +38,8 @@ opened at a time, on one input; a held limit is refused.
   H.264 and HEVC with no `framing` and no `setup` are refused at the first packet that shows no start code.
 - **Order**: pictures come out as shown, `start` and `length` those of their packets.
 - **Pictures in memory** are cut to the visible part, so `visible` is absent, unless it begins at an odd place.
+- **`width` and `height`** are the picture's as handed on, counted from the first pixel of what is handed on. A `d3d11`
+  receiver takes them from the description and not from the texture, which may be larger.
 - **Pictures on the device** are copied there, out of the decoder's texture into one of the run's own, of one slice and
   the size of the visible part (one larger where that is odd, with `visible`), which shaders and the video processor
   read. The copy is queued before the unit is given, so it is ready for any work on the texture's own device. The device
@@ -46,11 +48,13 @@ opened at a time, on one input; a held limit is refused.
 - **`held`** (`surfaces`) is kept: when so many units are out the run stops, and goes on when one is given back. A unit
   shared is one. Units outlive the run, and may be given back on any thread.
 - **Colour**: the stream's headers win over the packets' description, field by field; what neither states is absent.
-- **`GIVE_HELD`**: what is held comes out and the run goes on. AV1 goes on with the next packet; H.264 and HEVC with the
-  next that stands alone, a key frame being asked for if it is not the next.
+- **`GIVE_HELD`**: what is held comes out and the run goes on, but it may have forgotten what came before: the asker
+  sends a unit marked `BEGINS` next. If it does not, AV1 goes on all the same; H.264 and HEVC skip to one that begins,
+  ask for a key frame, and flag the first picture from there `GAP`.
 - **Losing its place** (a `GAP`, a packet that cannot be read, 48 packets without a picture): packets are skipped to the
   next marked `BEGINS` or carrying a sequence header, and the first picture from there has `GAP`. Pictures a decoder
   left out without a word are noticed by the later ones that come: the next has `GAP`.
+- **A picture its decoder marks corrupt** is left out: the next has `GAP`, and a key frame is asked for.
 - **Errors**: unsupported for a codec, depth, chroma or size nothing here decodes, or an adapter that is not there;
   `BAD_VALUE` for a description or framing that is wrong, and at the end when packets came and no picture did; the
   adapter's loss ends the run with its reason.
