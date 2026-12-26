@@ -78,6 +78,9 @@ All notable changes to this project are documented here. The format is based on
   is refused at load.
 - `cibucan`: the step and run kinds gained `open_to`, `described`, `hold`, `ask` and `asking`, and the owner table
   `present` (40 bytes): their hashes changed, and an engine built before is refused at load.
+- `cibucan-ffmpeg`: the speed bench runs each way three times and keeps the median, makes 4K inputs of 40
+  pictures, and keeps busy 1080p pictures off a device that cannot take them; its numbers are in the crate's
+  `benches/README.md`.
 
 ### Fixed
 
