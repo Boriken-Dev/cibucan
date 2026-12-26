@@ -22,7 +22,8 @@ share, so that neither writes it twice.
   boxes a joiner needs first, the places it can be cut and their times; a fragmented MP4 taken apart by track.
 - **`segment`**: an output cut on the two-second clock of the item, so outputs begun at different times or sizes are
   cut at the same pictures, and a whole item's segments can be listed before anything is converted.
-- **`slice`**: a Matroska file read as a valid stream from a time, with the time it begins at. MP4 is refused.
+- **`slice`**: a Matroska or MP4 file read as a valid stream from a time (an MP4 as a fragmented one), with the time
+  it begins at.
 
 ## Installation
 

@@ -56,6 +56,16 @@ ends with why. `current()` is the candidate converting.
 - Matroska (`slice::matroska`): the EBML header, the Segment with an unknown size, Info and Tracks, then everything
   from the cluster at or before `at_ms` (by the cues, preferring the picture track's; without cues by a search on the
   clusters' times, preferring one that begins with a keyframe) to the end. Timestamps are the file's own.
-- MP4 is refused (`SliceError::Mp4`): a plain MP4's sample tables would have to be rewritten; give it to an engine
-  whole and let it seek.
-- `SliceError::{Io, NotMatroska, Mp4, NoCluster}`.
+- MP4 (`slice::mp4`, and `open` when the file begins with an MP4's box): a fragmented MP4 from the last sync
+  picture shown at or before `at_ms` (sound alone: its last sample). `ftyp`, then a `moov` with each track as it is
+  (`stsd` entries, `tkhd`, `mdhd`, the other boxes of `minf`), its tables empty, no `edts`, and `mvex`; then `moof`
+  and `mdat` made as they are read, a fragment every two seconds of the tracks' time and at most 16 MiB, each
+  track's samples in one run per description. Times are on the item's clock: edit lists are counted in (an empty
+  edit makes a track later, a media time earlier), offsets of `ctts` v0 or v1 are written signed (`trun` v1). The
+  other tracks begin at their sample shown at or before the picture; before the first picture, at the time, and
+  `begins_at_ms` is the earliest. Tables read: `stts`, `ctts`, `stss` (absent: all sync), `stsc`, `stsz`/`stz2`,
+  `stco`/`co64`; samples are walked through them as they go, nothing held twice. Bounds: a `moov` of at most 256
+  MiB, a million boxes at the top, a sample of at most 64 MiB, counts no larger than their boxes, every byte named
+  inside the file, else `NotMp4` in words. An MP4 already in fragments (`mvex`) is copied from the `moof` whose
+  picture run begins with a sync sample at or before the time, found by walking the top boxes.
+- `SliceError::{Io, NotMatroska, NotMp4, NoCluster}`.

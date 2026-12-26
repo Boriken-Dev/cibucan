@@ -20,7 +20,7 @@ All notable changes to this project are documented here. The format is based on
   every way a client can have an item, and `chain` through several engines; the contract suite and two mock engines.
 - `cibucan-kit`: process, thread and reader sessions; `ByteStep`, a `ByteConverter` offered as the core's step;
   `Fallback` across devices from the same time; MPEG-TS and fragmented MP4 trackers; the two-second `Cutter`;
-  Matroska sliced from a time (MP4 refused).
+  Matroska and MP4 sliced from a time.
 - `cibucan-pictures`: JPEG, PNG, WebP, GIF and BMP read, scaled and written as JPEG, PNG or WebP through the `image`
   crate, with a size limit, as one joined stage.
 - `cibucan-text`: bytes to lines, lines split by key into outputs found while running, lines back to bytes.
@@ -71,6 +71,11 @@ All notable changes to this project are documented here. The format is based on
   driver, to memory or to a `d3d11` surface, or on the processor, each an edge of its own; NV12 and P010, colour and
   shape as the stream states them, a change told at its picture, a key frame asked after damage. The example
   `mf-decode-speed` measures it.
+
+- `cibucan-kit`: `slice::mp4`, and `slice::open` on an MP4: a plain or fragmented MP4 read as a fragmented one
+  from the last sync picture at or before a time, its edit lists counted in, its tables walked as it is read.
+  `SliceError::NotMp4` replaces `SliceError::Mp4`.
+- `cibucan-ffmpeg`: `steps::sample::plain_mp4` writes a stream again as a plain MP4, its `moov` first or last.
 
 ### Changed
 
