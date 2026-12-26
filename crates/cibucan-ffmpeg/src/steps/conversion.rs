@@ -260,6 +260,8 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                 let filtered = parts.after(decoded, "filter.picture", filter);
                 let asked = asked_of_picture(conversion, encoding, Some(&track));
                 let encode = Encode::trying(&names, true, asked);
+                #[cfg(test)]
+                let encode = tests::standing_in(encode, encoding);
                 joined.push(parts.after(filtered, "encode", encode));
             }
         }
@@ -371,5 +373,60 @@ pub(crate) fn run(
         Ok(())
     } else {
         Err("the input ended before it had shown anything".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use cibucan_media::limits::{Limits, MAX_HEIGHT};
+    use cibucan_media::testing::drive;
+    use cibucan_media::{ByteConverter, Spec};
+
+    use super::super::parts::{Encode, Part};
+    use super::super::sample::{self, Sample};
+    use super::Encoding;
+    use crate::{FfmpegConfig, FfmpegConverter};
+
+    /// The preset whose encoder takes every picture and gives nothing.
+    const GIVES_NOTHING: &str = "gives nothing";
+
+    /// `encode`, which gives nothing where `encoding` says that preset.
+    pub(super) fn standing_in(mut encode: Encode, encoding: &Encoding) -> Encode {
+        if encoding.preset == GIVES_NOTHING {
+            encode.stand_in(|_| false);
+        }
+        encode
+    }
+
+    #[test]
+    fn a_session_whose_encoder_gives_nothing_fails() {
+        let input = sample::make(
+            super::super::tests::library(),
+            &Sample::new("video/mp2t", 320, 180),
+        )
+        .expect("made");
+        let spec = Spec {
+            from: "video/mp2t; codecs=\"avc1, mp4a.40.2\"".to_string(),
+            to: "video/mp4; codecs=\"avc1, mp4a.40.2\"".to_string(),
+            limits: Limits::new().with(MAX_HEIGHT, 90),
+            ..Spec::default()
+        };
+        let run = |preset: &str| {
+            let engine = FfmpegConverter::try_from(FfmpegConfig {
+                mode: Some("library".to_string()),
+                hardware: "off".to_string(),
+                preset: preset.to_string(),
+                ..FfmpegConfig::default()
+            })
+            .expect("a configuration");
+            let mut session = engine.open(spec.clone()).expect("a session");
+            let within = core::time::Duration::from_secs(60);
+            drive(&mut *session, &input, within).map_err(|why| why.to_string())
+        };
+        assert!(run("ultrafast").is_ok_and(|output| !output.is_empty()));
+        let why = run(GIVES_NOTHING).expect_err("not finished");
+        assert!(why.contains("gave no packet"), "{why}");
     }
 }

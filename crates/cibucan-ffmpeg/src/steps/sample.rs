@@ -9,7 +9,7 @@ use cibucan::guatiao::Map;
 use cibucan::unit::{Unit, unit_of_vec};
 use cibucan_media::formats::medium;
 use cibucan_media::forms::{
-    PacketDescription, PictureDescription, SoundDescription, TimeBase, layout,
+    PacketDescription, PictureDescription, PixelAspect, SoundDescription, TimeBase, layout,
 };
 use ffmpeg::{format, frame};
 use ffmpeg_next as ffmpeg;
@@ -60,6 +60,13 @@ pub struct Sample {
     pub bit_rate: Option<u64>,
     /// Seconds of sound before the first picture: one track far ahead of the other.
     pub sound_lead: u32,
+    /// The shape of a pixel, its width to its height, when it is not square.
+    pub pixel_aspect: Option<(u32, u32)>,
+    /// How far the container says to turn the pictures when they are shown, in degrees clockwise.
+    pub rotation: Option<u32>,
+    /// The size of the second half of the pictures: one track whose size changes in the stream, which a transport
+    /// stream carries.
+    pub then: Option<(u32, u32)>,
 }
 
 impl Sample {
@@ -85,6 +92,9 @@ impl Sample {
             encoder: None,
             bit_rate: None,
             sound_lead: 0,
+            pixel_aspect: None,
+            rotation: None,
+            then: None,
         }
     }
 
@@ -289,7 +299,7 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
                 .map(|proven| proven.name.clone())
                 .ok_or("no encoder of H.264 here")?,
         };
-        let description = PictureDescription {
+        let description = |sample: &Sample| PictureDescription {
             width: sample.width,
             height: sample.height,
             layout: if sample.ten_bit {
@@ -303,30 +313,46 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
             surface: None,
             time_base: Some(TimeBase::of(1, sample.rate)),
             detail: None,
+            pixel_aspect: sample
+                .pixel_aspect
+                .map(|(width, height)| PixelAspect { width, height }),
+            rotation: sample.rotation,
             ..PictureDescription::default()
+        };
+        // One encoder for each size there is.
+        let half = sample.then.map_or(sample.pictures, |_| sample.pictures / 2);
+        let mut sizes = alloc::vec![(sample.clone(), 0..half)];
+        if let Some((width, height)) = sample.then {
+            let second = Sample {
+                width,
+                height,
+                ..sample.clone()
+            };
+            sizes.push((second, half..sample.pictures));
         }
-        .to_map();
-        let mut pictures = Encode::new(&encoder, true, asked.clone());
-        pictures
-            .described(0, &description)
-            .map_err(|why| why.message().to_string())?;
         let mut packets = Vec::new();
+        let mut described = None;
         let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        for at in 0..i64::from(sample.pictures) {
-            let made = picture(sample, at, sample.time_of(at), &mut seed)
-                .ok_or("a picture does not fit a unit")?;
-            put(&mut pictures, 0, made, &mut |packet| packets.push(packet))?;
+        for (sample, pictures_of) in sizes {
+            let mut pictures = Encode::new(&encoder, true, asked.clone());
+            pictures
+                .described(0, &description(&sample).to_map())
+                .map_err(|why| why.message().to_string())?;
+            for at in pictures_of.map(i64::from) {
+                let made = picture(&sample, at, sample.time_of(at), &mut seed)
+                    .ok_or("a picture does not fit a unit")?;
+                put(&mut pictures, 0, made, &mut |packet| packets.push(packet))?;
+            }
+            finish(&mut pictures, 1, &mut |packet| packets.push(packet))?;
+            described = described.or_else(|| pictures.describe(0));
         }
-        finish(&mut pictures, 1, &mut |packet| packets.push(packet))?;
         // The pictures begin after the sound's lead, on their own clock (`1/rate`).
         for packet in &mut packets {
             let (start, order, length) = (packet.start(), packet.order(), packet.length());
             packet.set_place(start + lead, length);
             packet.set_order(order + lead);
         }
-        let described = pictures
-            .describe(0)
-            .ok_or("the pictures were not described")?;
+        let described = described.ok_or("the pictures were not described")?;
         if sample.ten_bit {
             let made = PacketDescription::of(&described).ok_or("not packets")?;
             if made
@@ -441,6 +467,12 @@ pub struct Probed {
     pub width: u32,
     /// Height.
     pub height: u32,
+    /// Every size the pictures had, in order: more than one where it changes in the stream.
+    pub sizes: Vec<(u32, u32)>,
+    /// The shape of a pixel the container says, unless it is square.
+    pub pixel_aspect: Option<(u32, u32)>,
+    /// How far the container says to turn them, in degrees clockwise, unless not at all.
+    pub rotation: Option<u32>,
     /// The pictures' layout.
     pub layout: Option<String>,
     /// Whether any picture was interlaced.
@@ -509,6 +541,12 @@ pub fn probe(bytes: &[u8]) -> Result<Vec<Probed>, String> {
             end: f64::NEG_INFINITY,
             width: 0,
             height: 0,
+            sizes: Vec::new(),
+            pixel_aspect: track
+                .pixel_aspect
+                .filter(|aspect| aspect.width != aspect.height)
+                .map(|aspect| (aspect.width, aspect.height)),
+            rotation: track.rotation.filter(|turn| *turn != 0),
             layout: None,
             interlaced: false,
             channels: 0,
@@ -530,10 +568,16 @@ pub fn probe(bytes: &[u8]) -> Result<Vec<Probed>, String> {
         decode.described(0, &described).map_err(fail)?;
         let mut decoded = Vec::new();
         let mut said: Option<Map> = None;
+        let mut sizes: Vec<(u32, u32)> = Vec::new();
         let mut keep = |unit: Unit, decode: &Decode| {
-            if said.is_none() {
-                said = decode.describe(0);
+            let now = decode.describe(0);
+            if let Some(picture) = now.as_ref().and_then(PictureDescription::of) {
+                let size = (picture.width, picture.height);
+                if sizes.last() != Some(&size) {
+                    sizes.push(size);
+                }
             }
+            said = said.take().or(now);
             decoded.push(unit);
         };
         for unit in units {
@@ -565,6 +609,7 @@ pub fn probe(bytes: &[u8]) -> Result<Vec<Probed>, String> {
             let step = picture
                 .frame_rate
                 .map_or(0.0, |rate| 1000.0 / f64::from(rate.max(1)));
+            probed.sizes = sizes;
             probed.width = picture.width;
             probed.height = picture.height;
             probed.layout = Some(picture.layout.clone());

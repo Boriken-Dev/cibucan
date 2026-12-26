@@ -20,7 +20,7 @@ use super::{Library, Pipeline};
 use crate::arguments::Keyframes;
 use crate::raw;
 
-fn library() -> &'static Library {
+pub(super) fn library() -> &'static Library {
     static LIBRARY: std::sync::OnceLock<Library> = std::sync::OnceLock::new();
     LIBRARY.get_or_init(Library::default)
 }
