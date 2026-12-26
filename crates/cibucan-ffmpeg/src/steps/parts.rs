@@ -373,16 +373,20 @@ fn sample_of(name: Option<&str>, bytes: u32, planar: bool) -> format::Sample {
     }
 }
 
-/// The surface kind a device of the libraries makes: `d3d11va` makes `d3d11`.
-pub fn surface_of(device: &str) -> &str {
+/// The surface kind a device of the libraries makes: `d3d11va` makes `d3d11` and `videotoolbox` makes
+/// `cvpixelbuffer`, as [`cibucan_media::surface`] defines them. Every other device's pictures are FFmpeg's own frames,
+/// named `ffmpeg.<device>` (`ffmpeg.cuda`, `ffmpeg.mediacodec`) and read by these steps alone: nothing else may
+/// read them as a kind `surface` defines.
+pub fn surface_of(device: &str) -> String {
     match device {
-        "d3d11va" => "d3d11",
-        "d3d12va" => "d3d12",
-        "videotoolbox" => "cvpixelbuffer",
-        "mediacodec" => "ahardwarebuffer",
-        other => other,
+        "d3d11va" => cibucan_media::surface::D3D11.name.to_string(),
+        "videotoolbox" => cibucan_media::surface::CVPIXELBUFFER.name.to_string(),
+        other => format!("{FFMPEG_SURFACE}{other}"),
     }
 }
+
+/// What the name of a surface kind that only FFmpeg's steps read begins with.
+pub const FFMPEG_SURFACE: &str = "ffmpeg.";
 
 fn picture_description(
     frame: &frame::Video,
@@ -1230,6 +1234,7 @@ impl Decode {
                     self.key = Some(key);
                     self.interlaced = interlaced;
                     let surface = self.device.as_ref().map(|(_, kind)| surface_of(kind));
+                    let surface = surface.as_deref();
                     let mut said = picture_description(
                         &self.picture,
                         self.time_base,

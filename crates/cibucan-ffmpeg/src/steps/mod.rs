@@ -30,7 +30,9 @@ use cibucan_media::forms::{PACKETS, PICTURE, PictureDescription, SAMPLES, TimeBa
 use ffmpeg::{encoder, format, frame};
 use ffmpeg_next as ffmpeg;
 
-pub use parts::{CONTAINERS, Timing, Wake, picture_property, sound_property, surface_of};
+pub use parts::{
+    CONTAINERS, FFMPEG_SURFACE, Timing, Wake, picture_property, sound_property, surface_of,
+};
 pub use pipeline::Pipeline;
 pub use worker::{WORDS, WorkerFlow, words_of, work_steps};
 

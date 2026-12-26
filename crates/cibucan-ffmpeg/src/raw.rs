@@ -536,10 +536,29 @@ unsafe fn parts_of(
     unsafe {
         if picture {
             if !(*frame).hw_frames_ctx.is_null() {
-                parts[0] = Part {
-                    ptr: (*frame).data[0],
-                    offset: (*frame).data[1] as u64,
-                    ..Part::EMPTY
+                parts[0] = match pixel_of((*frame).format) {
+                    // `surface::D3D11`: the array texture, and the picture's slice in it.
+                    ffi::AVPixelFormat::AV_PIX_FMT_D3D11 => Part {
+                        ptr: (*frame).data[0],
+                        offset: (*frame).data[1] as u64,
+                        ..Part::EMPTY
+                    },
+                    // `surface::CVPIXELBUFFER`: the `CVPixelBufferRef`, which Video Toolbox's frames hold in
+                    // `data[3]`.
+                    ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX => Part {
+                        ptr: (*frame).data[3],
+                        ..Part::EMPTY
+                    },
+                    // `ffmpeg.<device>`: FFmpeg's own frame, read by its steps alone through the unit's frame; part
+                    // 0 names the device's object where the libraries put it (`data[0]`, else `data[3]`).
+                    _ => Part {
+                        ptr: if (*frame).data[0].is_null() {
+                            (*frame).data[3]
+                        } else {
+                            (*frame).data[0]
+                        },
+                        ..Part::EMPTY
+                    },
                 };
                 return Some((buffer::SURFACE, 1));
             }
@@ -1744,4 +1763,30 @@ pub(crate) fn set_parameters_rotation(parameters: &mut codec::Parameters, turn: 
             ffi::av_display_rotation_set((*made).data.cast::<i32>(), f64::from(turn));
         }
     }
+}
+
+/// A test's picture that says it is on a device of `format` (a pool of no device, which nothing reads), whose
+/// `data[0]` and `data[3]` are the given pointers: what a unit makes of a device's frame, without the device.
+#[cfg(test)]
+pub(crate) fn device_frame_for_test(
+    format: format::Pixel,
+    first: *mut u8,
+    fourth: *mut u8,
+) -> Option<frame::Video> {
+    let mut frame = frame::Video::empty();
+    // SAFETY: the frame is new and ours; its pool is a plain buffer of the libraries', unreferenced with the frame,
+    // and its planes are never read by the unit that holds it.
+    unsafe {
+        let raw = frame.as_mut_ptr();
+        (*raw).format = ffi::AVPixelFormat::from(format) as c_int;
+        (*raw).width = 64;
+        (*raw).height = 64;
+        (*raw).hw_frames_ctx = ffi::av_buffer_allocz(16);
+        if (*raw).hw_frames_ctx.is_null() {
+            return None;
+        }
+        (*raw).data[0] = first;
+        (*raw).data[3] = fourth;
+    }
+    Some(frame)
 }
