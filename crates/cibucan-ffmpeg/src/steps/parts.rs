@@ -3756,8 +3756,81 @@ impl std::io::Write for ChunkWriter {
     }
 }
 
+/// How a join writes its container.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Writing {
+    /// The times are those of a clock the container need not begin at the start of, and are written as they are.
+    pub keeps_clock: bool,
+    /// The longest a fragment of an MP4 is, in milliseconds, where one is to end more often than at each key frame.
+    pub fragment_ms: Option<u32>,
+    /// Some track is handed on as it was read.
+    pub handed_on: bool,
+    /// How many packets may wait for a track to be described, once they have waited this long: then it is left
+    /// out. Else what may wait is bounded by its bytes alone ([`WAITING_BYTES`]).
+    pub patience: Option<(usize, core::time::Duration)>,
+    /// What was written is given as soon as it is asked for, not once it fills a unit: somebody watches it.
+    pub prompt: bool,
+}
+
+/// What the muxer of `container` is told beyond what it is. An MP4 is fragmented, since a plain one needs to seek
+/// back to its start: cut at the key frames of a `picture`, or with none by time.
+fn muxer_options(
+    container: &str,
+    writing: &Writing,
+    picture: bool,
+    told_by_frames: bool,
+) -> Vec<(&'static str, String)> {
+    let mut options = Vec::new();
+    if container != "mp4" {
+        return options;
+    }
+    // What the tracks are is written first: at once when encoders said it, and after the first fragment's frames
+    // when a track is described by its first frame alone (AC-3), as one handed on may be.
+    let described = if writing.handed_on || told_by_frames {
+        "delay_moov"
+    } else {
+        "empty_moov"
+    };
+    let begun = if writing.keeps_clock {
+        "+frag_discont"
+    } else {
+        ""
+    };
+    options.push((
+        "movflags",
+        format!("frag_keyframe+{described}+default_base_moof{begun}"),
+    ));
+    if writing.keeps_clock {
+        options.push(("avoid_negative_ts", "disabled".to_string()));
+    }
+    let by_time = match (writing.fragment_ms, picture) {
+        (Some(ms), true) => Some(u64::from(ms) * 1000),
+        (Some(ms), false) => Some(u64::from(ms.min(1000)) * 1000),
+        (None, true) => None,
+        (None, false) => Some(1_000_000),
+    };
+    if let Some(microseconds) = by_time {
+        options.push(("frag_duration", microseconds.to_string()));
+    }
+    options
+}
+
+/// What a join wrote of one of its tracks.
+#[derive(Debug, Clone, Copy, Default)]
+struct Track {
+    /// The last decoding time written, in the container's ticks.
+    last: Option<i64>,
+    /// Whether a packet with a time came, and whether one without did.
+    timed: bool,
+    untimed: bool,
+}
+
 /// Join: packets of one or several tracks into one container's bytes.
 pub(crate) struct Join {
+    writing: Writing,
+    tracks: Vec<Track>,
+    /// When the first packet waited.
+    waited_since: Option<std::time::Instant>,
     container: String,
     essence: String,
     inputs: Vec<Option<PacketDescription>>,
@@ -3778,6 +3851,16 @@ pub(crate) struct Join {
 impl Join {
     /// A join into the container of type `essence`, of `inputs` tracks.
     pub(crate) fn new(essence: &str, inputs: u32, wake: Wake) -> Result<Join, ProviderError> {
+        Join::with(essence, inputs, wake, Writing::default())
+    }
+
+    /// A join that writes as `writing` says.
+    pub(crate) fn with(
+        essence: &str,
+        inputs: u32,
+        wake: Wake,
+        writing: Writing,
+    ) -> Result<Join, ProviderError> {
         let container = CONTAINERS
             .iter()
             .find(|(named, _)| *named == essence)
@@ -3786,6 +3869,9 @@ impl Join {
                 cibucan::error::unsupported(&format!("no container `{essence}` here"))
             })?;
         Ok(Join {
+            writing,
+            tracks: alloc::vec![Track::default(); inputs as usize],
+            waited_since: None,
             container,
             essence: essence.to_string(),
             inputs: alloc::vec![None; inputs as usize],
@@ -3819,6 +3905,16 @@ impl Join {
                 cibucan::error::unsupported(&format!("no codec `{}` here", described.codec))
             })?;
             let picture = described.medium == medium::PICTURE;
+            if picture
+                && self.container != "mpegts"
+                && described.setup.is_none()
+                && matches!(id, codec::Id::H264 | codec::Id::HEVC)
+            {
+                return Err(cibucan::error::unsupported(&format!(
+                    "the picture (`{}`) did not show what it is, and this container says it first",
+                    described.codec
+                )));
+            }
             let parameters = raw::parameters_of(
                 id,
                 picture.then(|| (described.width.unwrap_or(0), described.height.unwrap_or(0))),
@@ -3858,8 +3954,14 @@ impl Join {
             raw::forget_tag(&mut stream);
         }
         let mut options = Dictionary::new();
-        if self.container == "mp4" {
-            options.set("movflags", "frag_keyframe+empty_moov+default_base_moof");
+        let inputs = || self.inputs.iter().flatten();
+        let picture = inputs().any(|input| input.medium == medium::PICTURE);
+        let told_by_frames =
+            inputs().any(|input| matches!(input.codec.as_str(), "ac3" | "eac3"));
+        for (name, value) in
+            muxer_options(&self.container, &self.writing, picture, told_by_frames)
+        {
+            options.set(name, &value);
         }
         output
             .write_header_with(options)
@@ -3885,6 +3987,10 @@ impl Join {
 
     fn write(&mut self, input: u32, unit: &Unit) -> Result<(), ProviderError> {
         let at = input as usize;
+        if self.inputs[at].is_none() {
+            // A track left out: the container began without it.
+            return Ok(());
+        }
         let number = self.inputs[..at]
             .iter()
             .filter(|described| described.is_some())
@@ -3894,6 +4000,25 @@ impl Join {
         };
         let mut packet = raw::packet_of(unit);
         packet.rescale_ts(self.input_bases[at], self.stream_bases[at]);
+        let track = &mut self.tracks[at];
+        let Some(placed) = packet.dts().or(packet.pts()) else {
+            track.untimed = true;
+            return Ok(());
+        };
+        track.timed = true;
+        // An encoder's first sound is before the sound begins: before zero, where a clock that is kept begins
+        // there. A fragment's time has no sign, and it would be written as the end of time.
+        if self.writing.keeps_clock && placed < 0 {
+            return Ok(());
+        }
+        // What is written goes forward, whatever the input did.
+        if let Some(last) = track.last
+            && packet.dts().is_some_and(|at| at <= last)
+        {
+            packet.set_dts(Some(last + 1));
+            packet.set_pts(packet.pts().map(|shown| shown.max(last + 1)));
+        }
+        track.last = packet.dts().or(track.last);
         packet.set_stream(number);
         packet.set_position(-1);
         self.timing
@@ -3916,6 +4041,15 @@ impl Join {
         }
         if !self.begun && self.inputs.iter().any(Option::is_some) {
             self.begin()?;
+        }
+        if let Some(input) = self
+            .tracks
+            .iter()
+            .position(|track| track.untimed && !track.timed)
+        {
+            return Err(cibucan::error::bad_value(&format!(
+                "no packet of track {input} has a time to be written at"
+            )));
         }
         if let Some(output) = self.output.as_mut() {
             raw::write_trailer(output)
@@ -3968,6 +4102,10 @@ impl Part for Join {
             }
             return Ok(());
         }
+        if self.begun {
+            // It showed itself after the container began without it.
+            return Ok(());
+        }
         self.input_bases[at] = rational_of(packets.time_base);
         self.inputs[at] = Some(packets);
         if !self.begun
@@ -3988,12 +4126,20 @@ impl Part for Join {
             // packets, since a minute of sound is thousands of small packets, and handing them back would stop
             // the split that has to read on to the first picture.
             let len = unit.parts().first().map_or(0, |part| part.len);
-            if self.waiting_bytes + len > WAITING_BYTES && !self.waiting.is_empty() {
-                return Ok(Some(unit));
+            let since = *self
+                .waited_since
+                .get_or_insert_with(std::time::Instant::now);
+            let enough = self.waiting_bytes + len > WAITING_BYTES && !self.waiting.is_empty()
+                || self.writing.patience.is_some_and(|(packets, time)| {
+                    self.waiting.len() >= packets && since.elapsed() >= time
+                });
+            if !enough {
+                self.waiting_bytes += len;
+                self.waiting.push_back((input, unit));
+                return Ok(None);
             }
-            self.waiting_bytes += len;
-            self.waiting.push_back((input, unit));
-            return Ok(None);
+            // A track that has not shown itself by now is left out.
+            self.begin()?;
         }
         if !self.room() {
             return Ok(Some(unit));
@@ -4023,12 +4169,12 @@ impl Part for Join {
     }
 
     fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
-        Ok(self
-            .chunks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ready
-            .pop_front())
+        let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        let full = chunks.ready.pop_front();
+        if full.is_some() || !self.writing.prompt {
+            return Ok(full);
+        }
+        Ok(chunks.filling.take())
     }
 
     fn ended(&self, _output: u32) -> bool {
@@ -4063,7 +4209,7 @@ impl Drop for Join {
 
 #[cfg(test)]
 mod tests {
-    use super::unframed;
+    use super::*;
 
     #[test]
     fn an_aac_frame_as_it_is_broadcast_says_what_a_container_is_told_once() {
@@ -4080,5 +4226,53 @@ mod tests {
         assert_eq!(unframed(&[0x47, 0x40, 0x00, 0x10, 0, 0, 0, 0]), None);
         assert_eq!(unframed(&frame[..7]), None);
         assert_eq!(unframed(&[0xff, 0xf1, 0x4c, 0x00, 0x01, 0x7f, 0xfc, 0x21]), None);
+    }
+
+    /// The options of an MP4 of a picture an encoder made, with `change` made to how it is written.
+    fn told(change: fn(&mut Writing), picture: bool) -> Vec<(&'static str, String)> {
+        let mut writing = Writing::default();
+        change(&mut writing);
+        muxer_options("mp4", &writing, picture, false)
+    }
+
+    #[test]
+    fn an_mp4_is_fragmented_at_key_frames_or_by_time_and_told_of_a_clock_it_does_not_begin() {
+        let flags = |flags: &str| ("movflags", flags.to_string());
+        assert_eq!(
+            told(|_| {}, true),
+            [flags("frag_keyframe+empty_moov+default_base_moof")]
+        );
+        assert_eq!(
+            told(|writing| writing.keeps_clock = true, true),
+            [
+                flags("frag_keyframe+empty_moov+default_base_moof+frag_discont"),
+                ("avoid_negative_ts", "disabled".to_string()),
+            ]
+        );
+        assert_eq!(
+            told(|writing| writing.handed_on = true, true),
+            [flags("frag_keyframe+delay_moov+default_base_moof")]
+        );
+        assert_eq!(
+            muxer_options("mp4", &Writing::default(), true, true),
+            [flags("frag_keyframe+delay_moov+default_base_moof")]
+        );
+        // With no picture a fragment is a second at most, and as short as was asked.
+        let of = |change, picture| {
+            told(change, picture)
+                .into_iter()
+                .find(|(name, _)| *name == "frag_duration")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(of(|_| {}, false).as_deref(), Some("1000000"));
+        assert_eq!(of(|_| {}, true), None);
+        let half = |writing: &mut Writing| writing.fragment_ms = Some(500);
+        assert_eq!(of(half, true).as_deref(), Some("500000"));
+        let long = |writing: &mut Writing| writing.fragment_ms = Some(4000);
+        assert_eq!(of(long, false).as_deref(), Some("1000000"));
+        assert_eq!(of(long, true).as_deref(), Some("4000000"));
+        for container in ["mpegts", "matroska", "adts", "mp3"] {
+            assert!(muxer_options(container, &Writing::default(), true, false).is_empty());
+        }
     }
 }

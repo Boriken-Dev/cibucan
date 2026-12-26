@@ -1168,6 +1168,7 @@ mod clock;
 mod d3d11_lock;
 mod encoder_ends;
 mod fallback;
+mod join;
 mod more;
 mod opening;
 mod rotation;
