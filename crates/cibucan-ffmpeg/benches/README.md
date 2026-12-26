@@ -24,72 +24,71 @@ CIBUCAN_BENCH_FFMPEG=/path/to/ffmpeg cargo bench -p cibucan-ffmpeg --bench speed
 ## Results
 
 Snapdragon X2 Elite (12 cores), 63 GB, Windows 11 Pro on ARM64, FFmpeg 8.1 (LGPL, shared), encoder `libopenh264`,
-device `d3d11va` with `h264_mf`. 26 December 2026, with several other builds running on the machine throughout: the
-`ffmpeg` control itself ran 720p still at 114 fps here and at 472 in a quieter run the same day. A check on this
-machine, not a claim.
+device `d3d11va` with `h264_mf`. 26 December 2026, the second of two runs, with other builds running on the machine
+during both: the `ffmpeg` control itself ran 720p still at 144 fps in the first and at several hundred in this one. A
+check on this machine, not a claim.
 
 | input | way | fps | vs ffmpeg | CPU s | peak MB | out KiB | p50/p99 µs |
 |---|---|---:|---:|---:|---:|---:|---|
-| 720p still → H.264 2500k | cibucan | 180 | +57.2% | 0.59 | 45 | 379 | split 1/27, decode 0/863, encode 0/8512, join 0/69 |
-| 720p still → H.264 2500k | worker | 120 | +4.8% | 0.27 | 90 | 379 |  |
-| 720p still → H.264 2500k | ffmpeg | 114 |  | 0.33 | 91 | 360 |  |
-| 720p still copy | cibucan | 3914 | +471.4% | 0.02 | 7 | 346 | split 1/20, join 1/13 |
-| 720p still copy | worker | 1289 | +88.2% | 0.03 | 17 | 346 |  |
-| 720p still copy | ffmpeg | 685 |  | 0.05 | 24 | 327 |  |
-| 720p busy → H.264 2500k | cibucan | 35 | +10.0% | 5.55 | 62 | 56616 | split 77/263089, decode 0/3731, encode 0/32123, join 0/182 |
-| 720p busy → H.264 2500k | worker | 38 | +16.5% | 4.12 | 116 | 56616 |  |
-| 720p busy → H.264 2500k | ffmpeg | 32 |  | 3.78 | 116 | 56597 |  |
-| 720p busy copy | cibucan | 773 | +56.9% | 0.28 | 15 | 57286 | split 79/1174, join 7/238 |
-| 720p busy copy | worker | 778 | +57.9% | 0.16 | 41 | 57286 |  |
-| 720p busy copy | ffmpeg | 493 |  | 0.14 | 37 | 57267 |  |
-| 1080p still → H.264 5000k | cibucan | 166 | +8.4% | 1.22 | 131 | 577 | split 2/41, decode 0/1150, encode 1/14184, join 0/63 |
-| 1080p still → H.264 5000k | worker | 135 | -11.7% | 0.88 | 154 | 577 |  |
-| 1080p still → H.264 5000k | ffmpeg | 153 |  | 0.83 | 154 | 558 |  |
-| 1080p still copy | cibucan | 4447 | +301.0% | 0.11 | 1 | 507 | split 1/15, join 1/15 |
-| 1080p still copy | worker | 2294 | +106.8% | 0.01 | 22 | 507 |  |
-| 1080p still copy | ffmpeg | 1109 |  | 0.05 | 22 | 488 |  |
-| 1080p still → h264_mf on d3d11va | cibucan | 230 | +167.5% | 0.48 | 165 | 273 | split 1/31, decode 0/1186, encode 0/10668, join 0/31 |
-| 1080p still → h264_mf on d3d11va | worker | 178 | +106.7% | 0.23 | 310 | 273 |  |
-| 1080p still → h264_mf on d3d11va | ffmpeg | 86 |  | 0.22 | 282 | 254 |  |
-| 1080p still: 1 decode → 3 encodes | cibucan, shared | 155 | +124.8% | 2.23 | 307 | 1229 | encode 0/13283, join 2/52 |
-| 1080p still: 1 decode → 3 encodes | cibucan, 3 runs | 125 | +80.8% | 2.97 | 400 | 1229 |  |
-| 1080p still: 1 decode → 3 encodes | ffmpeg, 3 runs | 69 |  | 2.31 | 463 | 1228 |  |
-| 1080p busy → H.264 5000k | cibucan | 15 | -2.1% | 11.42 | 123 | 127140 | split 152/337217, decode 0/1422, encode 0/75011, join 1/448 |
-| 1080p busy → H.264 5000k | worker | 16 | +7.2% | 9.41 | 189 | 127140 |  |
-| 1080p busy → H.264 5000k | ffmpeg | 15 |  | 9.73 | 196 | 127121 |  |
-| 1080p busy copy | cibucan | 536 | +98.0% | 0.44 | 34 | 128709 | split 263/1297, join 10/411 |
-| 1080p busy copy | worker | 448 | +65.7% | 0.34 | 52 | 128709 |  |
-| 1080p busy copy | ffmpeg | 271 |  | 0.31 | 50 | 128689 |  |
-| 2160p still → H.264 15000k | cibucan | 34 | +2.4% | 1.91 | 457 | 796 | split 0/8, decode 1/4544, encode 1/46582, join 0/67 |
-| 2160p still → H.264 15000k | worker | 32 | -2.9% | 1.33 | 501 | 796 |  |
-| 2160p still → H.264 15000k | ffmpeg | 33 |  | 1.36 | 492 | 791 |  |
-| 2160p still copy | cibucan | 405 | +116.5% | 0.09 | 23 | 644 | split 0/24, join 0/24 |
-| 2160p still copy | worker | 222 | +18.5% | 0.09 | 60 | 644 |  |
-| 2160p still copy | ffmpeg | 187 |  | 0.11 | 60 | 639 |  |
-| 2160p busy → H.264 15000k | cibucan | 4 | -1.0% | 16.00 | 425 | 171709 | split 524/544734, decode 0/35, encode 0/215880, join 3/3819 |
-| 2160p busy → H.264 15000k | worker | 4 | -0.9% | 12.00 | 574 | 171709 |  |
-| 2160p busy → H.264 15000k | ffmpeg | 4 |  | 12.42 | 634 | 167991 |  |
-| 2160p busy copy | cibucan | 185 | +104.0% | 0.42 | 56 | 174843 | split 902/2929, join 14/1981 |
-| 2160p busy copy | worker | 174 | +91.8% | 0.34 | 78 | 174843 |  |
-| 2160p busy copy | ffmpeg | 91 |  | 0.34 | 75 | 174837 |  |
+| 720p still → H.264 2500k | cibucan | 697 | +76.3% | 0.19 | 18 | 379 | split 2/24, decode 0/369, encode 0/3022, join 0/20 |
+| 720p still → H.264 2500k | worker | 648 | +63.8% | 0.25 | 90 | 379 |  |
+| 720p still → H.264 2500k | ffmpeg | 395 |  | 0.30 | 91 | 360 |  |
+| 720p still copy | cibucan | 5099 | +155.1% | 0.05 | 3 | 346 | split 2/31, join 0/18 |
+| 720p still copy | worker | 3602 | +80.3% | 0.01 | 25 | 346 |  |
+| 720p still copy | ffmpeg | 1998 |  | 0.05 | 21 | 327 |  |
+| 720p busy → H.264 2500k | cibucan | 48 | -16.6% | 3.55 | 65 | 56616 | split 74/203477, decode 0/536, encode 0/24873, join 0/169 |
+| 720p busy → H.264 2500k | worker | 47 | -16.7% | 3.41 | 117 | 56616 |  |
+| 720p busy → H.264 2500k | ffmpeg | 57 |  | 3.11 | 115 | 56597 |  |
+| 720p busy copy | cibucan | 1110 | +107.4% | 0.13 | 12 | 57286 | split 70/439, join 6/215 |
+| 720p busy copy | worker | 1080 | +101.7% | 0.17 | 40 | 57286 |  |
+| 720p busy copy | ffmpeg | 535 |  | 0.22 | 40 | 57267 |  |
+| 1080p still → H.264 5000k | cibucan | 300 | +38.8% | 0.62 | 133 | 577 | split 1/34, decode 0/453, encode 0/8070, join 0/31 |
+| 1080p still → H.264 5000k | worker | 273 | +26.4% | 0.47 | 155 | 577 |  |
+| 1080p still → H.264 5000k | ffmpeg | 216 |  | 0.72 | 154 | 558 |  |
+| 1080p still copy | cibucan | 7562 | +590.6% | 0.01 | 10 | 507 | split 1/17, join 0/14 |
+| 1080p still copy | worker | 2942 | +168.6% | 0.01 | 21 | 507 |  |
+| 1080p still copy | ffmpeg | 1095 |  | 0.01 | 32 | 488 |  |
+| 1080p still → h264_mf on d3d11va | cibucan | 309 | +50.6% | 0.05 | 54 | 273 | split 1/49, decode 0/868, encode 0/10540, join 0/28 |
+| 1080p still → h264_mf on d3d11va | worker | 181 | -11.8% | 0.14 | 313 | 273 |  |
+| 1080p still → h264_mf on d3d11va | ffmpeg | 205 |  | 0.22 | 272 | 254 |  |
+| 1080p still: 1 decode → 3 encodes | cibucan, shared | 186 | +28.1% | 1.76 | 302 | 1229 | encode 0/10832, join 2/50 |
+| 1080p still: 1 decode → 3 encodes | cibucan, 3 runs | 195 | +33.9% | 2.56 | 304 | 1229 |  |
+| 1080p still: 1 decode → 3 encodes | ffmpeg, 3 runs | 146 |  | 2.42 | 463 | 1228 |  |
+| 1080p busy → H.264 5000k | cibucan | 24 | +41.5% | 7.34 | 141 | 127140 | split 151/208682, decode 0/488, encode 0/43527, join 1/364 |
+| 1080p busy → H.264 5000k | worker | 22 | +35.1% | 7.69 | 192 | 127140 |  |
+| 1080p busy → H.264 5000k | ffmpeg | 17 |  | 7.09 | 195 | 127121 |  |
+| 1080p busy copy | cibucan | 554 | +44.3% | 0.26 | 21 | 128709 | split 320/2227, join 11/377 |
+| 1080p busy copy | worker | 474 | +23.5% | 0.33 | 53 | 128709 |  |
+| 1080p busy copy | ffmpeg | 384 |  | 0.27 | 50 | 128689 |  |
+| 2160p still → H.264 15000k | cibucan | 47 | +5.1% | 1.07 | 479 | 796 | split 0/7, decode 1/1659, encode 1/28480, join 0/75 |
+| 2160p still → H.264 15000k | worker | 46 | +3.2% | 1.03 | 501 | 796 |  |
+| 2160p still → H.264 15000k | ffmpeg | 44 |  | 0.95 | 492 | 791 |  |
+| 2160p still copy | cibucan | 564 | +96.9% | 0.10 | 21 | 644 | split 0/10, join 2/36 |
+| 2160p still copy | worker | 380 | +32.7% | 0.11 | 60 | 644 |  |
+| 2160p still copy | ffmpeg | 287 |  | 0.09 | 60 | 639 |  |
+| 2160p busy → H.264 15000k | cibucan | 4 | -7.2% | 11.67 | 438 | 171709 | split 839/499564, decode 0/34, encode 0/208865, join 2/1868 |
+| 2160p busy → H.264 15000k | worker | 3 | -37.3% | 12.78 | 555 | 171709 |  |
+| 2160p busy → H.264 15000k | ffmpeg | 5 |  | 10.16 | 629 | 167991 |  |
+| 2160p busy copy | cibucan | 100 | +143.4% | 0.29 | 55 | 174843 | split 1385/7065, join 17/1643 |
+| 2160p busy copy | worker | 75 | +83.1% | 0.36 | 78 | 174843 |  |
+| 2160p busy copy | ffmpeg | 41 |  | 0.44 | 75 | 174837 |  |
 
 ## Reading it
 
-- In wall time the steps are within 5% of `ffmpeg` or faster in 25 of the 27 comparisons. The two outside are the
-  worker on 1080p still (−11.7%; −7.2% in an earlier run, +4.8% at 720p in this one): a run of under a second, where
-  starting the worker and loading the libraries counts, and the spread between runs of the control on this busy
-  machine is itself more than 5%.
-- Copying is from half again to five times as fast as `ffmpeg -c copy`; the decode on the device with the
+- In wall time the steps are within 5% of `ffmpeg` or faster in 22 of the 27 comparisons, and were in 22 in the run
+  before. Busy 720p is slower in the worker in both (−16.7% and −17.8%), and in this process in one (−16.6% and
+  −2.5%); busy 4K in this process is slower in both (−7.2% and −8.2%), at 4 pictures a second. The others outside
+  are not repeated: the worker with the device (−11.8%, then +15.6% in the other run) and on busy 4K (−37.3%, +8.3%)
+  here, and in the run before on a busy 1080p copy (−76.1%, +23.5% here), still 4K and busy 1080p.
+- Copying is from a quarter faster to seven times as fast as `ffmpeg -c copy`; the decode on the device with the
   system's encoder is faster than `ffmpeg` with the same decoder, encoder and options
   (`-hwaccel d3d11va -hwaccel_output_format d3d11`, `h264_mf`, `pc_vbr`, `hw_encoding`).
-- On busy inputs the steps in this process were counted 17 to 47% more processor time than `ffmpeg`; the worker,
-  the same steps in another process, was not. The difference was the bench's: in this process it counted its own
-  watcher of memory, which looked every 20 ms, and on Windows each look lists every process (17 ms of processor
-  time a look here, 1.7 s in 4 s watched alone). The watcher now looks every 250 ms in this process, and what its
-  looks cost, measured just before, is taken off; the table above was made before that. Nothing spins in the steps:
-  a runner with nothing moved waits on its waker, and the split's p99 (a third of a second on 1080p busy) is a call
-  that waited, not one that worked.
-- One decode shared by three encodes is a quarter faster than three whole runs, and uses a quarter less processor.
+- The bench's own watcher of memory looks every 250 ms in this process, since on Windows each look lists every
+  process (17 ms of processor time here), and what its looks cost, measured just before, is taken off. Nothing spins
+  in the steps: a runner with nothing moved waits on its waker, and the split's p99 is a call that waited, not one
+  that worked.
+- One decode shared by three encodes uses a third less processor time than three whole runs; in wall time the two are
+  alike here (186 and 195 fps).
 
 ### The device on busy pictures
 
