@@ -68,7 +68,9 @@ wakes the caller's signal when it passes.
   track's samples in one run per description. Times are on the item's clock: edit lists are counted in (an empty
   edit makes a track later, a media time earlier), offsets of `ctts` v0 or v1 are written signed (`trun` v1). The
   other tracks begin at their sample shown at or before the picture; before the first picture, at the time, and
-  `begins_at_ms` is the earliest. Tables read: `stts`, `ctts`, `stss` (absent: all sync), `stsc`, `stsz`/`stz2`,
+  `begins_at_ms` is the earliest. Pictures, sound and text are carried (`vide`, `soun`, `sbtl`, `subt`, `text`,
+  `clcp`), other tracks (`tmcd`, `hint`, `meta`) left out; a text sample shown when the slice begins is written at
+  its beginning, lasting what is left of it. An MP4 already in fragments is copied as it is, every track with it. Tables read: `stts`, `ctts`, `stss` (absent: all sync), `stsc`, `stsz`/`stz2`,
   `stco`/`co64`; samples are walked through them as they go, nothing held twice. Bounds: a `moov` of at most 256
   MiB, a million boxes at the top, a sample of at most 64 MiB, counts no larger than their boxes, a track of at most
   as many samples as a `moov` at its bound sizes one by one (64 Mi), a fragment of at most 65,536 samples, every byte

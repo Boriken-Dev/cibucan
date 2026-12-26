@@ -143,3 +143,7 @@ All notable changes to this project are documented here. The format is based on
   that last nothing and weigh nothing, in a `moov` within bounds, were held in one run. A fragment holds at most
   65,536 samples, a track that counts more samples than a table could size is refused, and sums of the file's
   numbers are checked where `usize` is 32 bits.
+- `cibucan-kit`: an MP4 sliced from a time carried every track, and a chapter, subtitle or time code sample shown
+  when the slice began kept its own time, minutes before, which moved everything for a reader that counts from the
+  first frame. Pictures, sound and text are carried, others left out, and a text sample that began before is
+  written at the slice's beginning with what is left of its duration.

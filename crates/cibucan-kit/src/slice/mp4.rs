@@ -8,6 +8,11 @@
 //! that is shown then. An edit list is honoured in the times written, and not carried: an empty edit moves a track's
 //! times later, a media time moves them earlier.
 //!
+//! Pictures, sound and text are carried (`vide`, `soun`, `sbtl`, `subt`, `text`, `clcp`); other tracks (a time code,
+//! hints, metadata) are left out. A text sample (a chapter, a subtitle) shown when the slice begins may have begun
+//! minutes before: it is written at the slice's beginning, lasting what is left of it, so no track's first time is
+//! far before the slice's.
+//!
 //! An MP4 already in fragments is given from the `moof` at or before the time whose picture a decoder can begin at,
 //! found by walking the file's boxes, to its end, behind its own `ftyp` and `moov`.
 //!
@@ -31,6 +36,11 @@ const FRAGMENT_MS: u64 = 2000;
 const FRAGMENT_BYTES: u64 = 16 << 20;
 /// The most samples a fragment holds: samples that last nothing are all before the end of its two seconds.
 const FRAGMENT_SAMPLES: u32 = 65_536;
+/// The handlers of the tracks a slice carries: pictures, sound, and text of every kind.
+const CARRIED: [&[u8; 4]; 6] = [b"vide", b"soun", b"sbtl", b"subt", b"text", b"clcp"];
+/// The handlers of text: a sample of one is shown for as long as it lasts.
+const TEXT: [&[u8; 4]; 4] = [b"sbtl", b"subt", b"text", b"clcp"];
+
 /// The most samples a track may count: as many as a `moov` at its bound sizes one by one. A track that says more
 /// (a size said once for all) is refused, so a walk to a time is bounded.
 const TRACK_SAMPLES: u32 = (MOOV_BYTES / 4) as u32;
@@ -233,6 +243,8 @@ struct Track {
     id: u32,
     timescale: u32,
     picture: bool,
+    /// What its handler says it is: `vide`, `soun`, `text`.
+    handler: [u8; 4],
     tkhd: Range<usize>,
     mdhd: Range<usize>,
     hdlr: Range<usize>,
@@ -296,7 +308,11 @@ fn track_of(moov: &[u8], trak: &Inner, movie_scale: u32) -> Result<Option<Track>
     .ok_or_else(|| bad("a track counts time in nothing"))?;
     let hdlr =
         child(moov, mdia.body.clone(), b"hdlr").ok_or_else(|| bad("a track has no handler"))?;
-    let picture = moov.get(hdlr.body.start + 8..hdlr.body.start + 12) == Some(b"vide");
+    let handler: [u8; 4] = moov
+        .get(hdlr.body.start + 8..hdlr.body.start + 12)
+        .and_then(|kind| kind.try_into().ok())
+        .unwrap_or_default();
+    let picture = &handler == b"vide";
     let Some(minf) = child(moov, mdia.body.clone(), b"minf") else {
         return Ok(None);
     };
@@ -391,6 +407,7 @@ fn track_of(moov: &[u8], trak: &Inner, movie_scale: u32) -> Result<Option<Track>
         id,
         timescale,
         picture,
+        handler,
         tkhd: tkhd.whole,
         mdhd: mdhd.whole,
         hdlr: hdlr.whole,
@@ -703,6 +720,7 @@ pub(super) fn open<R: Read + Seek>(
     for trak in &traks {
         if let Some(track) = track_of(&moov_bytes, trak, movie_scale)?
             && track.samples > 0
+            && CARRIED.contains(&&track.handler)
         {
             tracks.push(track);
         }
@@ -742,6 +760,8 @@ pub(super) fn open<R: Read + Seek>(
     // time, and the slice begins with the earliest of them.
     let asked = i128::from(at_ms) * i128::from(tracks[leader].timescale) / 1000;
     let from = i128::from(begins).min(asked);
+    // Where each text track's first sample is written, in its timescale: the slice's beginning.
+    let mut text_from: Vec<Option<i64>> = alloc::vec![None; tracks.len()];
     for (at, track) in tracks.iter().enumerate() {
         if at == leader {
             continue;
@@ -760,7 +780,10 @@ pub(super) fn open<R: Read + Seek>(
             }
             chosen = (before, Some(shown));
         }
-        if i128::from(begins) > asked
+        let text = TEXT.contains(&&track.handler);
+        if text {
+            text_from[at] = Some(i64::try_from(target.max(0)).unwrap_or(i64::MAX));
+        } else if i128::from(begins) > asked
             && let Some(shown) = chosen.1
         {
             begins_at_ms = begins_at_ms.min(millis(shown, track.timescale));
@@ -782,6 +805,9 @@ pub(super) fn open<R: Read + Seek>(
     for at in 0..fragments.tracks.len() {
         fragments.next[at] =
             fragments.walks[at].next(&fragments.tracks[at], &fragments.moov, length)?;
+        if let Some(begins) = text_from[at] {
+            fragments.begin_text(at, begins)?;
+        }
     }
     fragments.until_ms = fragments.earliest_ms().unwrap_or(0);
     Ok((
@@ -839,6 +865,30 @@ fn movie(moov: &[u8], mvhd: &Range<usize>, tracks: &[Track]) -> Vec<u8> {
 }
 
 impl<R: Read + Seek> Fragments<R> {
+    /// Begins text track `at` at `begins`, a time in its timescale: a sample that ended by then is passed over, and
+    /// one that began before is written then, lasting what is left of it.
+    fn begin_text(&mut self, at: usize, begins: i64) -> Result<(), SliceError> {
+        let track = &self.tracks[at];
+        while let Some(mut sample) = self.next[at] {
+            let shown = shown_at(track, &sample);
+            let ends = shown.saturating_add(i64::from(sample.duration));
+            if ends <= begins && sample.duration > 0 {
+                self.next[at] = self.walks[at].next(track, &self.moov, self.length)?;
+                continue;
+            }
+            if shown < begins {
+                // Written at `begins`: its decoding time there, shown when decoded, for the rest of its time.
+                let delay = i64::try_from(track.delay).unwrap_or(i64::MAX);
+                sample.dts = u64::try_from(begins.saturating_sub(delay)).unwrap_or(0);
+                sample.shown = track.shift;
+                sample.duration = u32::try_from(ends.saturating_sub(begins)).unwrap_or(0);
+                self.next[at] = Some(sample);
+            }
+            break;
+        }
+        Ok(())
+    }
+
     /// The earliest written time of a sample not yet written, in milliseconds.
     fn earliest_ms(&self) -> Option<u64> {
         self.tracks

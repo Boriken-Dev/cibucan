@@ -19,6 +19,8 @@ struct Made {
 #[derive(Debug, Clone)]
 struct Writes {
     picture: bool,
+    /// What its handler says it is: `vide`, `soun`, `text`, `tmcd`.
+    handler: &'static [u8; 4],
     scale: u32,
     samples: Vec<Made>,
     per_chunk: u32,
@@ -35,6 +37,7 @@ struct Writes {
 fn pictures(count: u32, every: u32) -> Writes {
     Writes {
         picture: true,
+        handler: b"vide",
         scale: 1000,
         samples: (0..count)
             .map(|index| Made {
@@ -58,6 +61,7 @@ fn pictures(count: u32, every: u32) -> Writes {
 fn sound(count: u32) -> Writes {
     Writes {
         picture: false,
+        handler: b"soun",
         scale: 48_000,
         samples: (0..count)
             .map(|index| Made {
@@ -109,7 +113,7 @@ fn trak(at: usize, track: &Writes, chunks: &[u64]) -> Vec<u8> {
     let mut mdhd = words(&[0, 0, track.scale, total]);
     mdhd.extend_from_slice(&[0x55, 0xC4, 0, 0]);
     let mut hdlr = words(&[0]);
-    hdlr.extend_from_slice(if track.picture { b"vide" } else { b"soun" });
+    hdlr.extend_from_slice(track.handler);
     hdlr.extend_from_slice(&[0; 13]);
     let entries: Vec<Vec<u8>> = (0..track.descriptions)
         .map(|number| {
@@ -255,6 +259,7 @@ struct Got {
     sync: bool,
     description: u32,
     index: u32,
+    duration: u32,
 }
 
 /// The samples of a fragmented MP4, in the order they are stored, and each fragment's span of decoding time in
@@ -316,6 +321,7 @@ fn fragments(bytes: &[u8], scales: &[u32]) -> (Vec<Got>, Vec<(u64, u64)>) {
                     sync: flags & 0x0001_0000 == 0,
                     description,
                     index,
+                    duration,
                 });
                 let ms = dts * 1000 / scale;
                 span = Some(span.map_or((ms, ms), |(first, last)| (first.min(ms), last.max(ms))));
@@ -809,4 +815,50 @@ fn a_track_that_counts_more_samples_than_a_table_could_size_is_refused_at_once()
         "{failed:?}"
     );
     assert!(began.elapsed() < core::time::Duration::from_secs(1));
+}
+
+/// Chapters of a minute each, from 0, as a track of text at timescale 1000.
+fn chapters(count: u32, handler: &'static [u8; 4]) -> Writes {
+    Writes {
+        handler,
+        scale: 1000,
+        samples: (0..count)
+            .map(|_| Made {
+                size: 10,
+                duration: 60_000,
+                offset: 0,
+                sync: true,
+            })
+            .collect(),
+        per_chunk: 1,
+        ..sound(0)
+    }
+}
+
+#[test]
+fn a_chapter_shown_when_the_slice_begins_is_written_there_with_what_is_left_of_it() {
+    // Three minutes of pictures, a sync one every second; three chapters; a time code, which is left out.
+    let tracks = [
+        pictures(4_500, 25),
+        chapters(3, b"text"),
+        chapters(1, b"tmcd"),
+    ];
+    let (begins, bytes) = sliced(mp4(&tracks, true), 90_000);
+    assert_eq!(begins, 90_000);
+    let moov = &children(&bytes, 0..bytes.len())[1];
+    let traks = children(&bytes, moov.body.clone())
+        .iter()
+        .filter(|inner| &inner.kind == b"trak")
+        .count();
+    assert_eq!(traks, 2, "the picture and the chapters, not the time code");
+    let (samples, _) = fragments(&bytes, &[1000, 1000, 1000]);
+    let text = of(&samples, 2);
+    // The second chapter began at a minute: it is written at a minute and a half, lasting what is left of it.
+    assert_eq!(
+        (text[0].index, text[0].dts, text[0].duration),
+        (1, 90_000, 30_000)
+    );
+    assert_eq!((text[1].index, text[1].dts), (2, 120_000));
+    assert_eq!(of(&samples, 1)[0].dts, 90_000);
+    assert!(of(&samples, 3).is_empty());
 }
