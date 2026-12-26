@@ -235,6 +235,7 @@ struct Inner {
     command: bool,
     /// The worker's program, in every mode where it is there: devices are proved in it, and in mode `library` a
     /// chain on a device runs in it.
+    #[cfg(feature = "library")]
     worker: Option<PathBuf>,
 }
 
@@ -244,6 +245,7 @@ impl FfmpegConverter {
     pub fn new(config: FfmpegConfig) -> FfmpegConverter {
         let way = Way::of(&config).unwrap_or(Way::Nothing);
         let command = config.command;
+        #[cfg(feature = "library")]
         let worker = worker_of(&config);
         #[cfg(feature = "library")]
         if way == Way::Library {
@@ -263,6 +265,7 @@ impl FfmpegConverter {
             inner: Arc::new(Inner {
                 way,
                 command,
+                #[cfg(feature = "library")]
                 worker,
                 ffmpeg: Ffmpeg::new(&config.ffmpeg),
                 settings: Settings {
