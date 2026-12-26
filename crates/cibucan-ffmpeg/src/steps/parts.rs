@@ -963,6 +963,17 @@ pub(crate) struct Decode {
     /// Asked to give what it holds: its end was sent, and it takes packets again once it gave every picture.
     giving: bool,
     asks: Vec<Ask>,
+    /// Packets kept at most for a decoder in memory.
+    pub(crate) kept_limit: usize,
+    /// A test's device that fails at this packet.
+    #[cfg(test)]
+    pub(crate) fail_at: Option<u64>,
+    /// Packets sent to the decoder.
+    sent: u64,
+    /// Whether every packet since the last place to begin at is kept.
+    kept_whole: bool,
+    /// The next unit given says the packets lost before it.
+    gap_next: bool,
     timing: Timing,
     copying: Timing,
 }
@@ -990,6 +1001,12 @@ impl Decode {
             lost: false,
             giving: false,
             asks: Vec::new(),
+            kept_limit: KEPT,
+            #[cfg(test)]
+            fail_at: None,
+            sent: 0,
+            kept_whole: true,
+            gap_next: false,
             timing: Timing::new("decode"),
             copying: Timing::new("copy"),
         }
@@ -1059,23 +1076,49 @@ impl Decode {
         }
         self.fell_back = Some(why.to_string());
         self.open(false)?;
+        if !self.kept_whole {
+            // Not every packet since the last place to begin at was kept: what comes is dropped until the next,
+            // and the first unit after says the gap.
+            self.kept.clear();
+            self.lost = true;
+            self.gap_next = true;
+            self.asks.push(Ask::new(0, request::KEY_FRAME));
+            return Ok(());
+        }
         let kept: Vec<Unit> = self.kept.drain(..).collect();
         for unit in kept {
             let packet = raw::packet_of(&unit);
-            self.send(&packet)?;
-            self.drain()?;
+            // Every packet goes in: a decoder that is full is emptied first, whatever room the part has.
+            let mut tries = 0;
+            while !self.send(&packet)? {
+                self.drain_to(usize::MAX)?;
+                tries += 1;
+                if tries > 1000 {
+                    return Err(cibucan::error::internal("the decoder took no packet again"));
+                }
+            }
+            self.drain_to(usize::MAX)?;
         }
         Ok(())
     }
 
     fn send(&mut self, packet: &Packet) -> Result<bool, ProviderError> {
+        #[cfg(test)]
+        if self.fail_at == Some(self.sent) && self.fell_back.is_none() {
+            self.fail_at = None;
+            self.fall_back(&ffmpeg::Error::Bug)?;
+            return Ok(false);
+        }
         let sent = match self.decoder.as_mut() {
             Some(Decoder::Picture(decoder)) => self.timing.time(|| decoder.send_packet(packet)),
             Some(Decoder::Sound(decoder)) => self.timing.time(|| decoder.send_packet(packet)),
             None => return Err(cibucan::error::bad_value("the decoder is not open")),
         };
         match sent {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.sent += 1;
+                Ok(true)
+            }
             Err(error) if again(&error) => Ok(false),
             Err(ffmpeg::Error::InvalidData) => Ok(true),
             Err(error) => {
@@ -1086,7 +1129,12 @@ impl Decode {
     }
 
     fn drain(&mut self) -> Result<(), ProviderError> {
-        while self.out.len() < ROOM && !self.finished {
+        self.drain_to(ROOM)
+    }
+
+    /// Takes what the decoder has until `room` units wait.
+    fn drain_to(&mut self, room: usize) -> Result<(), ProviderError> {
+        while self.out.len() < room && !self.finished {
             let received = match self.decoder.as_mut() {
                 Some(Decoder::Picture(decoder)) => self
                     .timing
@@ -1164,8 +1212,11 @@ impl Decode {
                 }
                 raw::sound_unit(frame)
             };
-            let unit = unit
+            let mut unit = unit
                 .ok_or_else(|| cibucan::error::internal("a decoded frame does not fit a unit"))?;
+            if core::mem::take(&mut self.gap_next) {
+                unit.set_flags(unit.flags() | cibucan::unit::flags::GAP);
+            }
             self.out.push_back(unit);
             self.telling.made();
         }
@@ -1230,9 +1281,14 @@ impl Part for Decode {
         if self.device.is_some() && self.fell_back.is_none() {
             if unit.flags() & cibucan::unit::flags::BEGINS != 0 {
                 self.kept.clear();
+                self.kept_whole = true;
             }
-            if self.kept.len() < KEPT {
+            if self.kept.len() < self.kept_limit {
                 self.kept.push_back(unit);
+            } else {
+                // Keeping on would hold the whole stream: a replay from here would have a hole, so none is made.
+                self.kept.clear();
+                self.kept_whole = false;
             }
         }
         self.drain()?;
