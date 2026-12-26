@@ -95,7 +95,10 @@ fn what_is_written_goes_forward_and_what_has_no_time_is_not_written() {
     let written = tracks_of(&bytes);
     assert_eq!(written[0].1.len(), count);
     let orders: Vec<i64> = written[0].1.iter().map(Unit::order).collect();
-    assert!(orders.windows(2).all(|pair| pair[0] < pair[1]), "{orders:?}");
+    assert!(
+        orders.windows(2).all(|pair| pair[0] < pair[1]),
+        "{orders:?}"
+    );
 }
 
 #[test]
@@ -119,7 +122,10 @@ fn an_mp4_on_a_clock_it_does_not_begin_says_its_times_and_drops_what_is_before_z
         let mut bytes = put(&mut writes, 0, units);
         bytes.extend(end(&mut writes, 1));
         let fragments = bytes.windows(4).filter(|four| *four == b"moof").count();
-        assert!((3..=6).contains(&fragments), "{fragments} fragments of half a second");
+        assert!(
+            (3..=6).contains(&fragments),
+            "{fragments} fragments of half a second"
+        );
         let (said, written) = tracks_of(&bytes).remove(0);
         let base = PacketDescription::of(&said).expect("sound").time_base;
         let first = written.iter().map(Unit::start).min().expect("packets");
@@ -171,5 +177,9 @@ fn a_picture_that_did_not_show_what_it_is_ends_a_container_that_says_it_first_in
     let why = writes
         .described(0, &packets.to_map())
         .expect_err("not written");
-    assert!(why.message().contains("did not show what it is"), "{}", why.message());
+    assert!(
+        why.message().contains("did not show what it is"),
+        "{}",
+        why.message()
+    );
 }

@@ -84,14 +84,17 @@ pub struct FfmpegConfig {
     pub devices: Vec<DeviceBound>,
     /// How a conversion the libraries make is run: `worker`, a program of its own started for it; `library`, on
     /// a thread of this process; `command`, never on the libraries. Not said: the worker where its program is
-    /// found, else the command. Anything on a device is the command's in every mode.
+    /// found, else this process. A conversion on a device runs in the worker in both, where there is one.
     pub mode: Option<String>,
     /// The worker's program. Not said, the one installed beside the running program.
     pub worker: Option<String>,
-    /// Whether the `ffmpeg` program may run what the libraries cannot make here (anything on a device, a filter
-    /// they lack). Never taken by itself: off unless the host turns it on, or asks for `mode = "command"`.
+    /// Whether the `ffmpeg` program may run what the libraries cannot make here (a device they do not prove, a
+    /// filter they lack). Never taken by itself: off unless the host turns it on, or asks for `mode = "command"`.
     #[map(default)]
     pub command: bool,
+    /// How long a conversion on a device may neither take the input offered to it nor give anything, in
+    /// milliseconds, before the next device goes on in its place: 30 seconds when not said.
+    pub quiet_ms: Option<u32>,
 }
 
 impl Default for FfmpegConfig {
@@ -108,6 +111,7 @@ impl Default for FfmpegConfig {
             mode: None,
             worker: None,
             command: false,
+            quiet_ms: None,
         }
     }
 }
@@ -201,6 +205,8 @@ enum Choice {
 struct Proven {
     hardware: Hardware,
     encodes: Vec<String>,
+    /// Whether the libraries proved it, and convert on it: else the `ffmpeg` program does.
+    on_the_libraries: bool,
 }
 
 /// What was found of the engine: what it has, the devices that proved themselves and those that failed.
@@ -237,6 +243,10 @@ struct Inner {
     /// chain on a device runs in it.
     #[cfg(feature = "library")]
     worker: Option<PathBuf>,
+    /// The steps on the libraries, which prove the devices.
+    #[cfg(feature = "library")]
+    steps: Arc<steps::Library>,
+    quiet: Option<core::time::Duration>,
 }
 
 impl FfmpegConverter {
@@ -266,7 +276,12 @@ impl FfmpegConverter {
                 way,
                 command,
                 #[cfg(feature = "library")]
+                steps: Arc::new(steps::Library::with_worker(worker.clone())),
+                #[cfg(feature = "library")]
                 worker,
+                quiet: config
+                    .quiet_ms
+                    .map(|ms| core::time::Duration::from_millis(u64::from(ms))),
                 ffmpeg: Ffmpeg::new(&config.ffmpeg),
                 settings: Settings {
                     preset: config.preset,
@@ -485,15 +500,70 @@ impl Inner {
         found
     }
 
-    /// Proves each device with a second of a test picture per codec its build encodes; what fails is remembered
-    /// with why.
-    fn prove(&self, capabilities: &TranscoderCapabilities) -> Vec<Proven> {
+    /// The devices the libraries proved, each the one they open when none is named.
+    #[cfg(feature = "library")]
+    fn proven_on_the_libraries(&self) -> Vec<Proven> {
+        if self.choice == Choice::Off || !matches!(self.way, Way::Worker(_) | Way::Library) {
+            return Vec::new();
+        }
+        let Ok(found) = self.steps.found() else {
+            return Vec::new();
+        };
+        let nodes = ["vaapi", "qsv"].map(str::to_string);
+        let node = render_devices(Path::new("/dev/dri"), &nodes)
+            .first()
+            .map(|node| node.id.clone());
         let mut proven = Vec::new();
-        // A device is proved, and used, by the program alone.
+        for api in APIS {
+            let device = match api {
+                Api::Cuda => Some("0".to_string()),
+                Api::Qsv | Api::Vaapi if node.is_none() => continue,
+                Api::Qsv | Api::Vaapi => node.clone(),
+                _ => None,
+            };
+            let hardware = Hardware { api, device };
+            let chosen = matches!(&self.choice, Choice::Only(only) if *only == hardware);
+            if !chosen && self.choice != Choice::Automatic {
+                continue;
+            }
+            let mut encodes = Vec::new();
+            for codec in PICTURE_CODECS {
+                let Some(encoder) = api.encoder(codec) else {
+                    continue;
+                };
+                if found.encoders.iter().any(|have| have.name == encoder) {
+                    encodes.push(codec.to_string());
+                } else if chosen
+                    && let Some(why) = found.failed.iter().find(|why| why.contains(encoder))
+                {
+                    self.failed(&hardware.id(), &format!("encode {codec}"), why);
+                }
+            }
+            if !encodes.is_empty() {
+                proven.push(Proven {
+                    hardware,
+                    encodes,
+                    on_the_libraries: true,
+                });
+            }
+        }
+        proven
+    }
+
+    /// Proves each device: on the libraries, and where the program is allowed those they did not prove, with a
+    /// second of a test picture per codec its build encodes. What fails is remembered with why.
+    fn prove(&self, capabilities: &TranscoderCapabilities) -> Vec<Proven> {
+        #[cfg(feature = "library")]
+        let mut proven = self.proven_on_the_libraries();
+        #[cfg(not(feature = "library"))]
+        let mut proven: Vec<Proven> = Vec::new();
         if !self.command_allowed() {
             return proven;
         }
         for device in self.candidates(capabilities) {
+            if proven.iter().any(|proven| proven.hardware == device) {
+                continue;
+            }
             let mut encodes = Vec::new();
             for codec in PICTURE_CODECS {
                 let Some(encoder) = device.api.encoder(codec) else {
@@ -515,6 +585,7 @@ impl Inner {
                 proven.push(Proven {
                     hardware: device,
                     encodes,
+                    on_the_libraries: false,
                 });
             }
         }
@@ -714,6 +785,21 @@ impl Inner {
         Ok(candidates)
     }
 
+    /// `conversion`, decoded on its device only where the libraries found that it decodes.
+    #[cfg(feature = "library")]
+    fn decoding_where_it_can(&self, mut conversion: library::Conversion) -> library::Conversion {
+        if let library::Picture::Encoded(encoding) = &mut conversion.picture
+            && let Some(device) = &mut encoding.device
+        {
+            let decodes = |kind: &String| {
+                let found = self.steps.found();
+                found.is_ok_and(|found| found.devices.iter().any(|device| device.kind == *kind))
+            };
+            device.decoder = device.decoder.take().filter(decodes);
+        }
+        conversion
+    }
+
     /// Opens `process` on `on` (a device's id or `software`), beginning on the item's clock at `begins_at` when
     /// a conversion before it failed.
     fn open_on(
@@ -746,10 +832,19 @@ impl Inner {
         let unsupported = |refusal: Refusal| error::unsupported(&refusal.to_string());
         let words = arguments(&process, &settings).map_err(unsupported)?;
         #[cfg(feature = "library")]
-        let on_the_libraries = match (&self.way, &settings.hardware) {
-            (Way::Command, _) | (_, Some(_)) => None,
-            _ => library::Conversion::of(&process, &settings)
-                .filter(library::Conversion::can_be_made),
+        let on_the_libraries = {
+            let proven = settings.hardware.as_ref().is_none_or(|hardware| {
+                let proven = found
+                    .devices
+                    .iter()
+                    .find(|proven| proven.hardware == *hardware);
+                proven.is_some_and(|proven| proven.on_the_libraries)
+            });
+            Some(&process)
+                .filter(|_| proven && self.way != Way::Command)
+                .and_then(|process| library::Conversion::of(process, &settings))
+                .filter(library::Conversion::can_be_made)
+                .map(|conversion| self.decoding_where_it_can(conversion))
         };
         #[cfg(not(feature = "library"))]
         let on_the_libraries = None::<()>;
@@ -787,19 +882,22 @@ impl Inner {
         let held = (running, on_device);
         #[cfg(feature = "library")]
         if let Some(conversion) = on_the_libraries {
-            match &self.way {
-                Way::Worker(program) => {
-                    let mut command = Command::new(program);
-                    // SVT-AV1 says what it is doing on standard error unless told errors only.
-                    command.env("SVT_LOG", "1");
-                    command.args(conversion.words());
-                    return Ok(ProcessSession::spawn(command, info)?
-                        .holding(held)
-                        .into_object());
-                }
-                Way::Library => return in_process(conversion, info, held),
-                _ => {}
-            }
+            // On a device it runs in the worker in every mode where there is one: a device's call that blocks for
+            // good blocks the worker, which is ended, and not this process.
+            let worker = match &self.way {
+                Way::Worker(program) => Some(program),
+                _ => self.worker.as_ref().filter(|_| held.1.is_some()),
+            };
+            let Some(program) = worker else {
+                return in_process(conversion, info, held);
+            };
+            let mut command = Command::new(program);
+            // SVT-AV1 says what it is doing on standard error unless told errors only.
+            command.env("SVT_LOG", "1");
+            command.args(conversion.words());
+            return Ok(ProcessSession::spawn(command, info)?
+                .holding(held)
+                .into_object());
         }
         let mut command = Command::new(self.ffmpeg.program());
         command.args(words);
@@ -932,7 +1030,9 @@ impl ByteConverter for FfmpegConverter {
             .map(|to| to.essence().to_string())
             .unwrap_or_default();
         let inner = Arc::clone(&self.inner);
+        // The processor after a device is FFmpeg's own code: the system's encoder is one of the devices.
         let open = move |on: &str, begins_at: Option<u64>| {
+            let system = system && on != SOFTWARE;
             inner.open_on(&found, process.clone(), on, begins_at, system)
         };
         let told = Arc::clone(&self.inner);
@@ -941,13 +1041,17 @@ impl ByteConverter for FfmpegConverter {
                 told.failed(on, "convert", why);
             }
         };
-        Ok(Fallback::open(
+        let session = Fallback::open(
             candidates,
             &output,
             input_again,
             Box::new(open),
             Box::new(failed),
-        )?
+        )?;
+        Ok(match self.inner.quiet {
+            Some(quiet) => session.quiet_for(quiet),
+            None => session,
+        }
         .into_object())
     }
 
@@ -982,7 +1086,7 @@ impl FfmpegStep {
     fn of(converter: FfmpegConverter) -> FfmpegStep {
         FfmpegStep {
             #[cfg(feature = "library")]
-            steps: Arc::new(steps::Library::with_worker(converter.inner.worker.clone())),
+            steps: Arc::clone(&converter.inner.steps),
             bytes: ByteStep::new(converter),
         }
     }

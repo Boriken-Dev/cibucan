@@ -49,7 +49,10 @@ fn the_tracks_asked_for_by_number_or_every_sound_are_what_a_split_gives() {
             .collect()
     };
     let (picture, sound) = (medium::PICTURE, medium::SOUND);
-    assert_eq!(mediums(of(Some(0), Sounds::Every)), [picture, sound, sound, sound]);
+    assert_eq!(
+        mediums(of(Some(0), Sounds::Every)),
+        [picture, sound, sound, sound]
+    );
     assert_eq!(mediums(of(Some(0), Sounds::Number(2))), [picture, sound]);
     assert_eq!(mediums(of(None, Sounds::Number(0))), [sound]);
     assert_eq!(
@@ -87,14 +90,20 @@ fn a_split_reads_a_reader_of_its_own_as_it_reads_units() {
     let mut counts = [0usize; 2];
     while split.reading() {
         for (output, count) in counts.iter_mut().enumerate() {
-            while super::Part::take(&mut split, output as u32).expect("read").is_some() {
+            while super::Part::take(&mut split, output as u32)
+                .expect("read")
+                .is_some()
+            {
                 *count += 1;
             }
         }
         std::thread::yield_now();
     }
     assert!(split.headed().expect("read"));
-    assert_eq!(counts.to_vec(), units.iter().map(|track| track.2).collect::<Vec<_>>());
+    assert_eq!(
+        counts.to_vec(),
+        units.iter().map(|track| track.2).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -119,7 +128,10 @@ fn a_damaged_broadcast_is_read_on_to_its_end_and_pictures_begin_where_one_can_be
     };
     let sent = given(&whole, reading.clone()).expect("split")[0].2;
     let pictures = given(&damaged, reading.clone()).expect("read on")[0].2;
-    assert!(pictures + 8 >= sent && pictures > 30, "{pictures} of {sent}");
+    assert!(
+        pictures + 8 >= sent && pictures > 30,
+        "{pictures} of {sent}"
+    );
     // Joined after its first key frame, what comes before the next begins no clock and is not given.
     let longer = sample::make(
         library(),
@@ -134,5 +146,9 @@ fn a_damaged_broadcast_is_read_on_to_its_end_and_pictures_begin_where_one_can_be
     let (described, times) = &tracks[0];
     assert_eq!(described.medium, medium::PICTURE);
     assert_eq!(times.iter().min(), Some(&0));
-    assert!((45..=52).contains(&times.len()), "{} pictures from the second key frame", times.len());
+    assert!(
+        (45..=52).contains(&times.len()),
+        "{} pictures from the second key frame",
+        times.len()
+    );
 }

@@ -32,7 +32,15 @@ fn a_picture_is_lowered_by_at_most_and_made_by_exactly() {
         "fps=12000/1000"
     );
     assert_eq!(
-        picture_graph(&exactly("frame_rate", 60_000), 640, 360, rate, None, 0, None),
+        picture_graph(
+            &exactly("frame_rate", 60_000),
+            640,
+            360,
+            rate,
+            None,
+            0,
+            None
+        ),
         "fps=60000/1000"
     );
     // A source that does not say its rate is left as it is under at most.
@@ -46,14 +54,16 @@ fn a_picture_is_lowered_by_at_most_and_made_by_exactly() {
         "null"
     );
     assert!(
-        picture_graph(&most("width", 320), 640, 360, rate, None, 0, None).starts_with("scale=320:360")
+        picture_graph(&most("width", 320), 640, 360, rate, None, 0, None)
+            .starts_with("scale=320:360")
     );
     assert_eq!(
         picture_graph(&most("height", 720), 640, 360, rate, None, 0, None),
         "null"
     );
     assert!(
-        picture_graph(&most("height", 180), 640, 360, rate, None, 0, None).starts_with("scale=640:180")
+        picture_graph(&most("height", 180), 640, 360, rate, None, 0, None)
+            .starts_with("scale=640:180")
     );
     assert_eq!(
         picture_graph(&exactly("width", 1280), 640, 360, rate, None, 0, None),
@@ -148,13 +158,15 @@ fn a_filter_under_a_limit_of_at_most_gives_its_source_as_it_is() {
 #[test]
 fn a_pictures_sides_are_made_whole_multiples_where_an_encoder_takes_no_other() {
     let most = |high: u64| [Limit::at_most("height", high)];
-    let graph = |holds: &[Limit], width, height, of| {
-        picture_graph(holds, width, height, None, None, 0, of)
-    };
+    let graph =
+        |holds: &[Limit], width, height, of| picture_graph(holds, width, height, None, None, 0, of);
     assert_eq!(graph(&[], 853, 480, None), "null");
     assert_eq!(graph(&[], 853, 480, Some(2)), "crop=w=852:h=480");
     assert_eq!(graph(&[], 1920, 1080, Some(2)), "null");
     assert_eq!(graph(&[], 1920, 1080, Some(16)), "crop=w=1920:h=1072");
-    assert_eq!(graph(&most(720), 1920, 1080, Some(16)), "scale=w=1280:h=720");
+    assert_eq!(
+        graph(&most(720), 1920, 1080, Some(16)),
+        "scale=w=1280:h=720"
+    );
     assert_eq!(graph(&most(480), 1920, 1080, Some(16)), "scale=w=848:h=480");
 }

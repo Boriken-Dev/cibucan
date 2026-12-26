@@ -92,9 +92,13 @@ pub fn capabilities() -> Result<TranscoderCapabilities, String> {
         let name = own_encoder(codec).or_else(|| audio_encoder(codec))?;
         listed(media, codec, Some(name).filter(|name| encodes(name)))
     });
-    let decoders = codecs
-        .iter()
-        .filter_map(|(media, codec)| listed(media, codec, Some(*codec).filter(|name| steps::has_decoder(name))));
+    let decoders = codecs.iter().filter_map(|(media, codec)| {
+        listed(
+            media,
+            codec,
+            Some(*codec).filter(|name| steps::has_decoder(name)),
+        )
+    });
     let (version, license) = steps::build();
     Ok(TranscoderCapabilities {
         engine: format!(
@@ -171,6 +175,21 @@ pub struct Encoding {
     /// Whether the system's own encoder and decoder are tried before
     /// FFmpeg's.
     pub system: bool,
+    /// The device it is encoded on, and no other encoder tried; `None`
+    /// for the processor.
+    pub device: Option<OnDevice>,
+}
+
+/// A device a picture is encoded on, by the libraries' names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnDevice {
+    /// Its encoder: `h264_mf`, `hevc_nvenc`.
+    pub encoder: String,
+    /// The kind of device the picture is decoded on, one of
+    /// [`steps::DEVICES`], where it decodes too: else it is in memory.
+    pub decoder: Option<String>,
+    /// Which one of its kind: a render node, an index.
+    pub which: Option<String>,
 }
 
 /// What is done about the picture.
@@ -241,8 +260,7 @@ pub struct Tracks {
 
 impl Conversion {
     /// The conversion that performs `spec`, when it is one the libraries
-    /// make here. What they do not is the command's: anything on a
-    /// graphics device.
+    /// make here. What they do not is the command's.
     pub fn of(spec: &ProcessSpec, settings: &Settings) -> Option<Conversion> {
         let to = output_container(spec);
         if !CONTAINERS.contains(&to.as_str()) {
@@ -260,9 +278,15 @@ impl Conversion {
         };
         let keep_clock = spec.keep_clock == Some(true);
         let encoding = |codec: String, keyframes: Keyframes| {
-            // On the processor, with an encoder there is a name for.
-            let on_processor = chosen_video_encoder(spec, &codec, settings)?.1;
-            (!on_processor).then(|| Encoding {
+            // With an encoder there is a name for.
+            let (encoder, on_device) = chosen_video_encoder(spec, &codec, settings)?;
+            let device = settings.hardware.as_ref().filter(|_| on_device);
+            Some(Encoding {
+                device: device.map(|device| OnDevice {
+                    encoder: encoder.to_string(),
+                    decoder: Some(device.api.hwaccel().to_string()),
+                    which: device.device.clone(),
+                }),
                 codec,
                 deinterlace: spec.deinterlace,
                 max_width: spec.max_width,
@@ -335,8 +359,12 @@ impl Conversion {
     }
 
     /// The encoders the conversion needs, by FFmpeg's names.
-    pub fn encoders(&self) -> Vec<&'static str> {
+    pub fn encoders(&self) -> Vec<&str> {
         let picture = match &self.picture {
+            Picture::Encoded(Encoding {
+                device: Some(device),
+                ..
+            }) => Some(device.encoder.as_str()),
             Picture::Encoded(encoding) | Picture::Blank(encoding) => own_encoder(&encoding.codec),
             _ => None,
         };
@@ -352,6 +380,10 @@ impl Conversion {
     /// where the system's are tried, one of those.
     pub fn can_be_made(&self) -> bool {
         let picture = match &self.picture {
+            Picture::Encoded(Encoding {
+                device: Some(device),
+                ..
+            }) => encodes(&device.encoder),
             Picture::Encoded(encoding) | Picture::Blank(encoding) => {
                 let own = own_encoder(&encoding.codec).into_iter();
                 let systems = system_encoders(&encoding.codec).iter().copied();
@@ -412,6 +444,11 @@ impl Conversion {
                 encoding.deinterlace.then(|| "yes".to_string()),
             );
             say("codecs", encoding.system.then(|| "system".to_string()));
+            if let Some(device) = &encoding.device {
+                say("device", Some(device.encoder.clone()));
+                say("decoder", device.decoder.clone());
+                say("which", device.which.clone());
+            }
         }
         say(
             "sound",
@@ -463,6 +500,12 @@ impl Conversion {
             preset: Settings::default().preset,
             keyframes: Keyframes::Counted,
             system: false,
+            device: None,
+        };
+        let mut device = OnDevice {
+            encoder: String::new(),
+            decoder: None,
+            which: None,
         };
         // What the picture is to be: nothing, a copy, or encoded, made
         // or not.
@@ -514,6 +557,12 @@ impl Conversion {
                 "deinterlace" => encoding.deinterlace = true,
                 "codecs" if value == "system" => encoding.system = true,
                 "codecs" => return Err(format!("`{word}` names no codecs there are")),
+                "device" => device.encoder = value.to_string(),
+                "decoder" if steps::DEVICES.contains(&value) => {
+                    device.decoder = Some(value.to_string());
+                }
+                "decoder" => return Err(format!("`{word}` names no kind of device")),
+                "which" => device.which = Some(value.to_string()),
                 "sound" if value == "copy" => conversion.sound = Sound::AsItIs,
                 "sound" => {
                     let (value, channels) = match value.splitn(3, ':').nth(2) {
@@ -551,6 +600,19 @@ impl Conversion {
                 }
                 _ => return Err(format!("`{word}` is not something a conversion has")),
             }
+        }
+        if !device.encoder.is_empty() {
+            let known = |api: crate::hardware::Api| api.encoder(&encoding.codec);
+            if !crate::hardware::APIS
+                .into_iter()
+                .any(|api| known(api) == Some(device.encoder.as_str()))
+            {
+                return Err(format!(
+                    "`device={}` is no device's encoder of `{}`",
+                    device.encoder, encoding.codec
+                ));
+            }
+            encoding.device = Some(device);
         }
         match shown {
             (true, false) => conversion.picture = Picture::Encoded(encoding),
@@ -639,6 +701,7 @@ mod tests {
             preset: settings.preset,
             keyframes: Keyframes::Counted,
             system: true,
+            device: None,
         }
     }
 
@@ -852,11 +915,19 @@ mod tests {
         let at = |what: &[u8]| boxed.windows(what.len()).position(|bytes| bytes == what);
         let said = at(b"esds").expect("described once, up front");
         assert!(said < at(b"mdat").expect("sound"));
-        assert!(boxed[said..said + 60].windows(2).any(|two| two == [0x11, 0x90]));
+        assert!(
+            boxed[said..said + 60]
+                .windows(2)
+                .any(|two| two == [0x11, 0x90])
+        );
         let read = sample::probe(&boxed).expect("an MP4");
         assert_eq!(read.len(), 1);
         assert_eq!((read[0].codec.as_str(), read[0].channels), ("aac", 2));
-        assert!((90..=96).contains(&read[0].count), "{} frames of 94", read[0].count);
+        assert!(
+            (90..=96).contains(&read[0].count),
+            "{} frames of 94",
+            read[0].count
+        );
     }
 
     #[test]
@@ -888,14 +959,39 @@ mod tests {
             &settings,
             "what is not one stream",
         );
+    }
+
+    #[test]
+    fn a_conversion_on_a_device_is_made_here_with_its_encoder_and_its_decoder() {
         let on_a_device = Settings {
             hardware: Some(Hardware {
-                api: crate::hardware::Api::Vaapi,
+                api: crate::hardware::Api::Qsv,
                 device: Some("/dev/dri/renderD128".to_string()),
             }),
             ..Settings::default()
         };
-        not_made(mobile(), &on_a_device, "a graphics device");
+        let made = Conversion::of(&mobile(), &on_a_device).expect("made here");
+        assert_eq!(made.encoders(), ["h264_qsv", "aac"]);
+        let words = made.words();
+        for word in [
+            "device=h264_qsv",
+            "decoder=qsv",
+            "which=/dev/dri/renderD128",
+        ] {
+            assert!(words.contains(&word.to_string()), "{words:?}");
+        }
+        assert_eq!(Conversion::from_words(words), Ok(made));
+        let refused = |words: [&str; 3]| {
+            Conversion::from_words(words.map(String::from)).expect_err("not a conversion")
+        };
+        assert_eq!(
+            refused(["to=mpegts", "picture=h264", "device=hevc_mf"]),
+            "`device=hevc_mf` is no device's encoder of `h264`"
+        );
+        assert_eq!(
+            refused(["to=mpegts", "picture=h264", "decoder=toaster"]),
+            "`decoder=toaster` names no kind of device"
+        );
     }
 
     #[test]

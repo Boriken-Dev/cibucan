@@ -1435,7 +1435,9 @@ impl Decode {
     fn lasts(&self, picture: bool) -> i64 {
         let lasts = if picture {
             let rate = self.packets.as_ref().and_then(|packets| packets.frame_rate);
-            let rate = rate.and_then(|rate| i32::try_from(rate).ok()).filter(|rate| *rate > 0);
+            let rate = rate
+                .and_then(|rate| i32::try_from(rate).ok())
+                .filter(|rate| *rate > 0);
             1i64.rescale(Rational(1000, rate.unwrap_or(30_000)), self.time_base)
         } else {
             let rate = i32::try_from(self.sound.rate()).unwrap_or(48_000).max(1);
@@ -3898,7 +3900,10 @@ impl Part for Blank {
         }
         let at = unit.start().rescale(self.base, BLANK_BASE);
         let gap = BLANK_GAP * i64::from(BLANK_BASE.denominator());
-        if self.next.is_none_or(|next| at - next > gap || next - at > gap) {
+        if self
+            .next
+            .is_none_or(|next| at - next > gap || next - at > gap)
+        {
             self.next = Some(at);
         }
         self.up_to = at;
@@ -4242,10 +4247,8 @@ impl Join {
         let mut options = Dictionary::new();
         let inputs = || self.inputs.iter().flatten();
         let picture = inputs().any(|input| input.medium == medium::PICTURE);
-        let told_by_frames =
-            inputs().any(|input| matches!(input.codec.as_str(), "ac3" | "eac3"));
-        for (name, value) in
-            muxer_options(&self.container, &self.writing, picture, told_by_frames)
+        let told_by_frames = inputs().any(|input| matches!(input.codec.as_str(), "ac3" | "eac3"));
+        for (name, value) in muxer_options(&self.container, &self.writing, picture, told_by_frames)
         {
             options.set(name, &value);
         }
@@ -4511,7 +4514,10 @@ mod tests {
         // What is not a frame, a frame of nothing, and channels that only a longer description gives.
         assert_eq!(unframed(&[0x47, 0x40, 0x00, 0x10, 0, 0, 0, 0]), None);
         assert_eq!(unframed(&frame[..7]), None);
-        assert_eq!(unframed(&[0xff, 0xf1, 0x4c, 0x00, 0x01, 0x7f, 0xfc, 0x21]), None);
+        assert_eq!(
+            unframed(&[0xff, 0xf1, 0x4c, 0x00, 0x01, 0x7f, 0xfc, 0x21]),
+            None
+        );
     }
 
     /// The options of an MP4 of a picture an encoder made, with `change` made to how it is written.

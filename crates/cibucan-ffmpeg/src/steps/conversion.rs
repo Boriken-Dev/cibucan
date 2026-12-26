@@ -18,13 +18,15 @@ use cibucan_media::forms::{PacketDescription, layout};
 use super::Pipeline;
 use super::colour::Colour;
 use super::parts::{
-    Asked, Blank, Decode, Encode, Filter, Join, Part, Reading, Sounds, Split, Tracks, Wake, Writing,
+    Asked, Blank, Decode, Download, Encode, Filter, Join, Part, Reading, Sounds, Split, Tracks,
+    Wake, Writing,
 };
 use super::rules::Clock;
 use super::{picture_property, sound_property};
 use crate::arguments::{Keyframes, audio_encoder, system_decoders, system_encoders};
 use crate::library::{Conversion, Encoding, Picture, Sound, own_encoder};
 use crate::media::container;
+use crate::raw;
 
 /// How long an input is looked at to know its tracks, in microseconds: what is waited before the first byte out. A
 /// picture handed on into a container that describes it first is looked at until it has shown what it is, which it
@@ -163,21 +165,26 @@ fn asked_of_picture(
     }
 }
 
-/// The encoders tried for `encoding`, FFmpeg's own last.
-fn encoders_of(encoding: &Encoding) -> Vec<&'static str> {
+/// The encoders tried for `encoding`, FFmpeg's own last; on a device, its alone.
+fn encoders_of(encoding: &Encoding) -> Vec<&str> {
+    if let Some(device) = &encoding.device {
+        return alloc::vec![device.encoder.as_str()];
+    }
     let systems = system_encoders(&encoding.codec).iter().copied();
     let own = own_encoder(&encoding.codec);
-    systems
-        .filter(|_| encoding.system)
-        .chain(own)
-        .collect()
+    systems.filter(|_| encoding.system).chain(own).collect()
 }
 
-/// What the picture of `encoding` is held to: upright, in the layout every player of it decodes.
+/// What the picture of `encoding` is held to: upright, eight bits and 4:2:0, which every player of it decodes, laid
+/// out as its encoder takes it.
 fn holds_of(encoding: &Encoding) -> Vec<Limit> {
+    let laid_out = match encoding.device {
+        Some(_) => layout::NV12,
+        None => layout::YUV420P,
+    };
     let mut holds = alloc::vec![
         Limit::exactly(picture_property::ROTATION, 0u64),
-        Limit::exactly(picture_property::LAYOUT, layout::YUV420P),
+        Limit::exactly(picture_property::LAYOUT, laid_out),
     ];
     if encoding.deinterlace {
         holds.push(Limit::exactly(picture_property::INTERLACED, false));
@@ -233,11 +240,21 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                 let systems = system_decoders(&track.codec);
                 let systems = if encoding.system { systems } else { &[] };
                 let names = encoders_of(encoding);
-                let decoded = parts.after(
-                    (split, output),
-                    "decode",
-                    Decode::trying_system(systems).over_damage(),
-                );
+                let from = (split, output);
+                let device = encoding.device.as_ref();
+                let decoded = match device.and_then(|on| Some((on.decoder.as_ref()?, &on.which))) {
+                    Some((kind, which)) => {
+                        let device = raw::Device::open(kind, which.as_deref())?;
+                        let decode = Decode::new(Some((Arc::new(device), kind.clone())));
+                        let surfaces =
+                            parts.after(from, "decode on a device", decode.over_damage());
+                        parts.after(surfaces, "download", Download::new())
+                    }
+                    None => {
+                        let decode = Decode::trying_system(systems).over_damage();
+                        parts.after(from, "decode", decode)
+                    }
+                };
                 let filter = Filter::new(true, holds_of(encoding), Colour::default())
                     .in_multiples(multiples_for(&names));
                 let filtered = parts.after(decoded, "filter.picture", filter);
@@ -266,8 +283,7 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                 channels,
             } => {
                 let name = audio_encoder(codec).ok_or("there is no encoder for the sound")?;
-                let mut from =
-                    parts.after(from, "decode.sound", Decode::new(None).over_damage());
+                let mut from = parts.after(from, "decode.sound", Decode::new(None).over_damage());
                 if let Some(most) = channels {
                     let holds =
                         alloc::vec![Limit::at_most(sound_property::CHANNELS, u64::from(*most))];
@@ -326,7 +342,8 @@ pub(crate) fn run(
         let bell = Arc::clone(&bell);
         Arc::new(move || bell.ring())
     };
-    let split = Split::over(Box::new(input), Arc::clone(&wake), reading(conversion)).map_err(said)?;
+    let split =
+        Split::over(Box::new(input), Arc::clone(&wake), reading(conversion)).map_err(said)?;
     loop {
         let seen = bell.count();
         if split.headed().map_err(said)? {

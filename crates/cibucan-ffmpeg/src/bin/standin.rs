@@ -8,7 +8,9 @@
 //! In place of the engine's worker: given `prove` words it answers `yes`, except for a candidate named in the list
 //! `silent`, for which it never answers; given `steps` words it reads its input and never writes, as a worker whose
 //! device stopped answering, or with `steps=finishes` copies it, says it finished as the worker does, and never
-//! exits, as a worker whose driver hangs while the process ends. Each run's arguments are added to `standin.log` beside it, one run a line,
+//! exits, as a worker whose driver hangs while the process ends; given a conversion's words that name a device it
+//! does as `device` says: `silent`, it reads its input and never writes, or `fails`, it says so and ends. Any other
+//! conversion it copies. Each run's arguments are added to `standin.log` beside it, one run a line,
 //! split by tabs.
 
 #![forbid(unsafe_code)]
@@ -109,6 +111,23 @@ fn main() -> ExitCode {
             }
             loop {
                 std::thread::park();
+            }
+        }
+        Some(first) if first.starts_with("to=") => {
+            if args.iter().any(|arg| arg.starts_with("device=")) {
+                match config.get("device").map(String::as_str) {
+                    Some("silent") => {
+                        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                        loop {
+                            std::thread::park();
+                        }
+                    }
+                    Some("fails") => {
+                        eprintln!("the device is gone");
+                        return ExitCode::FAILURE;
+                    }
+                    _ => {}
+                }
             }
         }
         _ => {}

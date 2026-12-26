@@ -59,7 +59,9 @@ fn a_track_nothing_of_which_can_be_decoded_fails_in_words() {
 #[test]
 fn a_frame_that_does_not_say_its_time_comes_right_after_the_last() {
     let (described, mut packets) = broadcast(usize::MAX);
-    let base = PacketDescription::of(&described).expect("packets").time_base;
+    let base = PacketDescription::of(&described)
+        .expect("packets")
+        .time_base;
     for packet in packets.iter_mut().skip(5) {
         packet.set_place(i64::MIN, 0);
         packet.set_order(i64::MIN);
@@ -67,6 +69,15 @@ fn a_frame_that_does_not_say_its_time_comes_right_after_the_last() {
     let mut decode = Decode::new(None);
     let (pictures, _) = run_part(&mut decode, &described, packets).expect("decoded");
     let apart = i64::from(base.den) / i64::from(base.num) / 25;
-    let last: Vec<i64> = pictures.iter().rev().take(20).rev().map(Unit::start).collect();
-    assert!(last.windows(2).all(|pair| pair[1] - pair[0] == apart), "{last:?}");
+    let last: Vec<i64> = pictures
+        .iter()
+        .rev()
+        .take(20)
+        .rev()
+        .map(Unit::start)
+        .collect();
+    assert!(
+        last.windows(2).all(|pair| pair[1] - pair[0] == apart),
+        "{last:?}"
+    );
 }

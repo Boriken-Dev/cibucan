@@ -1310,8 +1310,8 @@ fn a_picture_a_little_late_or_given_twice_is_left_out() {
             .into_iter()
             .filter_map(|at| super::test_picture(64, 48, at))
             .collect();
-        let (packets, _) = super::run_part(&mut encode, &super::test_description(64, 48), units)
-            .expect("encoded");
+        let (packets, _) =
+            super::run_part(&mut encode, &super::test_description(64, 48), units).expect("encoded");
         let starts: Vec<i64> = packets.iter().map(Unit::start).collect();
         assert_eq!(starts, [100, 101, 102]);
     });

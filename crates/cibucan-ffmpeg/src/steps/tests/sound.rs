@@ -243,8 +243,7 @@ fn an_encoder_codes_sound_at_a_rate_it_takes_in_the_time_of_its_input() {
                 ..Asked::default()
             },
         );
-        let (packets, described) =
-            run_part(&mut encode, &said.to_map(), units).expect("encoded");
+        let (packets, described) = run_part(&mut encode, &said.to_map(), units).expect("encoded");
         let described = PacketDescription::of(&described.expect("described")).expect("packets");
         assert_eq!(described.sample_rate, Some(rate), "{name}");
         assert_eq!(described.language.as_deref(), Some("spa"));

@@ -49,14 +49,27 @@ fn sound_alone_is_given_black_pictures_in_its_time_and_goes_through_as_it_came()
     let mut blank = Blank::new();
     blank.described(0, &described).expect("sound");
     assert_eq!(blank.describe(1).as_ref(), Some(&described));
-    let said = blank.describe(0).and_then(|map| PictureDescription::of(&map)).expect("pictures");
-    assert_eq!((said.width, said.height, said.frame_rate), (1280, 720, Some(5000)));
+    let said = blank
+        .describe(0)
+        .and_then(|map| PictureDescription::of(&map))
+        .expect("pictures");
+    assert_eq!(
+        (said.width, said.height, said.frame_rate),
+        (1280, 720, Some(5000))
+    );
     let (pictures, sound) = pictures_for(&mut blank, packets);
     assert_eq!(sound, count);
     assert_eq!(pictures[0], first);
-    let gap = pictures.iter().position(|at| *at > 1_000_000).expect("the later ones");
+    let gap = pictures
+        .iter()
+        .position(|at| *at > 1_000_000)
+        .expect("the later ones");
     assert!((7..=9).contains(&gap), "{pictures:?}");
-    assert!(pictures[..gap].windows(2).all(|pair| pair[1] - pair[0] == 200));
+    assert!(
+        pictures[..gap]
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == 200)
+    );
     assert!(pictures.len() - gap <= 4, "{pictures:?}");
     blank.end(0).expect("ended");
     assert!(blank.ended(0) && blank.ended(1));
