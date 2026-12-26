@@ -100,6 +100,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-kit`: a transport stream's table packet whose adaptation field leaves no payload ended the tracker with a
+  panic, and an MP4 box's long length cut in two made it give up on the stream.
+- `cibucan-kit`, `cibucan-ffmpeg`: a line on standard error that is not UTF-8 ended the reading of what a process
+  says; it is read to its end, 64 KiB of a line kept (`each_line`).
+- `cibucan-kit`: an MP4 slice reads samples that lie side by side in one read.
 - `cibucan-ffmpeg`: a session told where its output begins places the input's first frame there, not the first a
   decoder gave, and an encoder's priming packet no longer moves a transport stream's times by 21 ms.
 - `cibucan-ffmpeg`: sound of more than four channels kept a container's clock in its description and counted samples
