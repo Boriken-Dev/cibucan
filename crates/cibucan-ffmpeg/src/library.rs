@@ -38,26 +38,7 @@ use crate::arguments::{
     output_video_codec, pictureless, scaled, system_decoders, system_encoders, video_encoder,
 };
 use crate::raw;
-
-/// How far apart keyframes are put, in nanoseconds: the two seconds
-/// every conversion of a stream agrees on.
-const GRID_NS: i64 = 2_000_000_000;
-/// How far the first picture's own time may be from when a conversion
-/// was told it begins and still be on the same clock, in nanoseconds:
-/// the first picture encoded has been seen to come as much as a second
-/// after the one the input began with.
-const NEAR_NS: i64 = 5_000_000_000;
-
-/// A picture this close before one of the clock's two seconds is taken
-/// for the first of it: pictures are not exactly on a clock.
-const EARLY_NS: i64 = 5_000_000;
-
-/// How far the input's clock may go back, or forward, between one frame
-/// and the next of the same stream before it is taken to have jumped, in
-/// seconds. Less than that back is frames out of order, and less than
-/// that forward is frames lost.
-const JUMP_BACK_SECONDS: i64 = 1;
-const JUMP_AHEAD_SECONDS: i64 = 10;
+use crate::steps::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, rate_of};
 
 /// How many frames may wait for the output to be begun, which it is when
 /// what every stream of it is has been seen. A stream that has not shown
@@ -82,9 +63,6 @@ pub const PACKED_WORKER: &str = "libcibucan_ffmpeg_worker.so";
 /// The picture's place among the streams of the output. The sounds have
 /// the places after it.
 const PICTURE: usize = 0;
-
-/// A stream's clock counted in nanoseconds.
-const NANOSECONDS: Rational = Rational(1, 1_000_000_000);
 
 /// The clock a stream of MPEG times is counted in, which is the one
 /// times are kept in where the input has no picture to give its own.
@@ -808,10 +786,12 @@ impl Conversion {
             }
         }
         let written = Mutex::new(output);
-        let mut timeline = match self.tracks.began_ms {
-            Some(began_ms) if self.keep_clock => Timeline::begun(began_ms, base, 1 + sounds.len()),
-            _ => Timeline::new(self.keep_clock, base, 1 + sounds.len()),
+        let clock = match (self.keep_clock, self.tracks.began_ms) {
+            (true, Some(began_ms)) => Clock::Began(began_ms),
+            (true, None) => Clock::Kept,
+            (false, _) => Clock::Counted,
         };
+        let mut timeline = Timeline::new(clock, base, 1 + sounds.len());
 
         let (to_filter, from_decoder) = sync_channel(HANDED_ON);
         let (to_encoder, from_filter) = sync_channel::<Ready>(HANDED_ON);
@@ -940,130 +920,6 @@ where
 /// What a library call that failed is said as.
 fn said<'a>(what: &'a str) -> impl Fn(Error) -> String + 'a {
     move |why| format!("{what}: {why}")
-}
-
-/// Where the output's clock is against the input's.
-///
-/// An output that keeps the input's clock has its times as they are.
-/// One that does not counts from its first frame, and goes on counting
-/// across a jump of the input's clock as if there had been none.
-struct Timeline {
-    kept: bool,
-    /// The time base the difference is kept in: the picture's.
-    base: Rational,
-    /// What is added to a time of the input, once there has been one.
-    shift: Option<i64>,
-    /// Where the first frame is put, in ticks of `base`: zero, or where
-    /// on the item's clock the input began.
-    starts: i64,
-    /// The last time each stream of the output was given.
-    last: Vec<Option<i64>>,
-}
-
-impl Timeline {
-    fn new(kept: bool, base: Rational, streams: usize) -> Timeline {
-        Timeline {
-            kept,
-            base,
-            shift: None,
-            starts: 0,
-            last: vec![None; streams],
-        }
-    }
-
-    /// One that puts the input's first frame at `began_ms` on the item's
-    /// clock, whatever the input's own times are, and counts on from it.
-    fn begun(began_ms: u64, base: Rational, streams: usize) -> Timeline {
-        let began = i64::try_from(began_ms).unwrap_or(i64::MAX);
-        Timeline {
-            starts: began.rescale(Rational(1, 1000), base),
-            ..Timeline::new(false, base, streams)
-        }
-    }
-
-    /// Where on the output's clock something of `stream` is that is at
-    /// `at` on the input's, both in ticks of `base`.
-    fn place(&mut self, stream: usize, at: i64, base: Rational) -> Result<i64, String> {
-        let ticks = |seconds: i64| seconds.rescale(Rational(1, 1), self.base);
-        let at = at.rescale(base, self.base);
-        let last = self.last[stream];
-        let jumped = last.is_some_and(|last| {
-            let from = at + self.shift.unwrap_or(0);
-            from < last - ticks(JUMP_BACK_SECONDS) || from > last + ticks(JUMP_AHEAD_SECONDS)
-        });
-        let placed = match (self.kept, jumped, last) {
-            // A clock that is kept is the input's, and going forward is
-            // what a clock does.
-            (true, true, Some(last)) if at < last => {
-                return Err("the input's clock went back, and the output keeps it".to_string());
-            }
-            (true, _, _) => at,
-            (false, true, Some(last)) => {
-                // It goes on a frame after where it was.
-                let on = last + 1i64.rescale(Rational(1, 30), self.base).max(1);
-                self.shift = Some(on - at);
-                on
-            }
-            (false, _, _) => at + *self.shift.get_or_insert(self.starts - at),
-        };
-        self.last[stream] = Some(placed);
-        Ok(placed.rescale(self.base, base))
-    }
-}
-
-/// Which pictures are marked as keyframes.
-struct Marks {
-    keyframes: Keyframes,
-    /// The time of the first picture, once it has come.
-    first: Option<i64>,
-    /// How many were marked by counting, or the stretch of the clock
-    /// the last picture was in.
-    counted: i64,
-    stretch: Option<i64>,
-}
-
-impl Marks {
-    fn new(keyframes: Keyframes) -> Marks {
-        Marks {
-            keyframes,
-            first: None,
-            counted: 0,
-            stretch: None,
-        }
-    }
-
-    /// Takes a picture at `at_ns`, which the input has as a keyframe or
-    /// not. Answers whether it is to be one.
-    fn marks(&mut self, at_ns: i64, of_the_source: bool) -> bool {
-        let since = at_ns - *self.first.get_or_insert(at_ns);
-        match self.keyframes {
-            // One that was to be found out and was not is the input's.
-            Keyframes::Source | Keyframes::Found { .. } => of_the_source,
-            Keyframes::Counted => {
-                let due = since >= self.counted * GRID_NS;
-                self.counted += i64::from(due);
-                due
-            }
-            Keyframes::Clock { began_ms } => {
-                // The pictures' own times are the input's clock where
-                // the first of them is about when the conversion was
-                // told it begins, and then each is where it says: the
-                // first to be encoded need not be the one the input
-                // began with. Times that are some other clock's are
-                // counted on from the time that was told.
-                let began_ns = began_ms as i64 * 1_000_000;
-                let first = at_ns - since;
-                let on_the_clock = match (first - began_ns).abs() < NEAR_NS {
-                    true => at_ns,
-                    false => began_ns + since,
-                };
-                let stretch = (on_the_clock + EARLY_NS) / GRID_NS;
-                let begins = self.stretch.is_some_and(|last| stretch > last);
-                self.stretch = Some(stretch);
-                begins
-            }
-        }
-    }
 }
 
 /// One stream of the output.
@@ -1715,7 +1571,14 @@ fn opened(
     // system's take a bitrate, and with none are given 200 kbit/s
     // whatever the picture: they are given one for its size.
     let systems = system_encoders(&encoding.codec).contains(&name);
-    let unasked = systems.then(|| bitrate_for(&encoding.codec, like));
+    let unasked = systems.then(|| {
+        bitrate_for(
+            &encoding.codec,
+            like.width,
+            like.height,
+            f64::from(like.rate),
+        )
+    });
     if let Some(video) = encoding.kbps.or(unasked) {
         options.set("b", &format!("{video}k"));
         options.set("maxrate", &format!("{video}k"));
@@ -1899,22 +1762,6 @@ impl EncodedPicture {
     }
 }
 
-/// The bitrate, in kbit/s, a picture like `like` is given when none is
-/// asked for: three bits a second for each pixel of H.264 at thirty
-/// pictures a second (2.8 Mbit/s at 720p, 6.2 at 1080p), more for more
-/// pictures by the root of how many more, and less for the codecs that
-/// need less.
-fn bitrate_for(codec: &str, like: &Like) -> u32 {
-    let pixels = f64::from(like.width) * f64::from(like.height);
-    let faster = (f64::from(like.rate) / 30.0).max(0.25).sqrt();
-    let needs = match codec {
-        video::HEVC => 0.6,
-        video::AV1 => 0.5,
-        _ => 1.0,
-    };
-    ((pixels * 3.0 * faster * needs / 1000.0).round() as u32).max(300)
-}
-
 /// How many seconds a system's encoder may go before it begins a
 /// picture a decoder can begin at without being told to: well past
 /// where it is told to.
@@ -1923,53 +1770,6 @@ const UNASKED: f64 = 10.0;
 /// How long an encoder may say it has no room for a picture before
 /// that is the conversion's end.
 const FULL_FOR: core::time::Duration = core::time::Duration::from_secs(5);
-
-/// How many of an input's first pictures say how often they come.
-const TOLD_BY: usize = 3;
-
-/// The rates pictures are broadcast and filmed at.
-const USUAL: [Rational; 8] = [
-    Rational(24_000, 1001),
-    Rational(24, 1),
-    Rational(25, 1),
-    Rational(30_000, 1001),
-    Rational(30, 1),
-    Rational(50, 1),
-    Rational(60_000, 1001),
-    Rational(60, 1),
-];
-
-/// How many pictures a second an input has, by the times of its first
-/// ones in nanoseconds. What it states is kept while they come about
-/// that often. An input read from its middle may state how many fields
-/// there are, or how its clock ticks, and an encoder told that many
-/// pictures gives each the bits of a part of one. Then it is the usual
-/// rate nearest how far apart they are, or just that.
-fn rate_of(stated: Rational, times: &[i64]) -> Rational {
-    let apart = times
-        .windows(2)
-        .map(|pair| pair[1] - pair[0])
-        .filter(|apart| *apart > 0)
-        .min();
-    let Some(apart) = apart else {
-        return stated;
-    };
-    let come = 1e9 / apart as f64;
-    let said = f64::from(stated);
-    if said > 0.0 && come / said < 1.5 && said / come < 1.5 {
-        return stated;
-    }
-    let off = |usual: &Rational| (f64::from(*usual) / come - 1.0).abs();
-    USUAL
-        .iter()
-        .min_by(|one, other| off(one).total_cmp(&off(other)))
-        .filter(|usual| off(usual) < 0.02)
-        .copied()
-        .unwrap_or_else(|| {
-            let microseconds = (apart / 1000).clamp(1, i64::from(i32::MAX)) as i32;
-            Rational(1_000_000, microseconds).reduce()
-        })
-}
 
 /// A picture made for an input that has none: black, at the size and
 /// the rate a station is given, for as long as there is sound.
@@ -2451,35 +2251,8 @@ fn sink(graph: &mut filter::Graph) -> Result<filter::Context, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_picture_with_no_bitrate_asked_is_given_one_for_its_size() {
-        let like = |width, height, rate| Like {
-            width,
-            height,
-            format: format::Pixel::NV12,
-            aspect: Rational(1, 1),
-            base: MPEG_CLOCK,
-            rate,
-        };
-        let half_hd = bitrate_for(video::H264, &like(1280, 720, Rational(30, 1)));
-        let full_hd = bitrate_for(video::H264, &like(1920, 1080, Rational(30, 1)));
-        assert_eq!(half_hd, 2765);
-        assert_eq!(full_hd, 6221);
-        // Twice the pictures are not twice the bits.
-        let fast = bitrate_for(video::H264, &like(1280, 720, Rational(60, 1)));
-        assert!(fast > half_hd && fast < half_hd * 2, "{fast}");
-        assert!(bitrate_for(video::HEVC, &like(1920, 1080, Rational(30, 1))) < full_hd);
-        // A picture however small has enough to be one.
-        assert_eq!(
-            bitrate_for(video::H264, &like(160, 90, Rational(5, 1))),
-            300
-        );
-    }
     use crate::arguments::Hardware;
     use crate::media::StreamInfo;
-
-    /// The first sound's place among the streams of the output.
-    const SOUND: usize = PICTURE + 1;
 
     fn broadcast() -> StreamInfo {
         StreamInfo {
@@ -3017,109 +2790,6 @@ mod tests {
     }
 
     #[test]
-    fn the_rate_an_input_states_is_kept_only_while_its_pictures_come_that_often() {
-        // Times of pictures so many nanoseconds apart, from wherever.
-        let every = |apart: i64| {
-            [
-                7_000_000_000,
-                7_000_000_000 + apart,
-                7_000_000_000 + 2 * apart,
-            ]
-        };
-        let ntsc = Rational(30_000, 1001);
-        // As stated: kept as it was said, whatever is nearest.
-        assert_eq!(rate_of(ntsc, &every(33_366_667)), ntsc);
-        assert_eq!(
-            rate_of(Rational(30, 1), &every(33_366_667)),
-            Rational(30, 1)
-        );
-        // A film in a broadcast, every other picture shown longer: no
-        // rate comes at one distance, and the one stated is about it.
-        let film = Rational(24_000, 1001);
-        assert_eq!(rate_of(film, &[0, 33_366_667, 83_416_667]), film);
-        // The fields of the pictures counted, or the ticks of the clock.
-        assert_eq!(rate_of(Rational(60_000, 1001), &every(33_366_667)), ntsc);
-        assert_eq!(rate_of(Rational(90_000, 1), &every(33_366_667)), ntsc);
-        assert_eq!(
-            rate_of(Rational(90_000, 1), &every(40_000_000)),
-            Rational(25, 1)
-        );
-        // A picture lost between the first two: the nearer two say it.
-        assert_eq!(
-            rate_of(Rational(90_000, 1), &[0, 66_733_333, 100_100_000]),
-            ntsc
-        );
-        // No rate that is usual: what the distance comes to.
-        assert_eq!(
-            rate_of(Rational(90_000, 1), &every(100_000_000)),
-            Rational(10, 1)
-        );
-        // Nothing to tell by: as stated.
-        assert_eq!(rate_of(ntsc, &[5]), ntsc);
-        assert_eq!(rate_of(ntsc, &[5, 5, 5]), ntsc);
-    }
-
-    #[test]
-    fn keyframes_are_marked_by_counting_by_the_clock_or_where_the_input_has_them() {
-        // Thirty pictures a second, less a thousandth: six seconds of them.
-        let pictures = || (0..180i64).map(|picture| picture * 33_366_667);
-        let marked = |keyframes: Keyframes, began_ns: i64| {
-            let mut marks = Marks::new(keyframes);
-            pictures()
-                .filter(|at| marks.marks(began_ns + at, at % 5 == 0))
-                .map(|at| at / 33_366_667)
-                .collect::<Vec<_>>()
-        };
-        // Counted from the first picture, which is one, wherever on a
-        // clock that is.
-        assert_eq!(marked(Keyframes::Counted, 0), [0, 60, 120]);
-        assert_eq!(marked(Keyframes::Counted, 777_000_000), [0, 60, 120]);
-        // By the clock, the first picture is at 9.3 seconds of it: the
-        // next two seconds begin 0.7, 2.7 and 4.7 seconds on, and the
-        // first picture is left to the encoder, which begins with one.
-        let clock = Keyframes::Clock { began_ms: 9_300 };
-        assert_eq!(marked(clock, 0), [21, 81, 141]);
-        // Whatever time the pictures themselves have, the clock is the
-        // one the conversion was told.
-        assert_eq!(marked(clock, 123_456_789_000), [21, 81, 141]);
-        // Pictures on that clock whose first is not the one it was told
-        // of, but half a second on: each is where its own time says,
-        // and the two seconds still begin where the clock's do.
-        assert_eq!(marked(clock, 9_810_000_000), [6, 66, 126]);
-        assert_eq!(marked(clock, 9_300_000_000), [21, 81, 141]);
-        assert_eq!(marked(Keyframes::Source, 0).len(), 36);
-    }
-
-    #[test]
-    fn an_output_that_does_not_keep_the_clock_counts_from_its_first_frame_across_a_jump() {
-        let base = Rational(1, 90_000);
-        let mut timeline = Timeline::new(false, base, 2);
-        let mut place = |stream, at| timeline.place(stream, at, base).expect("placed");
-        assert_eq!(place(SOUND, 8_000_000), 0);
-        assert_eq!(place(PICTURE, 8_090_000), 90_000);
-        assert_eq!(place(PICTURE, 8_093_003), 93_003);
-        // A little back is frames out of order, and stays so.
-        assert_eq!(place(PICTURE, 8_090_000), 90_000);
-        assert_eq!(place(PICTURE, 8_096_006), 96_006);
-        // The input's clock begins again: the output goes on a frame
-        // after where it was, and the sound with it.
-        assert_eq!(place(PICTURE, 3_000), 99_006);
-        assert_eq!(place(PICTURE, 6_003), 102_009);
-        assert_eq!(place(SOUND, 1_500), 97_506);
-    }
-
-    #[test]
-    fn an_output_told_where_it_begins_puts_its_first_frame_there_whatever_the_inputs_times() {
-        let base = Rational(1, 90_000);
-        // A Matroska cut at ten minutes, its own times begun again at 0.
-        let mut timeline = Timeline::begun(600_000, base, 2);
-        assert_eq!(timeline.place(PICTURE, 0, base), Ok(54_000_000));
-        assert_eq!(timeline.place(PICTURE, 3_003, base), Ok(54_003_003));
-        let thousandths = Rational(1, 1000);
-        assert_eq!(timeline.place(SOUND, 21, thousandths), Ok(600_021));
-    }
-
-    #[test]
     fn a_conversion_of_a_second_track_from_a_time_is_read_back_from_its_words() {
         let conversion = Conversion {
             tracks: Tracks {
@@ -3133,21 +2803,5 @@ mod tests {
         assert!(words.contains(&"picture_track=1".to_string()), "{words:?}");
         assert!(words.contains(&"began=600000".to_string()), "{words:?}");
         assert_eq!(Conversion::from_words(words), Ok(conversion));
-    }
-
-    #[test]
-    fn an_output_that_keeps_the_clock_has_the_inputs_times_and_ends_when_it_goes_back() {
-        let base = Rational(1, 90_000);
-        let mut timeline = Timeline::new(true, base, 2);
-        assert_eq!(timeline.place(PICTURE, 8_090_000, base), Ok(8_090_000));
-        // Forward is what a clock does, however far.
-        assert_eq!(timeline.place(PICTURE, 98_090_000, base), Ok(98_090_000));
-        // In another stream's time base, it is still its own time.
-        let samples = Rational(1, 48_000);
-        assert_eq!(timeline.place(SOUND, 52_314_667, samples), Ok(52_314_667));
-        assert_eq!(
-            timeline.place(PICTURE, 3_000, base),
-            Err("the input's clock went back, and the output keeps it".to_string())
-        );
     }
 }

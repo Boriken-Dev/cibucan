@@ -1156,6 +1156,7 @@ mod aspect;
 mod at_change;
 mod at_most;
 mod changes;
+mod clock;
 mod d3d11_lock;
 mod encoder_ends;
 mod fallback;

@@ -11,6 +11,7 @@ mod colour;
 mod parts;
 mod pipeline;
 mod prove;
+pub(crate) mod rules;
 pub mod sample;
 #[cfg(test)]
 mod tests;

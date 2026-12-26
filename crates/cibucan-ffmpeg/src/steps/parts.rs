@@ -26,6 +26,7 @@ use ffmpeg::{Dictionary, Packet, Rational, codec, decoder, encoder, filter, form
 use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
+use super::rules::{Clock, Timeline};
 use crate::raw;
 
 /// Surfaces a decoder on a device keeps beyond what it needs itself: what may be held downstream at once.
@@ -646,8 +647,16 @@ impl std::io::Read for UnitReader {
     }
 }
 
+/// How a split reads its container.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Reading {
+    /// Whose clock its packets are on: one clock for every track.
+    pub clock: Clock,
+}
+
 /// Split: one input of a container's bytes; outputs, once it has read the container's head: its main picture track
-/// first, its main sound track second, then the others in the container's order.
+/// first, its main sound track second, then the others in the container's order. Its packets are placed on the
+/// clock `Reading::clock` says, one for all its tracks.
 pub(crate) struct Split {
     shared: Arc<SplitShared>,
     thread: Option<JoinHandle<()>>,
@@ -656,6 +665,11 @@ pub(crate) struct Split {
 
 impl Split {
     pub(crate) fn start(wake: Wake) -> Result<Split, ProviderError> {
+        Split::with(wake, Reading::default())
+    }
+
+    /// A split that reads as `reading` says.
+    pub(crate) fn with(wake: Wake, reading: Reading) -> Result<Split, ProviderError> {
         let shared = Arc::new(SplitShared {
             state: Mutex::new(SplitState {
                 input: VecDeque::with_capacity(SPLIT_IN),
@@ -671,13 +685,13 @@ impl Split {
             wake,
         });
         let timing = Arc::new(Mutex::new(Timing::new("split")));
-        let reading = Arc::clone(&shared);
+        let read = Arc::clone(&shared);
         let timed = Arc::clone(&timing);
         let thread = std::thread::Builder::new()
             .name("cibucan FFmpeg split".to_string())
             .spawn(move || {
-                let outcome = split(&reading, &timed);
-                let mut state = reading.state();
+                let outcome = split(&read, &timed, &reading);
+                let mut state = read.state();
                 if let Err(why) = outcome
                     && !state.cancelled
                 {
@@ -685,7 +699,7 @@ impl Split {
                 }
                 state.done = true;
                 drop(state);
-                (reading.wake)();
+                (read.wake)();
             })
             .map_err(|_| cibucan::error::internal("the split's thread could not be started"))?;
         Ok(Split {
@@ -706,7 +720,11 @@ impl Split {
     }
 }
 
-fn split(shared: &Arc<SplitShared>, timing: &Mutex<Timing>) -> Result<(), String> {
+fn split(
+    shared: &Arc<SplitShared>,
+    timing: &Mutex<Timing>,
+    reading: &Reading,
+) -> Result<(), String> {
     let mut options = Dictionary::new();
     options.set("fflags", "+genpts");
     let mut input = raw::input_from(Box::new(UnitReader(Arc::clone(shared))), options)
@@ -728,15 +746,24 @@ fn split(shared: &Arc<SplitShared>, timing: &Mutex<Timing>) -> Result<(), String
         }
     }
     let mut places = alloc::vec![None; input.nb_streams() as usize];
+    let mut bases = alloc::vec![Rational(1, 90_000); input.nb_streams() as usize];
     // Framed AAC is handed on bare, its headers skipped, with the setup they said.
     let mut framed = alloc::vec![false; input.nb_streams() as usize];
     let mut outputs = Vec::new();
     for (place, index) in order.iter().enumerate() {
         let stream = input.stream(*index).ok_or("a stream went away")?;
         places[*index] = Some(place);
+        bases[*index] = stream.time_base();
         framed[*index] = framed_aac(&stream.parameters());
         outputs.push((VecDeque::new(), describe_stream(&stream)));
     }
+    // One clock for every track, counted in the main picture's time base where there is one.
+    let base = order
+        .first()
+        .and_then(|index| input.stream(*index))
+        .filter(|stream| stream.parameters().medium() == media::Type::Video)
+        .map_or(Rational(1, 90_000), |stream| stream.time_base());
+    let mut timeline = Timeline::new(reading.clock, base, outputs.len());
     {
         let mut state = shared.state();
         state.outputs = outputs;
@@ -767,6 +794,13 @@ fn split(shared: &Arc<SplitShared>, timing: &Mutex<Timing>) -> Result<(), String
             && let Some(header) = packet.data().and_then(adts_header)
         {
             raw::skip_front(&mut packet, header);
+        }
+        if let Some(at) = packet.dts().or(packet.pts()) {
+            let moved = timeline.place(place, at, bases[packet.stream()])? - at;
+            if moved != 0 {
+                packet.set_pts(packet.pts().map(|shown| shown + moved));
+                packet.set_dts(packet.dts().map(|decoded| decoded + moved));
+            }
         }
         let Some(unit) = raw::packet_unit(&mut packet) else {
             continue;
