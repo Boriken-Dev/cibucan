@@ -461,6 +461,9 @@ pub(crate) fn packet_of(unit: &Unit) -> ffmpeg::Packet {
             )
         };
         if made >= 0 {
+            // Whoever held the unit may have moved its place: the unit's word is what holds.
+            packet.set_pts(Some(unit.start()));
+            packet.set_dts(Some(unit.order()));
             return packet;
         }
     }
@@ -749,7 +752,12 @@ unsafe fn ref_of(unit: &Unit, into: *mut ffi::AVFrame) -> bool {
     // SAFETY: by this function's contract the box and its frame are alive while the unit is held.
     unsafe {
         let held = &*(unit.raw().token as *const HeldFrame);
-        ffi::av_frame_ref(into, held.frame) >= 0
+        if ffi::av_frame_ref(into, held.frame) < 0 {
+            return false;
+        }
+        // Whoever held the unit may have moved its place: the unit's word is what holds.
+        (*into).pts = unit.start();
+        true
     }
 }
 

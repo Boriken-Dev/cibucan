@@ -798,15 +798,35 @@ fn adts_header(bytes: &[u8]) -> Option<usize> {
     }
 }
 
+/// Pictures a second beyond which a stream's word is not believed.
+const MOST_PICTURES_A_SECOND: u32 = 1000;
+
 fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
     let parameters = stream.parameters();
     let shape = raw::shape_of(&parameters);
     let picture = parameters.medium() == media::Type::Video;
-    let rate = stream.avg_frame_rate();
-    let frame_rate = (picture && rate.denominator() > 0 && rate.numerator() > 0).then(|| {
-        u32::try_from(i64::from(rate.numerator()) * 1000 / i64::from(rate.denominator()))
-            .unwrap_or(0)
-    });
+    // The average is counted from the packets the container's head was read with, and a short or cut file makes
+    // it a little off (24.735 for 25); the stream's own rate is exact when the stream is steady, and the average
+    // is near it then. A rate of the stream's far from the average (a field rate) is not taken, nor one alone: a
+    // head read before any picture came (a minute of sound first) guesses the time base, 90,000 a second.
+    let milli = |rate: Rational| {
+        (rate.denominator() > 0 && rate.numerator() > 0)
+            .then(|| {
+                u32::try_from(i64::from(rate.numerator()) * 1000 / i64::from(rate.denominator()))
+                    .ok()
+            })
+            .flatten()
+            .filter(|milli| (1..=MOST_PICTURES_A_SECOND * 1000).contains(milli))
+    };
+    let (average, steady) = (milli(stream.avg_frame_rate()), milli(stream.rate()));
+    let frame_rate = picture
+        .then(|| match (average, steady) {
+            (Some(average), Some(steady)) if average.abs_diff(steady) * 20 <= steady => {
+                Some(steady)
+            }
+            (average, _) => average,
+        })
+        .flatten();
     let setup = if framed_aac(&parameters) {
         aac_setup(&parameters)
     } else {
@@ -823,8 +843,9 @@ fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
         time_base: time_base_of(stream.time_base()),
         setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
         track: u32::try_from(stream.index()).ok(),
-        width: picture.then_some(shape.width),
-        height: picture.then_some(shape.height),
+        // A head read before any picture came says no size: 0 is not one.
+        width: picture.then_some(shape.width).filter(|width| *width > 0),
+        height: picture.then_some(shape.height).filter(|height| *height > 0),
         layout: None,
         frame_rate,
         sample_rate: (!picture && shape.rate > 0).then_some(shape.rate),
@@ -2884,6 +2905,8 @@ impl Part for Encode {
 const CHUNK: usize = 256 * 1024;
 /// Chunks a join holds before it stops taking packets.
 const CHUNKS: usize = 16;
+/// Bytes of packets a join holds before it begins: what one track far ahead of another may bring.
+const WAITING_BYTES: u64 = 64 << 20;
 
 struct Chunks {
     ready: VecDeque<Unit>,
@@ -2953,6 +2976,8 @@ pub(crate) struct Join {
     output: Option<raw::IoOutput>,
     begun: bool,
     waiting: VecDeque<(u32, Unit)>,
+    /// The bytes of the packets waiting.
+    waiting_bytes: u64,
     chunks: Arc<Mutex<Chunks>>,
     wake: Wake,
     finished: bool,
@@ -2979,6 +3004,7 @@ impl Join {
             output: None,
             begun: false,
             waiting: VecDeque::new(),
+            waiting_bytes: 0,
             chunks: Arc::new(Mutex::new(Chunks {
                 ready: VecDeque::with_capacity(CHUNKS * 2),
                 filling: None,
@@ -3059,6 +3085,7 @@ impl Join {
         self.output = Some(output);
         self.begun = true;
         let waiting: Vec<(u32, Unit)> = self.waiting.drain(..).collect();
+        self.waiting_bytes = 0;
         for (input, unit) in waiting {
             self.write(input, &unit)?;
         }
@@ -3150,9 +3177,14 @@ impl Part for Join {
 
     fn put(&mut self, input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
         if !self.begun {
-            if self.waiting.len() >= 1024 {
+            // A track far ahead of another waits here until the other is described: bounded by its bytes, not its
+            // packets, since a minute of sound is thousands of small packets, and handing them back would stop
+            // the split that has to read on to the first picture.
+            let len = unit.parts().first().map_or(0, |part| part.len);
+            if self.waiting_bytes + len > WAITING_BYTES && !self.waiting.is_empty() {
                 return Ok(Some(unit));
             }
+            self.waiting_bytes += len;
             self.waiting.push_back((input, unit));
             return Ok(None);
         }

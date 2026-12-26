@@ -52,10 +52,10 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 | --- | --- | --- |
 | `split` | `bytes` of a container in `steps::CONTAINERS` | `media.packets`, picture track and sound track, shared |
 | `decode`, `decode.sound` | packets | `picture.frame` / `sound.samples` in memory |
-| `decode.<device>` | picture packets of a codec the device decoded here | pictures on its surface (`d3d11`) |
+| `decode.<device>` | picture packets of a codec the device decoded here | pictures on its surface (`surface_of`) |
 | `download.<surface>` | pictures on that surface | pictures in memory (the one copy) |
-| `filter.picture` | pictures | scaled (`width`, `height` at most), `layout`, `frame_rate`, `interlaced` = false |
-| `filter.sound` | sound | `sample_rate`, `channels` at most (down-mixed), `format` |
+| `filter.picture` | pictures | scaled (`width`, `height`), `layout`, `frame_rate`, `interlaced` = false, `rotation` = 0 |
+| `filter.sound` | sound | `sample_rate`, `channels` (down-mixed), `format` |
 | `encode.<encoder>` | pictures (on the surfaces it proved it takes) or sound | packets; `bit_rate` held, and for pictures held anew while it runs |
 | `join.<type>`, `join2.<type>` | one track, or a picture and a sound track | `bytes` of that container |
 
@@ -67,9 +67,21 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - Every packet and picture unit holds one of the libraries' references; `share` adds one. A device's picture keeps
   its frame pool alive; a decoder holds at least two pictures in flight.
 - The live contract, by part:
-  - A changed input description is taken where nothing a part opened depends on it (same codec, setup and time base
-    for `decode`; same size and rate once `filter`'s graph is built; same pictures or sound for `encode`); otherwise
-    `described` is unsupported and the host plans anew. A part's own change is told after the units before it.
+  - A changed input description: `decode` takes only the same codec, setup and time base; `filter` gives what its
+    graph holds and builds one for the new size, layout, rate, pixel shape or turn, its output said again only when
+    it differs; `encode` of a stream with its setup inside gives what it holds and opens anew at the next unit (a
+    key frame, a new description), and with a setup said once (`global_header`) answers unsupported; `join` takes a
+    second description only when codec, setup, size, sample rate, channels, pixel shape, turn and clock hold (in a
+    transport stream, pictures carry setup and size themselves: codec and clock). Unsupported: the host plans
+    anew. A part's own change is told before the first unit of the new one, and a joined run carries a change
+    between its parts in the same place (`Pipeline`'s routes read `changes`, as the runner does).
+  - `decode` compares each frame with what it said: a new size, layout, colour, pixel shape, rate or sound layout
+    in the stream is a change. Planar sound of more than four channels is handed on interleaved in one part
+    (`planar` false); `speakers` is said from the frame's layout, and filters and encoders build theirs from it.
+  - `decode.<device>` whose device fails goes on in memory: it replays every packet it kept since the last place to
+    begin at (600 at most), emptying the decoder when it is full, drops what it already gave, and says the change
+    (no surface, device or readers) in its place. When it could not keep them all, it drops what comes until a
+    unit that `BEGINS`, marks the first unit after `GAP`, and asks `media.key_frame`.
   - `encode` of pictures answers `hold(bit_rate, at_most | exactly)` by ending the encoder and opening it anew at the
     next picture, which begins anew (key frame) and changes the description; refused for sound and for a setup said
     once up front (`global_header`, what MP4 and Matroska want). It answers `ask(media.key_frame)` by coding the
@@ -88,7 +100,26 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   - Colour: a decoder states the matrix, range, primaries and transfer its frames say, and nothing it does not; an
     encoder writes what the description states. `filter.picture` converting to RGB uses what is stated, else the
     options `matrix`, `range`, `primaries`, `transfer` of the host's. Option `b_frames` caps B pictures in a row.
-  - `decode.d3d11va`: the device is made multithread protected; the decoder's pool is made bindable by shaders
+  - Limits: `exactly` is made whatever the source; `at_most` acts only when the source is above it (a rate the
+    source does not say is left as it is). `filter.picture` obeys `rotation` held to 0 (`exactly` or `at_most`): it
+    turns the picture (`transpose`, or both flips) before it scales, so sizes are of the upright picture; it makes
+    no other turn. A picture whose pixels are not square, scaled under a limit, is fitted in its shown shape in
+    square pixels (720x576 at 64:45 to a width of 640 is 640x360); else its `pixel_aspect` is carried.
+  - Split says a track's `pixel_aspect` (the container's, else the stream's), `rotation` (its display matrix, to
+    the nearest quarter turn clockwise), and `frame_rate`: the stream's exact rate when the average agrees within
+    5%, else the average; none above 1000 a second, and no size of 0 (a head read before any picture came says
+    neither). Decode says the frame's shape (the container's word first) and the track's turn; encode and join
+    write both.
+  - Surfaces (`surface_of`): `d3d11va` makes `d3d11` (part 0 the array texture, `offset` the slice),
+    `videotoolbox` makes `cvpixelbuffer` (part 0 the `CVPixelBufferRef`, `data[3]`), as `cibucan-media::surface`
+    defines them; every other device makes `ffmpeg.<device>` (`FFMPEG_SURFACE`): FFmpeg's own frames, read by
+    these steps alone through the unit's frame, part 0 the device's object (`data[0]`, else `data[3]`).
+  - A unit's `start` and `order` are what is written and decoded, also when a holder moved them.
+  - `join` holds up to 64 MiB of one track's packets before every track is described, so a track far ahead of
+    the other (a minute of sound before the first picture) does not stop the split.
+  - `decode.d3d11va`: FFmpeg's `lock` and `unlock` of the device are `ID3D11Multithread::Enter` and `Leave`, the
+    lock `surface::D3D11` tells a receiver to hold; the mutex FFmpeg made for itself is closed when the device
+    opens. The device is made multithread protected; the decoder's pool is made bindable by shaders
     when the driver allows (`readers` then names `shader` beside `video_processor`), with 16 spare surfaces
     (`held`); the description names the adapter's LUID (`device`) and the shown part of a padded texture
     (`visible`).
@@ -104,7 +135,8 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - AAC from a transport stream (ADTS) is given as raw AAC with its setup made from the stream, so MP4 and Matroska
   take it; nothing is copied, the header is skipped.
 - `Pipeline::reporting(sink)` records per call nanoseconds of each part (`Timing`); `steps::sample::make` makes a
-  test input of a size, rate, sound and busyness, with what the build has.
+  test input of a size, rate, sound, busyness and seconds of sound before the first picture (`sound_lead`), with
+  what the build has.
 - Two designs looked equal for where a chain's description comes from at run time: a slot to describe a run's input
   late, or opening whole chains. The second needs nothing new in the core's kinds and is simpler to bind from a
   second language, so it is the one here.

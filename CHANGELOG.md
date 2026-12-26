@@ -74,3 +74,22 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan`: a change of an output's description in mid-stream was told to nobody; it now passes through the chain.
 - `cibucan`: a live chain dropped the oldest unit of any full queue, encoded data's included; it now drops only
   units that stand alone.
+- `cibucan-ffmpeg`: sound of more than four channels (5.1 and 7.1 from AC-3, DTS, TrueHD, AAC) was refused; it is
+  handed on interleaved, its `speakers` said, carried and mixed down by.
+- `cibucan-ffmpeg`: a decoder described its first picture only; a new size, layout, colour, rate or sound layout
+  in the stream is now a change told in its place, and a joined run carries a change between its parts.
+- `cibucan-ffmpeg`: a decoder that left its device lost packets in its replay and kept describing the device's
+  surfaces; it replays every packet it kept or says the gap (`GAP`, and asks a key frame).
+- `cibucan-ffmpeg`: a filter or an encoder refused a new size or rate; a filter builds its graph anew, an encoder
+  with its setup in the stream opens anew. A join wrote a file that lied about a second description; it refuses
+  one that changes what it wrote.
+- `cibucan-ffmpeg`: a limit of at most raised a frame rate, a sample rate or channels below it; it only lowers.
+- `cibucan-ffmpeg`: anamorphic pictures came out squeezed; `pixel_aspect` is said, carried, written and kept when
+  scaling. A turned film's `rotation` is said, written, and made 0 by a filter held to it.
+- `cibucan-ffmpeg`: a Video Toolbox picture held the wrong pointer and MediaCodec's were named `ahardwarebuffer`;
+  the first is `cvpixelbuffer` as defined, other devices' are `ffmpeg.<device>`.
+- `cibucan-ffmpeg`: FFmpeg locked a D3D11 device with a mutex of its own; it now holds `ID3D11Multithread`, the
+  lock a receiver holds.
+- `cibucan-ffmpeg`: a minute of sound before the first picture stopped a joined run, and a head read before any
+  picture said a size of 0 and 90,000 pictures a second; a steady rate is said exactly, and a unit's moved place
+  is what is decoded and written.

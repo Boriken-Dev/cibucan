@@ -36,6 +36,8 @@ pub struct Sample {
     pub encoder: Option<String>,
     /// Bits a second of the picture.
     pub bit_rate: Option<u64>,
+    /// Seconds of sound before the first picture: one track far ahead of the other.
+    pub sound_lead: u32,
 }
 
 impl Sample {
@@ -51,6 +53,7 @@ impl Sample {
             sound: true,
             encoder: None,
             bit_rate: None,
+            sound_lead: 0,
         }
     }
 }
@@ -188,6 +191,13 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
         })?;
     }
     finish(&mut pictures, 1, &mut |packet| picture_packets.push(packet))?;
+    // The pictures begin after the sound's lead, on their own clock (`1/rate`).
+    let lead = i64::from(sample.sound_lead) * i64::from(sample.rate);
+    for packet in &mut picture_packets {
+        let (start, order, length) = (packet.start(), packet.order(), packet.length());
+        packet.set_place(start + lead, length);
+        packet.set_order(order + lead);
+    }
     let mut descriptions = alloc::vec![
         pictures
             .describe(0)
@@ -200,7 +210,7 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
         sound
             .described(0, &test_sound_description())
             .map_err(|why| why.message().to_string())?;
-        let blocks = i64::from(sample.pictures) * 48 / i64::from(sample.rate);
+        let blocks = (i64::from(sample.pictures) + lead) * 48 / i64::from(sample.rate);
         for at in 0..blocks {
             let block = test_sound(at).ok_or("a block of sound does not fit a unit")?;
             put(&mut sound, 0, block, &mut |packet| {
@@ -223,7 +233,7 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
     // Each track in its time, about: pictures at `rate` a second, sound in blocks of 1000 at 48 kHz.
     let mut sounds = sound_packets.into_iter().peekable();
     for (at, packet) in picture_packets.into_iter().enumerate() {
-        let until = at as i64 * 48_000 / i64::from(sample.rate);
+        let until = (at as i64 + lead) * 48_000 / i64::from(sample.rate);
         while let Some(sound) = sounds.next_if(|sound| sound.start() <= until) {
             put(&mut join, 1, sound, &mut keep)?;
         }

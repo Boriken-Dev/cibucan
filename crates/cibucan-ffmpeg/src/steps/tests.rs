@@ -1148,6 +1148,7 @@ mod at_most;
 mod changes;
 mod d3d11_lock;
 mod fallback;
+mod more;
 mod rotation;
 mod sound;
 mod surfaces;
