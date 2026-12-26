@@ -33,7 +33,8 @@ the repository fits together and how to work in it.
 - Guatiao is pinned by commit, and declares `links`: one build holds one revision.
 - `include/*.kinds.json` are generated: `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --test flows` and
   `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan-media --test description_is_current`. The kinds' hashes are pinned in
-  `tests/flows.rs` and `tests/contract.rs`; a change to a kind changes them.
+  `tests/flows.rs` and `tests/contract.rs`; a change to a kind changes them. The core's models are pinned in
+  `crates/cibucan/tests/models.json`, by `CIBUCAN_WRITE_MODELS=1` and the same command.
 - The FFmpeg engine runs the `ffmpeg` program only when its host says so (`command = true` or `mode = "command"`).
 - A command line is a list of words; nothing of an item's name, path or text reaches it.
 - Every text file is LF. No binary is committed: fixtures are made by the tests.

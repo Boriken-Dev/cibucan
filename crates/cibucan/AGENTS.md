@@ -238,7 +238,8 @@ alone, asking `MARK`; `TURN` changes while it runs), `HoldStep` (holds until its
 - A request from a run is said by a bit and read with `asking`, never by a call into the host: a run never calls out
   but through its `Signal`.
 - Regenerate `include/cibucan.kinds.json` with `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --features testing --test
-  flows`; the kinds' hashes are pinned in the same test.
+  flows`; the kinds' hashes are pinned in the same test. So is each model whole, in `tests/models.json`, since a changed
+  optional field reaches a built step unseen: `CIBUCAN_WRITE_MODELS=1` writes it anew for a change that is meant.
 - `src/raw.rs` is checked under Miri: `cargo +nightly miri test -p cibucan --lib --features testing` (and
   `-p cibucan-text --lib`, which runs a chain through the kind's table on the runner's threads). A block of memory a
   unit points into is held as a raw pointer from `Box::into_raw`, never as a `Box`: moving a `Box` would invalidate

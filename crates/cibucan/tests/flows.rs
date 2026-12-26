@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cibucan::guatiao::library::Kind;
 use cibucan::guatiao::library::kind::{kind_document, undescribed_kinds};
-use cibucan::guatiao::{Alloc, Map, Schema, Value};
+use cibucan::guatiao::{Alloc, List, Map, Schema, ToValue, Value};
 use cibucan::{KINDS, Listing, Outlet, Run, Signal, Step, Target};
 use guatiao_serde::Presentation;
 use guatiao_serde::text::json;
@@ -244,12 +244,106 @@ fn every_model_requires_the_keys_built_steps_send() {
     );
 }
 
+/// A schema without its descriptions, which are words for a person and may change.
+fn undescribed(schema: &Value) -> Value {
+    if let Ok(map) = <&Map>::try_from(schema) {
+        let kept = map.iter().filter(|entry| {
+            // A field of that name has a schema under it, and stays.
+            entry.key() != "description" || <&str>::try_from(entry.value()).is_err()
+        });
+        return kept
+            .map(|entry| (entry.key(), undescribed(entry.value())))
+            .collect::<Map>()
+            .into();
+    }
+    if let Ok(list) = <&[Value]>::try_from(schema) {
+        return list.iter().map(undescribed).collect::<List>().into();
+    }
+    schema.clone()
+}
+
+/// Every model's schema by its name, and each answer an outlet gives as the value it crosses as, which has no schema.
+fn models() -> String {
+    use cibucan::model::*;
+    use cibucan::outlet::{
+        Answer, Asked, Item, Making, OutletInfo, Part, Piece, Pieces, Rendition, Track,
+    };
+    use cibucan::plan::{Plan, Request, Source, Stage, Tee, Want};
+    let mut all = Map::new();
+    macro_rules! schemas {
+        ($($model:ident),* $(,)?) => {$(
+            let schema = $model::schema().expect("a model has a schema");
+            all.set(stringify!($model), undescribed(&schema));
+        )*};
+    }
+    schemas!(
+        Described, Limit, Obeys, Input, Output, Need, Cost, Edge, Edges, Open, Ask, Progress,
+        Notice, Want, Request, Source, Stage, Tee, Plan, OutletInfo, Asked, Item, Rendition, Track,
+        Pieces, Piece, Making, Part,
+    );
+    let rendition = || "a".to_string();
+    let answers = [
+        Answer::Text {
+            format: "b/c".to_string(),
+            body: "d".to_string(),
+            keep_ms: 1,
+        },
+        Answer::Start {
+            rendition: rendition(),
+        },
+        Answer::Piece {
+            rendition: rendition(),
+            piece: 2,
+            part: Some(3),
+        },
+        Answer::Later {
+            rendition: rendition(),
+            piece: 4,
+            part: Some(5),
+        },
+        Answer::Missing,
+    ];
+    let answers = answers
+        .iter()
+        .map(|answer| answer.to_value().expect("an answer is a value"));
+    all.set("Answer", Value::from(answers.collect::<List>()));
+    pretty(&Value::from(all))
+}
+
+/// A model's field that is optional may be left out by who sends it, and one of another name or type is then lost
+/// without a word: so each model is pinned whole, in `tests/models.json`. Written anew, for a change that is meant, by
+/// `CIBUCAN_WRITE_MODELS=1 cargo test -p cibucan --features testing --test flows`.
+#[test]
+fn every_model_is_the_one_built_steps_were_built_against() {
+    let path = root().join("tests").join("models.json");
+    let fresh = models();
+    if std::env::var_os("CIBUCAN_WRITE_MODELS").is_some() {
+        std::fs::write(&path, &fresh).expect("written");
+    }
+    let committed = std::fs::read_to_string(&path).expect("committed");
+    let changed: Vec<(&str, &str)> = committed
+        .lines()
+        .zip(fresh.lines())
+        .filter(|(old, new)| old != new)
+        .take(3)
+        .collect();
+    assert!(
+        committed == fresh,
+        "a model changed, and steps already built still send and read the old one; the first lines that differ: \
+         {changed:#?}"
+    );
+}
+
+fn pretty(value: &Value) -> String {
+    let mut text = json::to_string_pretty(value, Presentation::new()).expect("written");
+    text.push('\n');
+    text
+}
+
 fn rendered() -> String {
     let document = kind_document(KINDS);
     let value: Value = json::from_str(&document, Alloc::rust(), Presentation::new()).expect("JSON");
-    let mut text = json::to_string_pretty(&value, Presentation::new()).expect("written");
-    text.push('\n');
-    text
+    pretty(&value)
 }
 
 /// The committed description, `include/cibucan.kinds.json`: what Guatiao's generators read to write the kinds for
