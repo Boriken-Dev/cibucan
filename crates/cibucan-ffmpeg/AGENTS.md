@@ -59,11 +59,16 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 | `encode.<encoder>` | pictures (on the surfaces it proved it takes) or sound | packets; `bit_rate` held, and for pictures held anew while it runs |
 | `join.<type>`, `join2.<type>` | one track, or a picture and a sound track | `bytes` of that container |
 
-- `Library::found()` asks the libraries this process loaded, on first call: decoders; containers it can write;
-  each encoder in turn encodes 12 test pictures or a second of sound; each device kind in `DEVICES` decodes a stream
-  an encoder just made, and each hardware encoder is tried on its surfaces. Only what worked is an edge; the rest is in
-  `Found::failed`. `Library::for_edges(edges)` trusts edges a host already chose (the worker's way: proving again
-  costs seconds).
+- `Library::found()` asks the libraries this process loaded, once a process (one thread finds, the others wait):
+  decoders; containers it can write; each encoder in turn encodes 12 test pictures or a second of sound; each device
+  kind in `DEVICES` decodes a stream an encoder just made, and each hardware encoder is tried on its surfaces. Only
+  what worked is an edge; the rest is in `Found::failed`. `Library::for_edges(edges)` trusts edges a host already
+  chose (the worker's way: proving again costs seconds).
+- A candidate that is not FFmpeg's own code on the processor (a device, a hardware encoder, its surfaces) is proved
+  apart, one a process, in the worker (`prove encodes|opens|decodes|takes ...`, beside `steps`), under `DEADLINE`
+  (10 s); one that does not answer is ended, left out, and `Found::failed` says it did not answer. With no worker it
+  is proved on a thread under the same deadline, and a thread that does not answer is left behind, holding what it
+  held. `Library::with_worker(path)` names the worker; `Library::proving(worker, deadline)` finds for itself alone.
 - Every packet and picture unit holds one of the libraries' references; `share` adds one. A device's picture keeps
   its frame pool alive; a decoder holds at least two pictures in flight.
 - The live contract, by part:
@@ -128,6 +133,11 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   `split` to `join*`) as one `Open` when it wants the descriptions of the tracks through to the end.
 - Worker: a whole chain in mode `worker` runs as `steps::WorkerFlow` in one worker process; only container bytes
   cross. Its words: `steps <edges> -- <property:compare:value>... -- <name=value>...` (`words_of`, `work_steps`).
+  In mode `library` a whole chain with a device's decoder or encoder (`on_a_device`) runs there as well; a chain cut
+  in parts, or with no worker, runs in the host's process, where a device that stops answering stops the run's
+  thread with it, and what it holds.
+- A worker from which nothing came for `QUIET` (30 s) while it was given input and its output read is ended, and
+  the run fails in words (`WorkerFlow::quiet_for` changes the time).
 - Encoders by name are chosen from what the build has: H.264 `libx264` then `libopenh264`, HEVC `libx265` then
   `libkvazaar`, AV1 `libsvtav1`, `librav1e`, `libaom-av1`. An LGPL build is the normal case; no GPL-only filter is
   used. The system's encoders (`*_mf`) get NV12, and their stream setup is read from the first packet when they give
@@ -172,5 +182,7 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - Tests on a real FFmpeg: `CIBUCAN_TEST_FFMPEG=/usr/bin/ffmpeg cargo test -p cibucan-ffmpeg --test
   real_ffmpeg -- --ignored` (needs `ffprobe` beside it; `CIBUCAN_TEST_MODES=library,command` limits the modes). They
   make their inputs with what the build has, so an LGPL build passes.
+- `CIBUCAN_FFMPEG_WATCH=<seconds>` prints every so often what each thread of the steps is doing (`steps::doing`),
+  for a run that stops.
 - Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in
   this crate's `benches/README.md`.

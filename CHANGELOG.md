@@ -113,3 +113,8 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: an encoder that took pictures and gave no packet ended its run `Finished`, with a file of no
   pictures; one that took units and gave no packet by its end, or gave fewer than half as many packets as it took
   pictures, now fails the run and says so.
+- `cibucan-ffmpeg`: a device that stopped answering while it was proved, or in a chain on the libraries, held the
+  host for good. What was found is kept once a process; each device and hardware encoder is proved in the worker,
+  one a process, under a 10 s deadline, and left out in words when it does not answer; in mode `library` a whole
+  chain on a device runs in the worker, and a worker that gives nothing for 30 s while it is given input is ended
+  and its run fails.
