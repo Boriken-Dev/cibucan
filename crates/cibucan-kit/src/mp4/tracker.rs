@@ -92,6 +92,9 @@ impl Mp4Tracker {
             if rest.len() < HEADER {
                 break;
             }
+            if long_length_cut(rest) {
+                break;
+            }
             let Some(size) = box_size(rest) else {
                 // Not a box: stop following, and let everything through.
                 self.lost = true;
@@ -381,7 +384,8 @@ fn fragment_lasts(
 
 /// The length of the box `bytes` starts with, header included, or `None`
 /// when they do not start a box: a type that is not four lower-case
-/// characters, or a length that cannot be one.
+/// characters, a length that cannot be one, or one not all there
+/// ([`long_length_cut`]).
 fn box_size(bytes: &[u8]) -> Option<usize> {
     let kind = bytes.get(4..8)?;
     // The boxes a file has at its top level are all named in lower case.
@@ -405,9 +409,17 @@ fn box_size(bytes: &[u8]) -> Option<usize> {
 
 const HEADER_U32: u32 = HEADER as u32;
 
+/// Whether `bytes`, at least a header, start a box whose length is given in the eight bytes after it, and not all of
+/// those are there yet.
+fn long_length_cut(bytes: &[u8]) -> bool {
+    bytes[..4] == [0, 0, 0, 1] && bytes.len() < 16
+}
+
 /// Whether `head` starts like an MP4 file: a `ftyp` box first.
 pub fn starts_mp4(head: &[u8]) -> bool {
-    head.len() >= HEADER && &head[4..8] == b"ftyp" && box_size(head).is_some()
+    head.len() >= HEADER
+        && &head[4..8] == b"ftyp"
+        && (long_length_cut(head) || box_size(head).is_some())
 }
 
 #[cfg(test)]
@@ -459,6 +471,30 @@ mod tests {
         assert!(answers[1..].iter().all(|answer| &answer[4..8] == b"moof"));
         // The preamble is the opening, answered once.
         assert_eq!(preambles, [opening]);
+    }
+
+    #[test]
+    fn a_long_length_cut_anywhere_is_waited_for() {
+        let mut long = 1u32.to_be_bytes().to_vec();
+        long.extend_from_slice(b"mdat");
+        long.extend_from_slice(&(16u64 + 40).to_be_bytes());
+        long.resize(16 + 40, 9);
+        let opening = [boxed(b"ftyp", 8, 1), boxed(b"moov", 8, 2)].concat();
+        let fragment = [boxed(b"moof", 8, 3), long].concat();
+        let all = [opening.clone(), fragment.clone()].concat();
+        for cut in 0..=all.len() {
+            let mut tracker = Mp4Tracker::new();
+            let (first, before) = tracker.push(&all[..cut]);
+            let (second, after) = tracker.push(&all[cut..]);
+            assert_eq!([first, second].concat(), all, "cut at {cut}");
+            assert_eq!(before.or(after), Some(opening.clone()), "cut at {cut}");
+            assert!(!tracker.lost, "cut at {cut}");
+            assert_eq!(
+                tracker.cuts().len(),
+                usize::from(cut < all.len()),
+                "cut at {cut}"
+            );
+        }
     }
 
     /// A box of this type around `body`.
