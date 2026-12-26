@@ -923,11 +923,18 @@ fn split(
     let mut places = alloc::vec![None; count];
     let mut bases = alloc::vec![Rational(1, 90_000); count];
     let mut framed = alloc::vec![false; count];
+    // The sound that primes a decoder, in the stream's ticks.
+    let mut primed = alloc::vec![0; count];
     for (place, index) in order.iter().enumerate() {
         let stream = input.stream(*index).ok_or("a stream went away")?;
         places[*index] = Some(place);
         bases[*index] = stream.time_base();
         framed[*index] = framed_aac(&stream.parameters());
+        let rate = i32::try_from(raw::shape_of(&stream.parameters()).rate).unwrap_or(0);
+        if rate > 0 {
+            primed[*index] =
+                raw::priming_of(&stream.parameters()).rescale(Rational(1, rate), bases[*index]);
+        }
     }
     // Framed AAC is handed on bare, its headers skipped, with the setup its first frame says: the container's own
     // word is of the sound decoded, whose rate may be twice the frames'.
@@ -1017,6 +1024,7 @@ fn split(
             packet.dts().or(packet.pts())
         };
         if let Some(at) = at {
+            timeline.begins(at, primed[of], bases[of]);
             let moved = timeline.place(place, at, bases[of])? - at;
             if moved != 0 {
                 packet.set_pts(packet.pts().map(|shown| shown + moved));

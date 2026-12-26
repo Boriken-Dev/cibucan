@@ -71,6 +71,17 @@ impl Timeline {
         }
     }
 
+    /// Where the output's clock begins, when told: with the first frame, at `at` in ticks of `base` on the input's
+    /// clock, but for the `primed` ticks of sound that come before what is heard, and for all that is before the
+    /// input's own zero. Else a film whose first frame is such a sound would be late by it, and one read from its
+    /// middle, where a picture is first, would not.
+    pub(crate) fn begins(&mut self, at: i64, primed: i64, base: Rational) {
+        if matches!(self.clock, Clock::Began(_)) && self.shift.is_none() {
+            let at = (at + primed).max(0).rescale(base, self.base);
+            self.shift = Some(self.starts - at);
+        }
+    }
+
     /// Where on the output's clock something of `track` is that is at `at` on the input's, both in ticks of
     /// `base`.
     ///
@@ -348,6 +359,25 @@ mod tests {
         assert_eq!(timeline.place(PICTURE, 3_003, base), Ok(54_003_003));
         let thousandths = Rational(1, 1000);
         assert_eq!(timeline.place(SOUND, 21, thousandths), Ok(600_021));
+    }
+
+    #[test]
+    fn sound_that_primes_a_decoder_does_not_move_what_an_output_begins_with() {
+        let base = Rational(1, 90_000);
+        let thousandths = Rational(1, 1000);
+        // From the start: the container counts the priming before zero, whether it says how much or not.
+        for primed in [23, 0] {
+            let mut timeline = Timeline::new(Clock::Began(0), base, 2);
+            timeline.begins(-23, primed, thousandths);
+            assert_eq!(timeline.place(SOUND, -23, thousandths), Ok(-23));
+            timeline.begins(0, 0, base);
+            assert_eq!(timeline.place(PICTURE, 0, base), Ok(0));
+        }
+        // From a minute in, where sound comes first, by its priming earlier than the container has it.
+        let mut timeline = Timeline::new(Clock::Began(60_000), base, 2);
+        timeline.begins(59_977, 23, thousandths);
+        assert_eq!(timeline.place(SOUND, 59_977, thousandths), Ok(59_977));
+        assert_eq!(timeline.place(PICTURE, 5_400_000, base), Ok(5_400_000));
     }
 
     #[test]

@@ -1672,6 +1672,13 @@ pub(crate) fn skip_front(packet: &mut ffmpeg::Packet, count: usize) -> bool {
     true
 }
 
+/// How many samples of sound come before what is heard, to prime the decoder, as the container says it; 0 when it says
+/// none. Their times are before the first sound heard.
+pub(crate) fn priming_of(parameters: &codec::Parameters) -> i64 {
+    // SAFETY: the parameters are alive for the borrow; a plain field is read.
+    i64::from(unsafe { (*parameters.as_ptr()).initial_padding }).max(0)
+}
+
 /// The profile parameters name, as the libraries number it.
 pub(crate) fn profile_of(parameters: &codec::Parameters) -> i32 {
     // SAFETY: the parameters are alive for the borrow; a plain field is read.
