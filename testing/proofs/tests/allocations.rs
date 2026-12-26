@@ -10,11 +10,13 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::System;
+use std::sync::{Arc, Mutex};
 
 use cibucan::guatiao::Map;
-use cibucan::run::{Chain, Ended, Options, Waker};
-use cibucan::testing::{CountingDrain, PassFlow, PoolFeed};
-use cibucan::unit::{Pool, Slots};
+use cibucan::guatiao::library::ProviderError;
+use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
+use cibucan::testing::{PassFlow, PoolFeed};
+use cibucan::unit::{Pool, Slots, Unit};
 use cibucan::{RunHandle, Source, into_run};
 
 struct Counting;
@@ -24,6 +26,8 @@ static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 std::thread_local! {
     /// Allocations made by this thread: the test harness reports on threads of its own meanwhile.
     static MINE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    /// Whether this thread's are left out of [`ALLOCATIONS`]: a test's own, which starts a chain and waits for it.
+    static APART: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// Held by each test: the count is the whole process's, so the tests here run one at a time.
@@ -32,8 +36,7 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // SAFETY: every call is passed to the system allocator unchanged; only a count is kept.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        let _ = MINE.try_with(|mine| mine.set(mine.get() + 1));
+        counted();
         // SAFETY: the caller's promises are the system allocator's.
         unsafe { System.alloc(layout) }
     }
@@ -44,8 +47,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        let _ = MINE.try_with(|mine| mine.set(mine.get() + 1));
+        counted();
         // SAFETY: as above.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -53,6 +55,14 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static COUNTING: Counting = Counting;
+
+/// Counts an allocation of this thread.
+fn counted() {
+    let _ = MINE.try_with(|mine| mine.set(mine.get() + 1));
+    if !APART.try_with(core::cell::Cell::get).unwrap_or(false) {
+        ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 fn allocations() -> u64 {
     ALLOCATIONS.load(Ordering::SeqCst)
@@ -125,12 +135,100 @@ fn a_running_flow_allocates_nothing_per_unit_by_hand_in_memory_and_in_batches() 
     }
 }
 
-/// Runs `units` units through two pass-through stages on the runner's threads, the first changing its description
-/// after 50 units (the same place in every run: what a change costs depends on where it lands, never on the units
-/// after it), in a flow of units that stand alone, `live` or not; answers the allocations made.
-fn on_threads(units: u64, live: bool) -> u64 {
-    let before = allocations();
-    let feed = PoolFeed::new(32, 64, units);
+/// Units a [`Steady`] drain takes after the change, at the least.
+const ENOUGH: u64 = 10_000;
+
+/// What a chain's two ends saw.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Units sent.
+    sent: AtomicU64,
+    /// Units taken in all, and after the change of description.
+    taken: AtomicU64,
+    after_the_change: AtomicU64,
+    /// Allocations made when the first unit after the change came, and when the last one counted did.
+    before: AtomicU64,
+    after: AtomicU64,
+    /// Woken when a unit is taken.
+    feed: Mutex<Option<Waker>>,
+}
+
+/// Units in one burst: more than a queue holds, so a live chain may drop some.
+const BURST: u64 = 32;
+
+/// Units until the drain took [`ENOUGH`], in bursts, each begun once the drain took one since the last began. How many
+/// a live chain drops depends on time; that the newest comes through does not.
+struct Bursts {
+    feed: PoolFeed,
+    seen: Arc<Seen>,
+    /// Units left of this burst, and how many were taken when it began.
+    left: u64,
+    taken: Option<u64>,
+}
+
+impl Feed for Bursts {
+    fn feed(&mut self, out: &mut Slots, waker: &Waker) -> Result<bool, ProviderError> {
+        if self.seen.after_the_change.load(Ordering::Acquire) >= ENOUGH {
+            return Ok(false);
+        }
+        if self.left == 0 {
+            self.seen
+                .feed
+                .lock()
+                .expect("whole")
+                .get_or_insert_with(|| waker.clone());
+            let taken = self.seen.taken.load(Ordering::Acquire);
+            if self.taken == Some(taken) {
+                return Ok(true);
+            }
+            self.taken = Some(taken);
+            self.left = BURST;
+        }
+        let had = out.filled();
+        let more = self.feed.feed(out, waker)?;
+        let sent = (out.filled() - had) as u64;
+        self.left = self.left.saturating_sub(sent);
+        self.seen.sent.fetch_add(sent, Ordering::AcqRel);
+        Ok(more)
+    }
+}
+
+/// A drain that reads the count of allocations from the unit after the change on. A description reaches it after
+/// every stage has dealt with it, so what is allocated from there on is for units alone. How many passes the two
+/// descriptions cost before that depends on time: two with no unit left between them in a queue become one.
+struct Steady {
+    seen: Arc<Seen>,
+    changed: bool,
+}
+
+impl Drain for Steady {
+    fn take(&mut self, _output: u32, _unit: Unit) -> Result<(), Gone> {
+        self.seen.taken.fetch_add(1, Ordering::AcqRel);
+        if self.changed {
+            let now = allocations();
+            match self.seen.after_the_change.fetch_add(1, Ordering::AcqRel) {
+                0 => self.seen.before.store(now, Ordering::Release),
+                had if had < ENOUGH => self.seen.after.store(now, Ordering::Release),
+                _ => {}
+            }
+        }
+        if let Some(feed) = &*self.seen.feed.lock().expect("whole") {
+            feed.wake();
+        }
+        Ok(())
+    }
+
+    fn described(&mut self, _output: u32, description: &Map) {
+        self.changed |= description.get(cibucan::testing::TURN).is_some();
+    }
+}
+
+/// Runs units through two pass-through stages on the runner's threads, the first changing its description after 50, in
+/// a flow of units that stand alone, `live` or not; answers the allocations made while [`ENOUGH`] units came through
+/// after the change.
+fn on_threads(live: bool) -> u64 {
+    let feed = PoolFeed::new(32, 64, u64::MAX);
+    let seen = Arc::new(Seen::default());
     let out = feed.out();
     let mut chain = Chain::new(Options {
         depth: 8,
@@ -141,6 +239,12 @@ fn on_threads(units: u64, live: bool) -> u64 {
     alone.set(cibucan::model::property::ALONE, true);
     let mut changed = alone.clone();
     changed.set(cibucan::testing::TURN, 1_u64);
+    let feed = Bursts {
+        feed,
+        seen: Arc::clone(&seen),
+        left: 0,
+        taken: None,
+    };
     let fed = chain.described_feed(Box::new(feed), alone.clone());
     let (a, b) = (Waker::new(), Waker::new());
     let first = chain.stage(
@@ -159,42 +263,41 @@ fn on_threads(units: u64, live: bool) -> u64 {
         }],
         b,
     );
-    let drain = CountingDrain::default();
     chain.drain(
         Source {
             stage: Some(second),
             at: 0,
         },
-        Box::new(drain.clone()),
+        Box::new(Steady {
+            seen: Arc::clone(&seen),
+            changed: false,
+        }),
         0,
     );
     let running = chain.start().expect("starts");
     let drops = running.drops();
     let ended = running.wait();
     assert!(matches!(ended, Ended::Finished), "{ended:?}");
-    assert_eq!(drain.units.load(Ordering::Acquire) + drops.total(), units);
+    let read = |count: &AtomicU64| count.load(Ordering::Acquire);
+    assert_eq!(read(&seen.taken) + drops.total(), read(&seen.sent));
     assert_eq!(out(), 0, "every buffer is back");
-    allocations() - before
+    assert!(read(&seen.after_the_change) >= ENOUGH);
+    read(&seen.after) - read(&seen.before)
 }
 
 #[test]
-fn a_chain_on_threads_allocates_the_same_for_a_hundred_units_as_for_twenty_thousand() {
+fn a_chain_on_threads_allocates_nothing_for_its_units_once_a_change_came_through() {
     cibucan::testing::within(300, || {
         let _alone = ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Setting up a chain allocates (threads, queues, slots), and so does a change of description, once: that
-        // much, and not one more for each unit, whether a live chain drops or not.
+        APART.with(|apart| apart.set(true));
+        // Whether a live chain drops or not.
         for live in [false, true] {
-            // The count is the process's: the harness may allocate meanwhile (another test's report), which only
-            // adds. The least of three runs is the chain's own.
-            let _ = on_threads(100, live);
-            let few = (0..3).map(|_| on_threads(100, live)).min().unwrap_or(0);
-            let many = (0..3).map(|_| on_threads(20_000, live)).min().unwrap_or(0);
-            assert!(
-                many <= few + 8,
-                "{few} allocations for 100 units against {many} for 20000, live {live}: allocation per unit"
-            );
+            // The harness may allocate meanwhile (another test's report), which only adds: the least of three runs
+            // is the chain's own.
+            let runs: Vec<u64> = (0..3).map(|_| on_threads(live)).collect();
+            assert_eq!(runs.iter().min(), Some(&0), "live {live}: {runs:?}");
         }
     });
 }
