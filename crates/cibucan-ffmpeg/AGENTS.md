@@ -131,12 +131,17 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - Encoders by name are chosen from what the build has: H.264 `libx264` then `libopenh264`, HEVC `libx265` then
   `libkvazaar`, AV1 `libsvtav1`, `librav1e`, `libaom-av1`. An LGPL build is the normal case; no GPL-only filter is
   used. The system's encoders (`*_mf`) get NV12, and their stream setup is read from the first packet when they give
-  none at open.
+  none at open. They are held to a peak rate (`rate_control` `pc_vbr`): under `cbr` a device's encoder skips
+  pictures.
 - AAC from a transport stream (ADTS) is given as raw AAC with its setup made from the stream, so MP4 and Matroska
   take it; nothing is copied, the header is skipped.
 - `Pipeline::reporting(sink)` records per call nanoseconds of each part (`Timing`); `steps::sample::make` makes a
-  test input of a size, rate, sound, busyness and seconds of sound before the first picture (`sound_lead`), with
-  what the build has.
+  test input with what the build has: a size, rate, busyness, pictures interlaced, of 10 bits or at uneven times,
+  B pictures, sound (its encoder, channels, tracks), subtitles, and seconds of sound before the first picture
+  (`sound_lead`). `steps::sample::probe` reads a container back: each track's medium, codec, count and times.
+- An encoder's packet that holds nothing (Media Foundation gives one now and then) is not handed on. A join adds a
+  track of subtitles as what its codec is; a decoder refuses one in words. Interlaced pictures are encoded as
+  fields (`INTERLACED_DCT`, `INTERLACED_ME`).
 - Two designs looked equal for where a chain's description comes from at run time: a slot to describe a run's input
   late, or opening whole chains. The second needs nothing new in the core's kinds and is simpler to bind from a
   second language, so it is the one here.

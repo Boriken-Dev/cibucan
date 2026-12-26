@@ -235,7 +235,10 @@ impl Hardware {
     /// What the encoder is told beyond the rate: the system encoders take no software preset.
     pub fn encoder_arguments(&self) -> Vec<String> {
         match self.api {
-            Api::MediaFoundation => ["-hw_encoding", "1"].map(str::to_string).to_vec(),
+            // Peak-constrained: under its default (`cbr`) a device's encoder skips pictures to keep the rate.
+            Api::MediaFoundation => ["-hw_encoding", "1", "-rate_control", "pc_vbr"]
+                .map(str::to_string)
+                .to_vec(),
             Api::VideoToolbox => ["-realtime", "1"].map(str::to_string).to_vec(),
             Api::Cuda => ["-preset", "p4", "-tune", "ll"]
                 .map(str::to_string)

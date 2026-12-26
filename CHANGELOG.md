@@ -61,6 +61,9 @@ All notable changes to this project are documented here. The format is based on
   bit rate held while an encoder runs, a key frame asked, a decoder that lost its place asking for one, `give_held`
   in decode and encode, packets' framing and colour; a D3D11 device multithread protected, its pictures naming the
   adapter's LUID, readers, how many may be held and the part shown.
+- `cibucan-ffmpeg`: `steps::sample` makes interlaced, 10-bit and uneven-rate pictures, AC-3 5.1, several sound tracks
+  and subtitles, and `sample::probe` reads a container back (counts and times per track); `tests/inputs.rs` runs
+  such inputs whole, in this process and in the worker.
 
 ### Changed
 
@@ -93,3 +96,7 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: a minute of sound before the first picture stopped a joined run, and a head read before any
   picture said a size of 0 and 90,000 pictures a second; a steady rate is said exactly, and a unit's moved place
   is what is decoded and written.
+- `cibucan-ffmpeg`: a device's encoder through Media Foundation (`h264_mf`), held to a constant rate, skipped
+  pictures (6 of 100) as packets of nothing, and the join failed on them; it is held to a peak (`pc_vbr`) in both
+  modes, and a packet of nothing is not handed on. A join was given a subtitle track as sound; it is added as what
+  its codec is, and a decoder refuses one in words. Interlaced pictures are encoded as fields.

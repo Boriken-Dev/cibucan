@@ -1569,6 +1569,8 @@ pub(crate) fn parameters_of(
     unsafe {
         let raw = parameters.as_mut_ptr();
         (*raw).codec_id = id.into();
+        // Neither pictures nor sound (subtitles): the codec says what it is.
+        (*raw).codec_type = ffi::avcodec_get_type((*raw).codec_id);
         if let Some((width, height)) = picture {
             (*raw).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
             (*raw).width = c_int::try_from(width).unwrap_or(0);
@@ -1908,6 +1910,15 @@ fn ratio_of((width, height): (u32, u32)) -> ffi::AVRational {
     ffi::AVRational {
         num: c_int::try_from(width).unwrap_or(1),
         den: c_int::try_from(height).unwrap_or(1).max(1),
+    }
+}
+
+/// Says `frame` is two fields, the top one first.
+pub(crate) fn set_interlaced(frame: &mut frame::Video) {
+    // SAFETY: a plain write of a field of the frame borrowed mutably.
+    unsafe {
+        (*frame.as_mut_ptr()).flags |=
+            ffi::AV_FRAME_FLAG_INTERLACED | ffi::AV_FRAME_FLAG_TOP_FIELD_FIRST;
     }
 }
 

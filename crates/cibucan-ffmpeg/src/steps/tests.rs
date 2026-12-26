@@ -166,7 +166,7 @@ fn tracks(bytes: &[u8]) -> Vec<(PacketDescription, usize)> {
         }
     }
     split.end(0).expect("ended");
-    while (0..split.outputs()).any(|output| !split.ended(output)) || split.outputs() == 0 {
+    while split.reading() {
         split.check().expect("a container that can be read");
         take(&mut split, &mut counts);
         std::thread::yield_now();
@@ -961,7 +961,7 @@ fn tracks_of(bytes: &[u8]) -> Vec<(Map, Vec<Unit>)> {
         }
     }
     split.end(0).expect("ended");
-    while (0..split.outputs()).any(|output| !split.ended(output)) || split.outputs() == 0 {
+    while split.reading() {
         split.check().expect("a container that can be read");
         take(&mut split, &mut packets);
         std::thread::yield_now();

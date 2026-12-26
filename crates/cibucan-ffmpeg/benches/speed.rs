@@ -450,7 +450,7 @@ fn main() {
                     "-c:v",
                     &encoder.name,
                     "-rate_control",
-                    "cbr",
+                    "pc_vbr",
                     "-hw_encoding",
                     "1",
                     "-b:v",

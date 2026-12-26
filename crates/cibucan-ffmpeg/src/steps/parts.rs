@@ -46,6 +46,12 @@ fn again(error: &ffmpeg::Error) -> bool {
     matches!(error, ffmpeg::Error::Other { errno } if *errno == EAGAIN)
 }
 
+/// Whether an encoder's packet holds nothing: Media Foundation's encoders give one now and then. There is nothing
+/// to write, and a container refuses it.
+fn nothing_in(packet: &ffmpeg::Packet) -> bool {
+    packet.size() == 0
+}
+
 /// How long each call of one part's work took, in nanoseconds, kept in memory made once.
 #[derive(Debug, Clone)]
 pub struct Timing {
@@ -677,6 +683,16 @@ impl Split {
             timing,
         })
     }
+
+    /// Whether more may come: its head not read yet, or an output not ended. One look, under one lock: the head
+    /// may come between two looks at the count of outputs.
+    pub(crate) fn reading(&self) -> bool {
+        let state = self.shared.state();
+        (state.outputs.is_empty() && !state.done)
+            || !(state.done
+                && state.failed.is_none()
+                && state.outputs.iter().all(|(units, _)| units.is_empty()))
+    }
 }
 
 fn split(shared: &Arc<SplitShared>, timing: &Mutex<Timing>) -> Result<(), String> {
@@ -1084,6 +1100,12 @@ impl Decode {
             cibucan::error::unsupported(&format!("no decoder for `{}` here", packets.codec))
         })?;
         let picture = packets.medium == medium::PICTURE;
+        if !picture && packets.medium != medium::SOUND {
+            return Err(cibucan::error::unsupported(&format!(
+                "a decoder takes pictures and sound, not a track of {} (`{}`)",
+                packets.medium, packets.codec
+            )));
+        }
         let setup = packets.setup.as_ref().map_or(&[][..], AsRef::as_ref);
         let parameters = raw::parameters_of(
             id,
@@ -2347,9 +2369,15 @@ impl Encode {
             u64::from(frame.width()) * u64::from(frame.height()) * u64::from(rate) / 1000 / 10
         });
         made.set_bit_rate(usize::try_from(bit_rate).unwrap_or(usize::MAX));
+        let mut flags = codec::flag::Flags::empty();
         if self.asked.global_header {
-            made.set_flags(codec::flag::Flags::GLOBAL_HEADER);
+            flags |= codec::flag::Flags::GLOBAL_HEADER;
         }
+        // Pictures of two fields are coded as fields, as they came.
+        if frame.is_interlaced() {
+            flags |= codec::flag::Flags::INTERLACED_DCT | codec::flag::Flags::INTERLACED_ME;
+        }
+        made.set_flags(flags);
         if let Some(b_frames) = self.asked.b_frames {
             made.set_max_b_frames(usize::try_from(b_frames).unwrap_or(0));
         }
@@ -2370,7 +2398,9 @@ impl Encode {
             "libsvtav1" => options.set("preset", "10"),
             "libopenh264" => options.set("allow_skip_frames", "0"),
             "h264_mf" | "hevc_mf" | "av1_mf" => {
-                options.set("rate_control", "cbr");
+                // Peak-constrained: the rate is a ceiling. Under `cbr` (and its default) a device's encoder skips
+                // pictures to keep it, giving packets of nothing.
+                options.set("rate_control", "pc_vbr");
                 options.set("hw_encoding", "1");
             }
             _ => {}
@@ -2514,6 +2544,7 @@ impl Encode {
                 .map_err(|why| failed("the encoder's end", why))?;
             loop {
                 match encoder.receive_packet(&mut self.packet) {
+                    Ok(()) if nothing_in(&self.packet) => {}
                     Ok(()) => {
                         let unit = raw::packet_unit(&mut self.packet).ok_or_else(|| {
                             cibucan::error::internal("a packet does not fit a unit")
@@ -2616,6 +2647,7 @@ impl Encode {
                 .map_err(|why| failed("encoding", why))?;
             loop {
                 match encoder.receive_packet(&mut self.packet) {
+                    Ok(()) if nothing_in(&self.packet) => {}
                     Ok(()) => {
                         let unit = raw::packet_unit(&mut self.packet).ok_or_else(|| {
                             cibucan::error::internal("a packet does not fit a unit")
@@ -2651,6 +2683,9 @@ impl Encode {
                     return Ok(());
                 }
                 Err(error) => return Err(failed("encoding", error)),
+            }
+            if nothing_in(&self.packet) {
+                continue;
             }
             if self.setup_later {
                 self.setup_from_first_packet();
@@ -3031,7 +3066,7 @@ impl Join {
             let parameters = raw::parameters_of(
                 id,
                 picture.then(|| (described.width.unwrap_or(0), described.height.unwrap_or(0))),
-                (!picture).then(|| {
+                (described.medium == medium::SOUND).then(|| {
                     (
                         described.sample_rate.unwrap_or(48_000),
                         described.channels.unwrap_or(2),
