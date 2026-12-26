@@ -53,9 +53,13 @@ pub struct OutletInfo {
     pub title: String,
     /// The media type of what is at [`entry`](OutletInfo::entry): what a client asks for it by.
     pub format: String,
+    /// The other media types it is asked for by.
+    #[map(default)]
+    pub also: Vec<String>,
     /// The name a client is sent to first.
     pub entry: String,
-    /// The media types of the pieces it takes; a pattern (`text/*`) is allowed.
+    /// The media types of the pieces it takes; a pattern (`text/*`) is allowed. Only the type is compared: what follows
+    /// a `;` in [`Rendition::format`], such as its codecs, is left out.
     pub takes: Vec<String>,
     /// Whether it hands out an item that is still being made.
     #[map(default)]

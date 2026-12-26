@@ -103,7 +103,7 @@ pub enum Answer {                                       // as a map: tag `answer
 
 - An outlet keeps nothing between two calls: any copy of it, on any machine, answers the same for the same listing.
 - Busy, refused and failed are the host's to say. An item the outlet cannot hand out is unsupported.
-- `OutletInfo { id, title, format, entry, takes, live, whole, options }`; `Asked { name, query, options }`.
+- `OutletInfo { id, title, format, also, entry, takes, live, whole, options }`; `Asked { name, query, options }`.
 - `Item { renditions, live, length_ms, query, now_unix_ms, clock }`; `Rendition { id, format, facts: Map, tracks:
   Vec<Track>, beside, query }`; `Track { kind, facts: Map }`. The names of facts and kinds of tracks belong to whoever
   defines the format; a host passes them on unread.
