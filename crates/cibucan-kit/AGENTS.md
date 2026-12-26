@@ -24,6 +24,8 @@ stream ends. `Fallback` hands it on to each session it runs on.
   nobody reads stops the child;
   `holding(value)` keeps a value alive as long as the session; `id()`. `end_input` closes its standard input; `close`
   and drop kill it.
+- `each_line(from, each)`: what a process says, line by line, to its end: no byte ends it (what is no UTF-8 is U+FFFD), and
+  64 KiB of a line are kept.
 - `PipedSession::spawn(name, info, work)`: `work(PipeReader, PipeWriter) -> Result<(), String>` on a thread.
 - `ReaderSession::spawn(..)`, `Quiet`: output from a reader.
 - `beside(name) -> Option<PathBuf>`: a program installed beside the running one.

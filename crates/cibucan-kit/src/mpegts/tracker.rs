@@ -257,8 +257,11 @@ impl TsTracker {
         };
         let starts = packet[1] & 0x40 != 0;
         if starts {
-            // The first payload byte says how far in the section starts.
-            let Some(section) = payload.get(1 + usize::from(payload[0])..) else {
+            // The first payload byte says how far in the section starts; an adaptation field may leave none.
+            let section = payload
+                .first()
+                .and_then(|pointer| payload.get(1 + usize::from(*pointer)..));
+            let Some(section) = section else {
                 self.building.remove(&pid);
                 return;
             };
@@ -446,6 +449,24 @@ pub(crate) mod tests {
 
     fn video(counter: u8) -> Vec<u8> {
         packet(0x100, false, counter, &[counter; 16])
+    }
+
+    #[test]
+    fn a_table_packet_whose_adaptation_field_leaves_no_payload_is_passed_over() {
+        let mut tracker = TsTracker::new();
+        for pid in [PAT_PID, 0x30] {
+            // The table announces the map's PID, so that its packets are looked into as well.
+            tracker.push(&pat(0, 0x30));
+            for length in 176..=255u8 {
+                let mut full = packet(pid, true, 0, &[]);
+                full[3] = 0x30;
+                full[4] = length;
+                tracker.push(&full);
+            }
+        }
+        tracker.push(&pat(1, 0x30));
+        let (_, preamble) = tracker.push(&pmt(0x30, 1));
+        assert!(preamble.is_some(), "the stream is still followed");
     }
 
     /// The start of a frame on `pid`, shown at `ticks` of the 90 kHz

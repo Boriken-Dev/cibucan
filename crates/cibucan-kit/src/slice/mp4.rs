@@ -136,6 +136,22 @@ fn read_box<R: Read + Seek>(file: &mut R, top: &Top) -> Result<Vec<u8>, SliceErr
     Ok(bytes)
 }
 
+/// Reads `range` of the file, if any, onto the end of `made`.
+fn read_onto<R: Read + Seek>(
+    file: &mut R,
+    range: Option<Range<u64>>,
+    made: &mut Vec<u8>,
+) -> Result<(), SliceError> {
+    let Some(range) = range.filter(|range| !range.is_empty()) else {
+        return Ok(());
+    };
+    file.seek(SeekFrom::Start(range.start))?;
+    let from = made.len();
+    made.resize(from + (range.end - range.start) as usize, 0);
+    file.read_exact(&mut made[from..])?;
+    Ok(())
+}
+
 /// A box inside another, by where it lies in the bytes read.
 #[derive(Debug, Clone)]
 struct Inner {
@@ -1033,18 +1049,19 @@ impl<R: Read + Seek> Fragments<R> {
         let mut made = header(trafs(&offsets), self.sequence);
         made.extend_from_slice(&((bytes + 8) as u32).to_be_bytes());
         made.extend_from_slice(b"mdat");
-        let mut place = None;
-        for (_, run) in runs {
-            for sample in run {
-                if place != Some(sample.offset) {
-                    self.file.seek(SeekFrom::Start(sample.offset))?;
+        // Samples that lie side by side in the file are read together: a file may be far away.
+        let mut beside: Option<Range<u64>> = None;
+        for sample in runs.iter().flat_map(|(_, run)| run) {
+            let end = sample.offset + u64::from(sample.size);
+            match &mut beside {
+                Some(range) if range.end == sample.offset => range.end = end,
+                _ => {
+                    let read = beside.replace(sample.offset..end);
+                    read_onto(&mut self.file, read, &mut made)?;
                 }
-                let from = made.len();
-                made.resize(from + sample.size as usize, 0);
-                self.file.read_exact(&mut made[from..])?;
-                place = Some(sample.offset + u64::from(sample.size));
             }
         }
+        read_onto(&mut self.file, beside, &mut made)?;
         Ok(made)
     }
 }

@@ -5,7 +5,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::any::Any;
 use core::time::Duration;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, sync_channel};
@@ -18,6 +18,7 @@ use cibucan_media::{SessionInfo, error};
 
 use crate::ReaderSession;
 use crate::feed::{Fed, Taken};
+use crate::said::each_line;
 use crate::told::Told;
 
 /// How many lines of standard error are kept for an error message.
@@ -107,13 +108,13 @@ impl ProcessSession {
             thread("stderr").spawn(move || {
                 // Dropped when this thread ends, which is the signal.
                 let _reading = reading;
-                for line in BufReader::new(stderr_pipe).lines().map_while(Result::ok) {
+                each_line(stderr_pipe, |line| {
                     let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
                     if kept.len() == STDERR_LINES {
                         kept.pop_front();
                     }
-                    kept.push_back(line);
-                }
+                    kept.push_back(line.to_string());
+                });
             })?;
             Ok::<_, std::io::Error>(input)
         })();
