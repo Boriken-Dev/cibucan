@@ -59,6 +59,9 @@ loop {
 }
 ```
 
+At the stream's end `captions.finish()` answers what its last pictures change: a few are held until it is known that
+none is shown before them.
+
 The same as a program, for a stream on standard input:
 
 ```bash

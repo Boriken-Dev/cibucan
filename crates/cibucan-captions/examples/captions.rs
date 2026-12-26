@@ -7,7 +7,15 @@
 
 use std::io::Read;
 
-use cibucan_captions::Captions;
+use cibucan_captions::{Caption, Captions};
+
+fn print(changes: Vec<Caption>) {
+    for caption in changes {
+        let seconds = caption.time_ms as f64 / 1000.0;
+        let service = caption.service.to_string();
+        println!("{seconds:10.3}  {service:5}  {}", caption.lines.join(" | "));
+    }
+}
 
 fn main() -> std::io::Result<()> {
     let mut captions = Captions::new();
@@ -16,12 +24,9 @@ fn main() -> std::io::Result<()> {
     loop {
         let read = input.read(&mut chunk)?;
         if read == 0 {
+            print(captions.finish());
             return Ok(());
         }
-        for caption in captions.push(&chunk[..read]) {
-            let seconds = caption.time_ms as f64 / 1000.0;
-            let service = caption.service.to_string();
-            println!("{seconds:10.3}  {service:5}  {}", caption.lines.join(" | "));
-        }
+        print(captions.push(&chunk[..read]));
     }
 }

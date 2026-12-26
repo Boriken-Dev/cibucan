@@ -35,6 +35,7 @@ impl Captions {
     pub fn new() -> Captions;                // has seen nothing
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Caption>;
     pub fn picture(&mut self, codec: ts::Codec, time_90k: u64, data: &[u8]) -> Vec<Caption>;
+    pub fn finish(&mut self) -> Vec<Caption>;    // at the stream's end: what the last pictures change; begins anew
 }
 ```
 
@@ -62,7 +63,7 @@ impl Captions {
 ## ts
 
 ```rust
-pub enum Codec { Mpeg2, H264 }               // Debug, Clone, Copy, PartialEq, Eq
+pub enum Codec { Mpeg2, H264 }               // non_exhaustive; Debug, Clone, Copy, PartialEq, Eq
 pub struct Picture {                         // Debug, Clone, PartialEq, Eq
     pub codec: Codec,
     pub time_90k: u64,                       // when it is shown; the picture before's, for one that does not say
@@ -71,6 +72,7 @@ pub struct Picture {                         // Debug, Clone, PartialEq, Eq
 pub struct Pictures { .. }                   // Debug, Default
 impl Pictures {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Picture>;   // the pictures these bytes complete
+    pub fn finish(&mut self) -> Option<Picture>;            // the one still open, at the stream's end
 }
 ```
 

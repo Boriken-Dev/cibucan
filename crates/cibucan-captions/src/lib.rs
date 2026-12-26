@@ -188,7 +188,7 @@ impl Captions {
         let pairs = picture::all(codec, data);
         self.arrived += 1;
         let (run, latest) = self.run;
-        self.run = match time_90k + STEP_90K < latest {
+        self.run = match time_90k.saturating_add(STEP_90K) < latest {
             true => (run + 1, time_90k),
             false => (run, latest.max(time_90k)),
         };
@@ -200,27 +200,47 @@ impl Captions {
         });
         let mut changes = Vec::new();
         while self.held.len() > REORDERED {
-            let Some(next) = self.held.pop() else { break };
-            for pair in next.pairs {
-                for (service, lines) in self.take(pair) {
-                    if self.shown.get(&service) == Some(&lines) {
-                        continue;
-                    }
-                    // A screen never written on has not changed by
-                    // being empty.
-                    if lines.is_empty() && !self.shown.contains_key(&service) {
-                        continue;
-                    }
-                    self.shown.insert(service, lines.clone());
-                    changes.push(Caption {
-                        time_ms: next.time / 90,
-                        service,
-                        lines,
-                    });
-                }
-            }
+            self.next(&mut changes);
         }
         changes
+    }
+
+    /// Answers what the last pictures change, which are held until it is
+    /// known that none is shown before them. For a stream that has
+    /// ended; what is pushed after is of another.
+    pub fn finish(&mut self) -> Vec<Caption> {
+        let mut changes = Vec::new();
+        if let Some(last) = self.pictures.finish() {
+            changes.extend(self.picture(last.codec, last.time_90k, &last.data));
+        }
+        while !self.held.is_empty() {
+            self.next(&mut changes);
+        }
+        *self = Captions::new();
+        changes
+    }
+
+    /// Reads the pairs of the held picture that is shown first.
+    fn next(&mut self, changes: &mut Vec<Caption>) {
+        let Some(next) = self.held.pop() else { return };
+        for pair in next.pairs {
+            for (service, lines) in self.take(pair) {
+                if self.shown.get(&service) == Some(&lines) {
+                    continue;
+                }
+                // A screen never written on has not changed by being
+                // empty.
+                if lines.is_empty() && !self.shown.contains_key(&service) {
+                    continue;
+                }
+                self.shown.insert(service, lines.clone());
+                changes.push(Caption {
+                    time_ms: next.time / 90,
+                    service,
+                    lines,
+                });
+            }
+        }
     }
 
     /// Takes one pair. Answers the screens it may have changed.

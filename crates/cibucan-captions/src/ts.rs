@@ -15,6 +15,7 @@ const HEAD: usize = 16 * 1024;
 
 /// How a picture is coded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Codec {
     /// MPEG-2 video.
     Mpeg2,
@@ -110,6 +111,11 @@ impl Pictures {
         }
         self.rest = stream.split_off(at);
         done
+    }
+
+    /// The picture still open, once the stream has ended.
+    pub fn finish(&mut self) -> Option<Picture> {
+        self.open.take()
     }
 
     /// The first program that is not the network's own table.

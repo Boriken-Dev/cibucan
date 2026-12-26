@@ -128,7 +128,13 @@ impl Screen {
             self.last = Some((first, second));
             // The other channel of the field is another service.
             self.ours = (first & 0x08 != 0) == self.second;
-            return self.ours && self.command((first & 0x07) | 0x10, second);
+            let first = match ((first & 0x07) | 0x10, second) {
+                // What the first field says with 0x14 the second says
+                // with 0x15.
+                (0x15, 0x20..=0x2f) => 0x14,
+                (first, _) => first,
+            };
+            return self.ours && self.command(first, second);
         }
         self.last = None;
         if first < 0x10 {
