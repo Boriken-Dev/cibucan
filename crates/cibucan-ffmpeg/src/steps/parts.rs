@@ -190,6 +190,23 @@ pub(crate) fn same_sound(old: &Map, new: &Map) -> bool {
     }
 }
 
+/// Whether a track written as `old` may go on as `new`: the same codec, setup, size, rate and channels and clock.
+/// Pictures in a transport stream carry their setup and size in the stream itself (`in_band`), so there the codec
+/// and clock alone must hold; its sound is written with a header made from the first setup, so not sound.
+pub(crate) fn same_track(old: &PacketDescription, new: &PacketDescription, in_band: bool) -> bool {
+    if old.codec != new.codec || old.medium != new.medium || old.time_base != new.time_base {
+        return false;
+    }
+    if in_band && old.medium == medium::PICTURE {
+        return true;
+    }
+    old.setup == new.setup
+        && old.width == new.width
+        && old.height == new.height
+        && old.sample_rate == new.sample_rate
+        && old.channels == new.channels
+}
+
 /// The descriptions a part's output said, each from the unit it begins at, so a run tells a change in its place:
 /// [`Part::changes`] counts one when the next unit to be taken is the first of a new one, and [`Part::describe`]
 /// says the description of the last unit taken (the first, before any).
@@ -243,11 +260,6 @@ impl Telling {
         self.said
             .front()
             .map(|(_, description)| description.clone())
-    }
-
-    /// The description units are made under now.
-    pub(crate) fn last(&self) -> Option<&Map> {
-        self.said.back().map(|(_, description)| description)
     }
 
     /// Changes reached by the next unit to be taken.
@@ -1632,7 +1644,10 @@ pub(crate) struct Filter {
     packer: Packer,
     finished: bool,
     flushed: bool,
-    description: Option<Map>,
+    /// What its output said, each from the unit it begins at.
+    telling: Telling,
+    /// The graph is new: its first frame says the output's description again, a change only if it differs.
+    fresh: bool,
     timing: Timing,
     copying: Timing,
 }
@@ -1651,7 +1666,8 @@ impl Filter {
             packer: Packer::new(),
             finished: false,
             flushed: false,
-            description: None,
+            telling: Telling::default(),
+            fresh: true,
             timing: Timing::new("filter"),
             copying: Timing::new("copy"),
         }
@@ -1703,10 +1719,16 @@ impl Filter {
     }
 
     fn drain(&mut self) -> Result<(), ProviderError> {
+        self.drain_to(ROOM, false)
+    }
+
+    /// Takes what the graph has until `room` units wait; `retiring`, the graph was told its end to make way for a
+    /// new one, and its end ends nothing.
+    fn drain_to(&mut self, room: usize, retiring: bool) -> Result<(), ProviderError> {
         let Some(graph) = self.graph.as_mut() else {
             return Ok(());
         };
-        while self.out.len() < ROOM && !self.finished {
+        while self.out.len() < room && !self.finished {
             let Some(mut sink) = graph.get("out") else {
                 return Err(cibucan::error::internal("the filters have no way out"));
             };
@@ -1720,6 +1742,7 @@ impl Filter {
             match got {
                 Ok(()) => {}
                 Err(error) if again(&error) => return Ok(()),
+                Err(ffmpeg::Error::Eof) if retiring => return Ok(()),
                 Err(ffmpeg::Error::Eof) => {
                     self.finished = true;
                     return Ok(());
@@ -1727,8 +1750,9 @@ impl Filter {
                 Err(error) => return Err(failed("filtering", error)),
             }
             let time_base = sink.sink().time_base();
+            let fresh = core::mem::take(&mut self.fresh);
             let unit = if self.picture {
-                if self.description.is_none() {
+                if fresh {
                     let rate = self
                         .input
                         .as_ref()
@@ -1740,12 +1764,15 @@ impl Filter {
                         .find(|limit| limit.property == picture_property::FRAME_RATE)
                         .and_then(number)
                         .and_then(|rate| u32::try_from(rate).ok());
-                    self.description = Some(picture_description(
-                        &self.picture_frame,
-                        time_base,
-                        held_rate.or(rate),
-                        None,
-                    ));
+                    self.telling.say(
+                        picture_description(
+                            &self.picture_frame,
+                            time_base,
+                            held_rate.or(rate),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 raw::picture_unit(&mut self.picture_frame)
             } else {
@@ -1754,15 +1781,33 @@ impl Filter {
                 } else {
                     &mut self.sound_frame
                 };
-                if self.description.is_none() {
-                    self.description = Some(sound_description(frame, time_base));
+                if fresh {
+                    self.telling.say(sound_description(frame, time_base), false);
                 }
                 raw::sound_unit(frame)
             };
             let unit = unit
                 .ok_or_else(|| cibucan::error::internal("a filtered frame does not fit a unit"))?;
             self.out.push_back(unit);
+            self.telling.made();
         }
+        Ok(())
+    }
+
+    /// Ends the graph made for the input before a change, keeping every frame it still held: the next unit
+    /// builds a graph for the new input.
+    fn retire(&mut self) -> Result<(), ProviderError> {
+        if let Some(graph) = self.graph.as_mut()
+            && let Some(mut source) = graph.get("in")
+        {
+            source
+                .source()
+                .flush()
+                .map_err(|why| failed("the filters' end", why))?;
+        }
+        self.drain_to(usize::MAX, true)?;
+        self.graph = None;
+        self.fresh = true;
         Ok(())
     }
 }
@@ -1784,8 +1829,8 @@ fn graph_of(
 
 impl Part for Filter {
     fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
-        if self.graph.is_some()
-            && let Some(now) = &self.input
+        if let Some(now) = &self.input
+            && now != description
         {
             let same = if self.picture {
                 same_pictures(now, description)
@@ -1793,10 +1838,12 @@ impl Part for Filter {
                 same_sound(now, description)
             };
             if !same {
-                return Err(cibucan::error::unsupported(
-                    "filters made for one size or rate take no other",
-                ));
+                // A new size, layout or rate: the graph made for the old gives what it holds, and one is built for
+                // the new at its first unit.
+                self.retire()?;
             }
+            // Its output is said again at the next frame, and is a change only if it differs.
+            self.fresh = true;
         }
         self.input = Some(description.clone());
         Ok(())
@@ -1910,7 +1957,11 @@ impl Part for Filter {
         if self.out.is_empty() {
             self.drain()?;
         }
-        Ok(self.out.pop_front())
+        let unit = self.out.pop_front();
+        if unit.is_some() {
+            self.telling.taken();
+        }
+        Ok(unit)
     }
 
     fn ended(&self, _output: u32) -> bool {
@@ -1918,7 +1969,11 @@ impl Part for Filter {
     }
 
     fn describe(&self, _output: u32) -> Option<Map> {
-        self.description.clone()
+        self.telling.describe()
+    }
+
+    fn changes(&self, _output: u32) -> u64 {
+        self.telling.changes()
     }
 
     fn timings(&self) -> Vec<Timing> {
@@ -2258,7 +2313,10 @@ impl Encode {
     /// Ends the encoder of pictures open now, keeping every packet it still held: it is opened anew at the next
     /// picture, which begins anew, and the description it then says is told after the last packet of this one.
     fn finish_encoder(&mut self) -> Result<(), ProviderError> {
-        if let Some(graph) = self.convert.as_mut() {
+        if let Some(Encoder::Sound(_)) = self.encoder {
+            // What the conversion holds goes to the encoder first.
+            self.send_sound(None)?;
+        } else if let Some(graph) = self.convert.as_mut() {
             if let Some(mut source) = graph.get("in") {
                 let _ = source.source().flush();
             }
@@ -2272,7 +2330,11 @@ impl Encode {
                 }
             }
         }
-        if let Some(Encoder::Picture(encoder)) = self.encoder.as_mut() {
+        if let Some(encoder) = self.encoder.as_mut() {
+            let encoder: &mut encoder::Encoder = match encoder {
+                Encoder::Picture(encoder) => encoder,
+                Encoder::Sound(encoder) => encoder,
+            };
             encoder
                 .send_eof()
                 .map_err(|why| failed("the encoder's end", why))?;
@@ -2385,6 +2447,7 @@ impl Encode {
                             cibucan::error::internal("a packet does not fit a unit")
                         })?;
                         self.out.push_back(unit);
+                        self.made += 1;
                     }
                     Err(ffmpeg::Error::Eof) => break,
                     Err(error) if again(&error) => break,
@@ -2459,9 +2522,15 @@ impl Part for Encode {
                 same_sound(now, description)
             };
             if !same {
-                return Err(cibucan::error::unsupported(
-                    "an encoder open on one size or rate takes no other",
-                ));
+                if self.asked.global_header {
+                    // The setup was said once, up front, for a container: a new one would need a new container.
+                    return Err(cibucan::error::unsupported(
+                        "an encoder whose setup was said once takes no other size or rate",
+                    ));
+                }
+                // The setup is in the stream: the encoder gives what it holds and opens anew at the next unit,
+                // which begins anew, its description told after the last packet of the old.
+                self.finish_encoder()?;
             }
         }
         let time_base = if self.picture {
@@ -2882,10 +2951,21 @@ impl Part for Join {
         let packets = PacketDescription::of(description)
             .ok_or_else(|| cibucan::error::bad_value("a container takes packets"))?;
         let at = input as usize;
-        if at < self.inputs.len() && self.inputs[at].is_none() {
-            self.input_bases[at] = rational_of(packets.time_base);
-            self.inputs[at] = Some(packets);
+        if at >= self.inputs.len() {
+            return Err(cibucan::error::not_found("no such input"));
         }
+        if let Some(now) = &self.inputs[at] {
+            // A track is written once: a second description is taken only when what was written still holds.
+            if !same_track(now, &packets, self.container == "mpegts") {
+                return Err(cibucan::error::unsupported(&format!(
+                    "a {} track was written as `{}`: it takes no other codec, setup, size, rate or channels",
+                    self.essence, now.codec
+                )));
+            }
+            return Ok(());
+        }
+        self.input_bases[at] = rational_of(packets.time_base);
+        self.inputs[at] = Some(packets);
         if !self.begun
             && self
                 .inputs
