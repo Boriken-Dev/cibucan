@@ -324,7 +324,8 @@ fn target<'a>(cuts: impl Iterator<Item = &'a Pieces>) -> u64 {
         .map(|pieces| {
             let listed = pieces.pieces.iter().map(|piece| piece.length_ms).max();
             let making = pieces.making.as_ref().map(|making| lasts(&making.parts));
-            listed.max(making).max(pieces.even_ms).unwrap_or(0)
+            let held = pieces.even_ms.max(pieces.longest_ms);
+            listed.max(making).max(held).unwrap_or(0)
         })
         .max()
         .unwrap_or(0);

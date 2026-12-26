@@ -196,6 +196,9 @@ pub struct Pieces {
     pub zero_unix_ms: Option<i64>,
     /// How many pieces that began the clock again are listed no more; none where the host does not count.
     pub jumps: Option<u64>,
+    /// The longest a piece has been or will be, listed or not, where the host keeps it: what a list has said of its
+    /// longest may not become less once that piece has left it.
+    pub longest_ms: Option<u64>,
 }
 
 /// One piece of a rendition.

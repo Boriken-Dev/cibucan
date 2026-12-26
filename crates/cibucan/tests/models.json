@@ -1937,6 +1937,14 @@
         ],
         "minimum": 0,
         "maximum": 18446744073709551615
+      },
+      "longest_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
       }
     },
     "additionalProperties": false,

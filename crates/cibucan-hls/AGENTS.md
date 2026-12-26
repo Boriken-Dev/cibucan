@@ -42,8 +42,9 @@ pub fn playlist(item: &Item, id: &str, cuts: &Cuts) -> Option<String>;  // cuts:
 - `BANDWIDTH` is the peak of the variant with the largest of what plays beside it; where only an average is known it
   stands there. `AVERAGE-BANDWIDTH` is written only when the variant and its sound all say one.
 - `RESOLUTION` is written for every variant of pictures or for none.
-- `TARGETDURATION` is the longest of every listed rendition's pieces, `even_ms` and the piece being made, so that all
-  playlists of an item say one. A host that must keep it from changing keeps `even_ms` at the longest.
+- `TARGETDURATION` is the longest of every listed rendition's pieces, `even_ms`, `longest_ms` and the piece being made, so
+  that all playlists of an item say one. The format has it never change: a live host states `longest_ms`, or it comes
+  down when the longest piece leaves the list.
 - A rendition's pieces cut alike with others are dated from the earliest of their zeros. Pieces from before the last
   jump of the clock have no date: only the newest zero is known.
 - A live playlist says `EXT-X-DISCONTINUITY-SEQUENCE` from `Pieces::jumps` when that is over 0. A host that does not

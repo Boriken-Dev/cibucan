@@ -808,6 +808,21 @@ fn every_playlist_of_an_item_has_one_target_duration() {
 }
 
 #[test]
+fn a_target_duration_stays_when_the_longest_piece_has_left() {
+    let now = live(vec![video("main", 1280, 720, 9)]);
+    let target = |longest_ms| {
+        let cut = Pieces {
+            longest_ms,
+            ..pieces(&[2000, 2000])
+        };
+        playlist(&now, "main", &all(&now, &cut)).expect("listed")
+    };
+    assert_line(&target(None), "#EXT-X-TARGETDURATION:2");
+    assert_line(&target(Some(5100)), "#EXT-X-TARGETDURATION:6");
+    assert_line(&target(Some(1000)), "#EXT-X-TARGETDURATION:2");
+}
+
+#[test]
 fn a_live_list_counts_the_jumps_that_left_it() {
     let now = live(vec![video("main", 1280, 720, 9)]);
     let list = |item: &Item, jumps| {

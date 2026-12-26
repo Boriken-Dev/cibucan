@@ -108,8 +108,9 @@ pub enum Answer {                                       // as a map: tag `answer
   Vec<Track>, beside, query }`; `Track { kind, facts: Map }`. The names of facts and kinds of tracks belong to whoever
   defines the format; a host passes them on unread. A host should always list a rendition's `tracks`: with none, an
   outlet goes by the format's type alone and takes it for one kind, with no error.
-- `Pieces { pieces, making: Option<Making>, ended, even_ms, part_ms, zero_unix_ms, jumps: Option<u64> }` (`jumps`:
-  how many pieces that began the clock again are listed no more); `Piece { number, start_ms, length_ms, jumped,
+- `Pieces { pieces, making: Option<Making>, ended, even_ms, part_ms, zero_unix_ms, jumps: Option<u64>,
+  longest_ms }` (`jumps`: how many pieces that began the clock again are listed no more; `longest_ms`: the longest a piece
+  has been or will be); `Piece { number, start_ms, length_ms, jumped,
   parts }`; `Making { number, start_ms, parts, full }`; `Part { length_ms, begins }`.
 - An item that is whole lists every piece, made or not. Renditions need not be cut at the same places.
 - A client can read a piece with nothing before it but the rendition's start, unless its first part says it does not
