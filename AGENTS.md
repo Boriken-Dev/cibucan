@@ -11,6 +11,7 @@ the repository fits together and how to work in it.
 | `crates/cibucan-media/` | media on top of the core: formats, limits, typed views over a unit, the byte session kind, `plan` |
 | `crates/cibucan-kit/` | sessions over processes and threads, fallback across devices, trackers, the 2 s cutter, slicing, `ByteStep` |
 | `crates/cibucan-ffmpeg/` | the FFmpeg engine, its `plugin/` (one `providers!` line) and its worker and stand-in programs |
+| `crates/cibucan-mf/` | the Media Foundation decoder engine for Windows, its `plugin/` and `examples/`; it builds elsewhere and says why it decodes nothing |
 | `crates/cibucan-pictures/` | still pictures through the `image` crate, and its `plugin/` |
 | `crates/cibucan-text/` | lines of text, split by a key into outputs found while running, and its `plugin/` |
 | `testing/plugins/` | plugin libraries the proofs load: an invented form known to two of them, a pass-through step |
@@ -23,7 +24,8 @@ the repository fits together and how to work in it.
 
 - The core names no medium, no file type and no engine; `tests/flows.rs` greps for such words. Media lives in
   `cibucan-media`; a quality profile, a device id's syntax and FFmpeg's names stay in the FFmpeg crate.
-- `unsafe` lives only in `crates/cibucan/src/raw.rs`, each block with its reason; a test holds that list.
+- `unsafe` lives only in `crates/cibucan/src/raw.rs` and, in `crates/cibucan-mf/src/mf/`, in the modules that call
+  Windows, each block with its reason; a test in each crate holds that list.
 - An engine depends on `cibucan`, and on `cibucan-media` and `cibucan-kit` when it works on media or bytes sessions.
 - Guatiao is pinned by commit, and declares `links`: one build holds one revision.
 - `include/*.kinds.json` are generated: `CIBUCAN_WRITE_KINDS=1 cargo test -p cibucan --test flows` and

@@ -159,6 +159,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cibucan-mf"
+version = "0.0.0"
+dependencies = [
+ "cibucan",
+ "cibucan-media",
+ "windows",
+]
+
+[[package]]
+name = "cibucan-mf-plugin"
+version = "0.0.0"
+dependencies = [
+ "cibucan",
+ "cibucan-mf",
+]
+
+[[package]]
 name = "cibucan-pictures"
 version = "0.0.0"
 dependencies = [

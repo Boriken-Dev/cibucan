@@ -49,11 +49,14 @@ All notable changes to this project are documented here. The format is based on
   `request::GIVE_HELD`. A unit shown rather than read (`Unit::present`, the owner table's `present`) on a `Target`
   a run is opened with (`Step::open_to`). `testing::suite`, the rules any engine is accepted by, and
   `testing::within`, a test failing with words rather than hanging. An example of a run driven on the caller's own
-  thread; the bench measures feed to drain through `Chain` and inline.
+  thread; the bench measures feed to drain through `Chain` and inline. What a lent slot holds, and that a run which
+  does not write there puts its own unit in it (`Batch` does); what follows `GIVE_HELD`; a target may be the device a
+  run makes its surfaces on. The suite holds no more units than a run lets out.
 - `cibucan-media`: pictures described well enough to show: `bgra8`, 4:2:2, 4:4:4 and 10-bit layouts; matrix, range,
   primaries and transfer; the visible part; a pixel's shape and how to turn it; the device, readers and how many
   units may be held; what an alpha means, and `opaque` for a device's private format. `surface` names the surface
-  kinds (`d3d11`, `cvpixelbuffer`, `ahardwarebuffer`, `mediacodec_output`) and fences once.
+  kinds (`d3d11`, `cvpixelbuffer`, `ahardwarebuffer`, `mediacodec_output`) and fences once, and
+  `target::D3D11_DEVICE`, an application's own device. `PictureDetail::damaged`, a picture its decoder made part of up.
   `SoundDescription` says where each channel is heard and its samples' formats, 24-bit ones included.
   `PacketDescription` says when packets stand alone, how H.264 and HEVC are framed, and their colour;
   `property::BIT_RATE`, `request::KEY_FRAME`; `TimeBase::{millis, place}`.
@@ -64,6 +67,10 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: `steps::sample` makes interlaced, 10-bit and uneven-rate pictures, AC-3 5.1, several sound tracks
   and subtitles, and `sample::probe` reads a container back (counts and times per track); `tests/inputs.rs` runs
   such inputs whole, in this process and in the worker.
+- `cibucan-mf`: a decoder engine on Windows' Media Foundation (`MfStep`): H.264, HEVC and AV1 through the graphics
+  driver, to memory or to a `d3d11` surface, or on the processor, each an edge of its own; NV12 and P010, colour and
+  shape as the stream states them, a change told at its picture, a key frame asked after damage. The example
+  `mf-decode-speed` measures it.
 
 ### Changed
 

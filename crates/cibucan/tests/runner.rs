@@ -784,3 +784,107 @@ fn the_suite_refuses_a_step_that_ends_before_giving_what_it_holds() {
         assert!(failed.contains("gave nothing"), "{failed}");
     });
 }
+
+/// Gives each unit in one of its own two buffers, and stops while both are out: a device's surfaces.
+struct Bounded {
+    taken: alloc::collections::VecDeque<Unit>,
+    pool: Pool,
+    ended: bool,
+    signal: Arc<cibucan::guatiao::library::Object<dyn cibucan::Signal>>,
+}
+
+impl cibucan::Flow for Bounded {
+    fn poll(&mut self) -> u32 {
+        match (self.taken.is_empty(), self.ended) {
+            (false, _) => cibucan::readiness::OUTPUT,
+            (true, true) => cibucan::readiness::OUTPUT | cibucan::readiness::ENDED,
+            (true, false) => cibucan::readiness::ROOM,
+        }
+    }
+
+    fn offer(
+        &mut self,
+        _input: u32,
+        units: &mut cibucan::unit::Batch<'_>,
+    ) -> Result<u64, ProviderError> {
+        if self.taken.len() >= 2 {
+            return Ok(cibucan::moved::FULL);
+        }
+        let Some(unit) = units.take(0) else {
+            return Ok(0);
+        };
+        self.taken.push_back(unit);
+        Ok(1)
+    }
+
+    fn pull(
+        &mut self,
+        _output: u32,
+        units: &mut cibucan::unit::Batch<'_>,
+    ) -> Result<u64, ProviderError> {
+        if self.taken.is_empty() {
+            return Ok(if self.ended { cibucan::moved::ENDED } else { 0 });
+        }
+        let Some(mut own) = self.pool.take() else {
+            return Ok(0);
+        };
+        let from = self.taken.pop_front().expect("one is there");
+        own.set_place(from.start(), from.length());
+        units.put(own).expect("room");
+        self.signal.wake();
+        Ok(1)
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        self.ended = true;
+        self.signal.wake();
+        Ok(())
+    }
+
+    fn outputs(&mut self) -> u32 {
+        1
+    }
+
+    fn describe(&mut self, _output: u32) -> Result<Map, ProviderError> {
+        Ok(Map::new())
+    }
+
+    fn cancel(&mut self) {
+        self.taken.clear();
+        self.ended = true;
+    }
+}
+
+struct BoundedStep;
+
+impl Step for BoundedStep {
+    fn edges(&self) -> Result<cibucan::Edges, ProviderError> {
+        HoldStep {
+            form: "acme.thing".to_string(),
+            room: 2,
+        }
+        .edges()
+    }
+
+    fn open(
+        &self,
+        _open: Open,
+        signal: cibucan::guatiao::library::Object<dyn cibucan::Signal>,
+    ) -> Result<cibucan::guatiao::library::Object<dyn cibucan::Run>, ProviderError> {
+        let signal = Arc::new(signal);
+        let told = Arc::clone(&signal);
+        Ok(cibucan::into_run(Bounded {
+            taken: alloc::collections::VecDeque::new(),
+            pool: Pool::with_return(2, 4, Arc::new(move || told.wake())),
+            ended: false,
+            signal,
+        }))
+    }
+}
+
+#[test]
+fn the_suite_passes_a_step_that_stops_while_its_units_are_held() {
+    within(120, || {
+        cibucan::testing::suite(&BoundedStep, &open_edge("hold"), &|| things(8)).expect("passes");
+    });
+}

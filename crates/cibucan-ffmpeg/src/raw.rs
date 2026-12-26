@@ -498,12 +498,13 @@ pub(crate) fn on_device(frame: &frame::Video) -> bool {
 /// What a frame says of itself, as a unit's detail.
 fn detail_of(frame: *const ffi::AVFrame) -> [u8; 16] {
     // SAFETY: the caller's frame is alive; plain fields are read.
-    let (kind, frame_flags, repeat, duration) = unsafe {
+    let (kind, frame_flags, repeat, duration, errors) = unsafe {
         (
             (*frame).pict_type,
             (*frame).flags,
             (*frame).repeat_pict,
             (*frame).duration,
+            (*frame).decode_error_flags,
         )
     };
     let detail = PictureDetail {
@@ -516,7 +517,8 @@ fn detail_of(frame: *const ffi::AVFrame) -> [u8; 16] {
         interlaced: u8::from(frame_flags & ffi::AV_FRAME_FLAG_INTERLACED != 0),
         top_first: u8::from(frame_flags & ffi::AV_FRAME_FLAG_TOP_FIELD_FIRST != 0),
         repeat: u8::try_from(repeat.max(0)).unwrap_or(u8::MAX),
-        reserved: 0,
+        damaged: u8::from(errors != 0 || frame_flags & ffi::AV_FRAME_FLAG_CORRUPT != 0),
+        reserved: [0; 3],
         duration,
     };
     let mut bytes = [0u8; 16];

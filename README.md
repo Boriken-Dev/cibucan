@@ -25,6 +25,8 @@ medium and no engine; media, FFmpeg, pictures and text are crates on top of it.
 - **[`cibucan-ffmpeg`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-ffmpeg)**: the
   FFmpeg engine, on its libraries or by its `ffmpeg` program, with NVIDIA, Quick Sync, VA-API, VideoToolbox, Media
   Foundation and MediaCodec.
+- **[`cibucan-mf`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-mf)**: H.264, HEVC and AV1 decoded
+  by Windows' Media Foundation, through the graphics driver to memory or to a Direct3D 11 surface.
 
 There is no HTTP server, playlist or shared viewing here: those are a host's.
 
@@ -60,6 +62,7 @@ with its output on the item's clock, and the pieces it is cut into on the two-se
 | `cibucan-kit` | what engines of byte sessions and hosts share |
 | `cibucan-pictures`, `cibucan-text` | two engines, each with its `plugin/` |
 | `cibucan-ffmpeg` | the FFmpeg engine; `plugin/` is the library a host loads |
+| `cibucan-mf` | the Media Foundation decoder engine, for Windows, with its `plugin/` |
 | `examples` | how a host uses it |
 
 Each crate's `AGENTS.md` is its API header.
