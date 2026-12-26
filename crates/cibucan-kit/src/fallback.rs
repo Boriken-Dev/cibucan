@@ -11,6 +11,10 @@
 //!   the same picture;
 //! - otherwise the session ends with why.
 //!
+//! A conversion that took input and gave nothing for [`QUIET`] (or what [`Fallback::quiet_for`] says), while its
+//! output was asked for, has failed: it is left, and gone on from as above. A thread waits for that time on a
+//! condition and wakes the caller's signal when it passes.
+//!
 //! Each failure is told to the caller with the candidate it was on, so a device that fails is not offered again.
 
 use alloc::boxed::Box;
@@ -27,6 +31,12 @@ use crate::segment::EARLY_MS;
 use crate::told::Told;
 use crate::track::{Tracked, Tracker};
 use alloc::sync::Arc;
+use core::time::Duration;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Instant;
+
+/// How long a conversion may give nothing while it is given input and its output is asked for.
+pub const QUIET: Duration = Duration::from_secs(30);
 
 /// How much input is kept, until the first output is handed on, to give a replacement again.
 pub const REPLAY_BYTES: usize = 32 * 1024 * 1024;
@@ -78,6 +88,69 @@ pub struct Fallback {
     resume_ms: Option<u64>,
     /// The signal its caller gave, handed on to each session it runs on; `None` while none was given.
     told: Option<Arc<Told>>,
+    /// How long the conversion may give nothing, since when it took input with nothing out since, and what wakes
+    /// the caller when that time passes.
+    quiet: Duration,
+    taken_since: Option<Instant>,
+    alarm: Option<Alarm>,
+}
+
+/// When an alarm is to wake its signal, and whether its owner is gone; and the condition its thread waits on.
+type Set = (Mutex<(Option<Instant>, bool)>, Condvar);
+
+/// A thread that wakes a signal at a time: set, moved or cleared, and ended with its owner.
+struct Alarm {
+    shared: Arc<Set>,
+}
+
+impl Alarm {
+    fn start(told: Arc<Told>) -> Option<Alarm> {
+        let shared: Arc<Set> = Arc::default();
+        let watched = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("cibucan fallback alarm".to_string())
+            .spawn(move || {
+                let (state, changed) = &*watched;
+                let mut held = state.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    let (at, ended) = *held;
+                    if ended {
+                        return;
+                    }
+                    held = match at {
+                        None => changed.wait(held).unwrap_or_else(PoisonError::into_inner),
+                        Some(at) if Instant::now() >= at => {
+                            held.0 = None;
+                            drop(held);
+                            told.tell();
+                            state.lock().unwrap_or_else(PoisonError::into_inner)
+                        }
+                        Some(at) => {
+                            changed
+                                .wait_timeout(held, at.saturating_duration_since(Instant::now()))
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0
+                        }
+                    };
+                }
+            })
+            .ok()?;
+        Some(Alarm { shared })
+    }
+
+    fn set(&self, at: Option<Instant>) {
+        let (state, changed) = &*self.shared;
+        state.lock().unwrap_or_else(PoisonError::into_inner).0 = at;
+        changed.notify_all();
+    }
+}
+
+impl Drop for Alarm {
+    fn drop(&mut self) {
+        let (state, changed) = &*self.shared;
+        state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        changed.notify_all();
+    }
 }
 
 impl core::fmt::Debug for Fallback {
@@ -129,6 +202,9 @@ impl Fallback {
                         handed_on: false,
                         resume_ms: None,
                         told: None,
+                        quiet: QUIET,
+                        taken_since: None,
+                        alarm: None,
                     });
                 }
                 Err(why) => {
@@ -153,6 +229,32 @@ impl Fallback {
             .unwrap_or(false)
     }
 
+    /// Gives up on a conversion that gives nothing for `quiet` while it takes input, rather than [`QUIET`].
+    #[must_use]
+    pub fn quiet_for(mut self, quiet: Duration) -> Fallback {
+        self.quiet = quiet;
+        self
+    }
+
+    /// The conversion took input: from now, unless it already was, it has `quiet` to give something.
+    fn taken(&mut self) {
+        if self.taken_since.is_none() {
+            let now = Instant::now();
+            self.taken_since = Some(now);
+            if let Some(alarm) = &self.alarm {
+                alarm.set(now.checked_add(self.quiet));
+            }
+        }
+    }
+
+    /// Something came out, or nothing is waited for: no time runs.
+    fn not_waiting(&mut self) {
+        self.taken_since = None;
+        if let Some(alarm) = &self.alarm {
+            alarm.set(None);
+        }
+    }
+
     /// The candidate converting now.
     pub fn current(&self) -> &str {
         &self.current
@@ -162,6 +264,7 @@ impl Fallback {
     fn failing(&mut self, why: String) -> Result<(), ProviderError> {
         (self.failed)(&self.current, &why);
         self.inner = None;
+        self.not_waiting();
         let next_and_replay = !self.handed_on && self.replay.is_some();
         if next_and_replay {
             while let Some(candidate) = self.candidates.pop_front() {
@@ -197,6 +300,15 @@ impl Fallback {
 
     /// Gives a replacement what was written before it, and ends its input when that had ended.
     fn push_replay(&mut self) -> Result<(), ProviderError> {
+        let before = self.replayed;
+        let pushed = self.push_replay_inner();
+        if self.replayed > before {
+            self.taken();
+        }
+        pushed
+    }
+
+    fn push_replay_inner(&mut self) -> Result<(), ProviderError> {
         let (Some(inner), Some(replay)) = (self.inner.as_mut(), self.replay.as_ref()) else {
             return Ok(());
         };
@@ -301,6 +413,9 @@ impl Fallback {
             match inner.read(&mut buffer) {
                 Ok(got) => {
                     let got = usize::try_from(got).unwrap_or(0);
+                    if got > 0 {
+                        self.not_waiting();
+                    }
                     self.take(&buffer[..got]);
                 }
                 Err(why) => self.failing(why.message().to_string())?,
@@ -332,6 +447,7 @@ impl Session for Fallback {
     ) -> Result<bool, ProviderError> {
         let told = Told::new();
         told.set(signal);
+        self.alarm = Alarm::start(Arc::clone(&told));
         self.told = Some(told);
         Ok(self.hand_signal())
     }
@@ -340,7 +456,19 @@ impl Session for Fallback {
         if let State::Again(_) = self.state {
             return Ok(readiness::AGAIN);
         }
+        if self.state == State::Running && !self.ready.is_empty() {
+            // Its output waits for the caller, not for the conversion.
+            self.not_waiting();
+        }
         if self.state == State::Running && self.ready.is_empty() {
+            if let Some(since) = self.taken_since
+                && since.elapsed() >= self.quiet
+            {
+                self.failing(format!(
+                    "it gave nothing for {} s while it took input",
+                    self.quiet.as_secs_f64()
+                ))?;
+            }
             if !self.caught_up() {
                 self.push_replay()?;
             }
@@ -382,6 +510,9 @@ impl Session for Fallback {
         match inner.write(src) {
             Ok(took) => {
                 let took_bytes = usize::try_from(took).unwrap_or(0);
+                if took_bytes > 0 {
+                    self.taken();
+                }
                 if let Some(replay) = self.replay.as_mut() {
                     if replay.len() + took_bytes > REPLAY_BYTES {
                         self.replay = None;
@@ -458,6 +589,7 @@ impl Session for Fallback {
                     self.held_ms = None;
                     self.input_ended = false;
                     self.state = State::Running;
+                    self.not_waiting();
                     return Ok(());
                 }
                 Err(why) => (self.failed)(&candidate, why.message()),

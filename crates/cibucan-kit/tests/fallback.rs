@@ -256,3 +256,106 @@ fn a_format_that_is_not_cut_is_handed_on_as_it_comes() {
     assert!(Tracker::for_format("video/x-matroska").is_none());
     assert!(Tracker::for_format(TS).is_some());
 }
+
+/// A session that takes everything and gives nothing, ever: a device that stopped answering.
+struct Stuck;
+
+impl Session for Stuck {
+    fn poll(&mut self, interest: u32, _timeout_ms: u32) -> Result<u32, ProviderError> {
+        Ok(interest & readiness::WRITABLE)
+    }
+    fn read(&mut self, _dst: &mut [u8]) -> Result<i64, ProviderError> {
+        Ok(0)
+    }
+    fn write(&mut self, src: &[u8]) -> Result<i64, ProviderError> {
+        Ok(src.len() as i64)
+    }
+    fn end_input(&mut self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn info(&mut self) -> Result<SessionInfo, ProviderError> {
+        Ok(SessionInfo::default())
+    }
+    fn close(&mut self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+/// Each failure told: the candidate, and why.
+type Failures = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A fallback over `stuck`, then `software`, giving up after `quiet`; and each failure told, with why.
+fn stuck_first(quiet: Duration) -> (Fallback, Failures) {
+    let failed: Failures = Arc::default();
+    let fails = Arc::clone(&failed);
+    let session = Fallback::open(
+        vec!["stuck".to_string(), "software".to_string()],
+        TS,
+        false,
+        Box::new(
+            |candidate: &str, _at: Option<u64>| -> Result<Object<dyn Session>, ProviderError> {
+                Ok(match candidate {
+                    "stuck" => Stuck.into_object(),
+                    _ => copying().into_object(),
+                })
+            },
+        ),
+        Box::new(move |candidate: &str, why: &str| {
+            fails
+                .lock()
+                .unwrap()
+                .push((candidate.to_string(), why.to_string()))
+        }),
+    )
+    .expect("one opens")
+    .quiet_for(quiet);
+    (session, failed)
+}
+
+#[test]
+fn a_device_that_gives_nothing_while_it_takes_input_is_left_for_the_next() {
+    let input = stream(0, 20_000);
+    let (mut session, failed) = stuck_first(Duration::from_millis(300));
+    let output = drive(&mut session, &input, Duration::from_secs(20)).expect("converted");
+    assert_eq!(output, input);
+    assert_eq!(session.current(), "software");
+    let failed = failed.lock().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, "stuck");
+    assert!(
+        failed[0].1.contains("gave nothing for 0.3 s"),
+        "{}",
+        failed[0].1
+    );
+}
+
+#[test]
+fn the_quiet_time_passing_wakes_a_caller_that_waits_on_its_signal() {
+    let input = stream(0, 2_000);
+    let (mut session, _) = stuck_first(Duration::from_millis(300));
+    let (woken, wakes) = std::sync::mpsc::channel::<()>();
+    let woken = Mutex::new(woken);
+    session
+        .signal(cibucan::flow::signal(move || {
+            let _ = woken.lock().unwrap().send(());
+        }))
+        .expect("taken");
+    assert_eq!(session.write(&input).expect("taken") as usize, input.len());
+    session.end_input().expect("ended");
+    assert_eq!(
+        session.poll(readiness::READABLE, 0).expect("polls") & readiness::READABLE,
+        0
+    );
+    // Nothing else wakes the caller: the alarm does, once the time passed.
+    let begun = std::time::Instant::now();
+    let mut woken_late = false;
+    while wakes.recv_timeout(Duration::from_secs(10)).is_ok() {
+        if begun.elapsed() >= Duration::from_millis(300) {
+            woken_late = true;
+            break;
+        }
+    }
+    assert!(woken_late, "the alarm woke the caller once the time passed");
+    session.poll(readiness::READABLE, 0).expect("polls");
+    assert_eq!(session.current(), "software");
+}
