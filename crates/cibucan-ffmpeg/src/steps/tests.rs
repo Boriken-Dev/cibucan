@@ -1160,6 +1160,7 @@ mod d3d11_lock;
 mod encoder_ends;
 mod fallback;
 mod more;
+mod opening;
 mod rotation;
 mod sound;
 mod surfaces;

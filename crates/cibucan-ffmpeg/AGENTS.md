@@ -69,6 +69,9 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   (10 s); one that does not answer is ended, left out, and `Found::failed` says it did not answer. With no worker it
   is proved on a thread under the same deadline, and a thread that does not answer is left behind, holding what it
   held. `Library::with_worker(path)` names the worker; `Library::proving(worker, deadline)` finds for itself alone.
+  Finding opens no device in the host's process: a device is opened there when a step of this process first uses
+  it, once, under the same deadline on a thread of its own (`DeviceFound::opened` says whether it was); one that
+  does not open then fails the run that uses it in words, and every later one with the same words.
 - Every packet and picture unit holds one of the libraries' references; `share` adds one. A device's picture keeps
   its frame pool alive; a decoder holds at least two pictures in flight.
 - The live contract, by part:

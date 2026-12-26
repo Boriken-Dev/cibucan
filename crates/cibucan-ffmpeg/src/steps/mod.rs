@@ -114,7 +114,11 @@ pub struct Proven {
     pub surfaces: Vec<String>,
 }
 
-/// A device that proved it decodes.
+/// Opens a device of a kind in this process.
+type Opener = fn(&str) -> Result<raw::Device, String>;
+
+/// A device that proved it decodes. It is opened in this process when a step here first uses it, once, under the
+/// proofs' deadline on a thread of its own: proved in the worker, it may still block here as a proof could.
 #[derive(Debug)]
 pub struct DeviceFound {
     /// The libraries' name for its kind: `d3d11va`.
@@ -123,7 +127,57 @@ pub struct DeviceFound {
     pub surface: String,
     /// The codecs it decoded here, by FFmpeg's names.
     pub decodes: Vec<String>,
-    device: Arc<raw::Device>,
+    device: OnceLock<Result<Arc<raw::Device>, String>>,
+    open: Opener,
+}
+
+impl DeviceFound {
+    fn new(kind: &str, decodes: Vec<String>) -> DeviceFound {
+        DeviceFound {
+            kind: kind.to_string(),
+            surface: surface_of(kind),
+            decodes,
+            device: OnceLock::new(),
+            open: |kind| raw::Device::open(kind, None),
+        }
+    }
+
+    /// Whether it was opened in this process.
+    pub fn opened(&self) -> bool {
+        self.device.get().is_some_and(Result::is_ok)
+    }
+
+    /// The device, opened on first call within `deadline`; why it did not open, kept.
+    fn opening(&self, deadline: Duration) -> Result<Arc<raw::Device>, String> {
+        self.device
+            .get_or_init(|| open_within(self.open, &self.kind, deadline))
+            .clone()
+    }
+}
+
+/// Opens a device of `kind` with `open` on a thread of its own, waiting `deadline` for it: one that does not answer
+/// is left behind on its thread, holding what it held.
+fn open_within(open: Opener, kind: &str, deadline: Duration) -> Result<Arc<raw::Device>, String> {
+    let (said, heard) = std::sync::mpsc::channel();
+    let named = kind.to_string();
+    std::thread::Builder::new()
+        .name("cibucan FFmpeg device".to_string())
+        .spawn(move || {
+            let _doing = watch::doing(|| format!("opening the device `{named}`"));
+            let _ = said.send(open(&named));
+        })
+        .map_err(|why| format!("the device `{kind}` could not be opened: {why}"))?;
+    match heard.recv_timeout(deadline) {
+        Ok(Ok(device)) => Ok(Arc::new(device)),
+        Ok(Err(why)) => Err(format!("the device `{kind}` did not open: {why}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "the device `{kind}` did not open in {} s, and is not used",
+            deadline.as_secs_f64()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("the device `{kind}` ended without opening"))
+        }
+    }
 }
 
 /// What this build and this machine have, found once for the process.
@@ -322,12 +376,12 @@ impl Library {
                 });
             } else if let Some(kind) = edge.strip_prefix("decode.").filter(|kind| *kind != "sound")
             {
-                found.devices.push(DeviceFound {
-                    kind: kind.to_string(),
-                    surface: surface_of(kind).to_string(),
-                    decodes: Vec::new(),
-                    device: Arc::new(raw::Device::open(kind, None)?),
-                });
+                // The worker's own process: a device that blocks here blocks the worker, which its host ends.
+                let device = DeviceFound::new(kind, Vec::new());
+                let opened = raw::Device::open(kind, None).map(Arc::new);
+                opened.clone()?;
+                let _ = device.device.set(opened);
+                found.devices.push(device);
             }
         }
         let own = OnceLock::new();
@@ -394,13 +448,23 @@ impl Library {
         prove::prove(candidate, worker, self.deadline.unwrap_or(DEADLINE))
     }
 
+    /// The device of `kind` that proved itself, opened on first use: `None` when none did or it did not open.
+    #[cfg(test)]
     pub(crate) fn device(&self, kind: &str) -> Option<Arc<raw::Device>> {
-        self.found()
-            .ok()?
+        self.opened_device(kind).ok().flatten()
+    }
+
+    /// The device of `kind` that proved itself, opened on first use within the proofs' deadline: `None` when none
+    /// proved itself, and why when it did not open.
+    pub(crate) fn opened_device(&self, kind: &str) -> Result<Option<Arc<raw::Device>>, String> {
+        let deadline = self.deadline.unwrap_or(DEADLINE);
+        let found = self.found()?;
+        found
             .devices
             .iter()
             .find(|found| found.kind == kind)
-            .map(|found| Arc::clone(&found.device))
+            .map(|found| found.opening(deadline))
+            .transpose()
     }
 
     pub(crate) fn encodes_pictures(&self, name: &str) -> Option<bool> {
@@ -571,15 +635,8 @@ fn find(library: &Library) -> Found {
         let Some((_, maker)) = decodes.first().cloned() else {
             continue;
         };
-        // Proved apart, opened here for the steps that use it.
-        let device = match raw::Device::open(kind, None) {
-            Ok(device) => Arc::new(device),
-            Err(why) => {
-                found.failed.push(why);
-                continue;
-            }
-        };
-        let surface = surface_of(kind).to_string();
+        // Proved apart; opened here only when a step here first uses it.
+        let surface = surface_of(kind);
         for proven in found
             .encoders
             .iter_mut()
@@ -595,12 +652,10 @@ fn find(library: &Library) -> Found {
                 Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
             }
         }
-        found.devices.push(DeviceFound {
-            kind: kind.to_string(),
-            surface,
-            decodes: decodes.into_iter().map(|(family, _)| family).collect(),
-            device,
-        });
+        found.devices.push(DeviceFound::new(
+            kind,
+            decodes.into_iter().map(|(family, _)| family).collect(),
+        ));
     }
     found
 }

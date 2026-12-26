@@ -645,7 +645,10 @@ pub(crate) fn part_of(
         return Ok(Box::new(Decode::new(None)));
     }
     if let Some(kind) = edge.strip_prefix("decode.") {
-        let device = library.device(kind).ok_or_else(unknown)?;
+        let device = library
+            .opened_device(kind)
+            .map_err(|why| cibucan::error::gone(&why))?
+            .ok_or_else(unknown)?;
         return Ok(Box::new(Decode::new(Some((device, kind.to_string())))));
     }
     if edge.starts_with("download.") {

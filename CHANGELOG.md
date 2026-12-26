@@ -136,3 +136,6 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: a run in the worker waited without end for the worker to exit once its output ended, so a
   driver that hung while the process ended held the run. The worker says when its chain finished and how many bytes
   it wrote; the host waits no longer than the quiet time, then ends it, and output given whole is no failure.
+- `cibucan-ffmpeg`: finding proved each device in the worker and then opened every one in the host's process,
+  which could block as a proof could. A device is opened there when a step of the process first uses it, once,
+  under the proofs' deadline on a thread of its own; one that does not open fails that run in words.
