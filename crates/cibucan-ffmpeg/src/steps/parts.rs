@@ -550,12 +550,17 @@ impl Packer {
             .source()
             .add(frame)
             .map_err(|why| failed("sound could not be interleaved", why))?;
-        graph
+        let mut sink = graph
             .get("out")
-            .ok_or_else(|| cibucan::error::internal("no way out"))?
-            .sink()
+            .ok_or_else(|| cibucan::error::internal("no way out"))?;
+        sink.sink()
             .frame(&mut self.frame)
             .map_err(|why| failed("sound could not be interleaved", why))?;
+        // The filters count in samples; the sound stays on the clock it came with.
+        let counted = sink.sink().time_base();
+        let at = self.frame.pts();
+        self.frame
+            .set_pts(at.map(|at| at.rescale(counted, time_base)));
         Ok(&mut self.frame)
     }
 }

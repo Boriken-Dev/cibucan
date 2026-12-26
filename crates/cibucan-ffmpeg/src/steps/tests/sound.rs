@@ -309,3 +309,25 @@ fn sound_that_changes_goes_on_in_the_encoder_it_began_with_when_asked() {
         assert!((seconds - 1.92).abs() < 0.08, "{seconds} s");
     });
 }
+
+#[test]
+fn sound_of_many_channels_keeps_the_clock_of_its_container() {
+    cibucan::testing::within(600, || {
+        // Matroska counts in thousandths of a second, and not in samples.
+        let film = sample::make(
+            library(),
+            &Sample {
+                picture: false,
+                sound_encoder: "ac3".into(),
+                channels: 6,
+                ..Sample::new("audio/x-matroska", 320, 180)
+            },
+        )
+        .expect("made");
+        let (described, packets) = tracks_of(&film).remove(0);
+        let times: Vec<i64> = packets.iter().map(Unit::start).collect();
+        let (_, units) = decoded(&described, packets);
+        let decoded: Vec<i64> = units.iter().map(Unit::start).collect();
+        assert_eq!(decoded, times);
+    });
+}
