@@ -155,6 +155,13 @@ pub(crate) trait Part: Send {
     fn giving(&self) -> bool {
         false
     }
+    /// An encoder stands in for one that gives only the packets `gives` answers true for, by number; other
+    /// parts ignore it.
+    /// opened; other parts ignore it.
+    #[cfg(test)]
+    fn stand_in(&mut self, gives: fn(u64) -> bool) {
+        let _ = gives;
+    }
 }
 
 /// The size a picture of `picture` is made at: what is shown, when its surfaces are larger.
@@ -2190,6 +2197,42 @@ enum Encoder {
     Sound(encoder::audio::Encoder),
 }
 
+/// What an encoder was given and gave: in all, and since it was opened.
+#[derive(Default)]
+struct Counts {
+    made: u64,
+    put_now: u64,
+    made_now: u64,
+    /// A stand-in for an encoder that loses packets: whether the packet of this number is given.
+    #[cfg(test)]
+    gives: Option<fn(u64) -> bool>,
+    #[cfg(test)]
+    numbered: u64,
+}
+
+impl Counts {
+    /// Hands on the packet the encoder just gave.
+    fn hand_on(
+        &mut self,
+        packet: &mut Packet,
+        out: &mut VecDeque<Unit>,
+    ) -> Result<(), ProviderError> {
+        #[cfg(test)]
+        {
+            self.numbered += 1;
+            if self.gives.is_some_and(|gives| !gives(self.numbered - 1)) {
+                return Ok(());
+            }
+        }
+        let unit = raw::packet_unit(packet)
+            .ok_or_else(|| cibucan::error::internal("a packet does not fit a unit"))?;
+        out.push_back(unit);
+        self.made += 1;
+        self.made_now += 1;
+        Ok(())
+    }
+}
+
 /// Encode with one of the libraries' encoders, by its name.
 pub(crate) struct Encode {
     name: String,
@@ -2217,7 +2260,7 @@ pub(crate) struct Encode {
     /// Units given, units made, the changes of description told and the one to tell when the units before it
     /// are given.
     taken: u64,
-    made: u64,
+    counts: Counts,
     changes: u64,
     change_at: Option<u64>,
     timing: Timing,
@@ -2282,7 +2325,7 @@ impl Encode {
             key_next: false,
             bit_rate_next: None,
             taken: 0,
-            made: 0,
+            counts: Counts::default(),
             changes: 0,
             change_at: None,
             timing: Timing::new("encode"),
@@ -2545,18 +2588,13 @@ impl Encode {
             loop {
                 match encoder.receive_packet(&mut self.packet) {
                     Ok(()) if nothing_in(&self.packet) => {}
-                    Ok(()) => {
-                        let unit = raw::packet_unit(&mut self.packet).ok_or_else(|| {
-                            cibucan::error::internal("a packet does not fit a unit")
-                        })?;
-                        self.out.push_back(unit);
-                        self.made += 1;
-                    }
+                    Ok(()) => self.counts.hand_on(&mut self.packet, &mut self.out)?,
                     Err(ffmpeg::Error::Eof) => break,
                     Err(error) if again(&error) => break,
                     Err(error) => return Err(failed("encoding", error)),
                 }
             }
+            self.check_gave()?;
         }
         self.encoder = None;
         self.convert = None;
@@ -2564,7 +2602,7 @@ impl Encode {
             // A change not yet told is told now: the one after it replaces it.
             self.changes += u64::from(self.taken >= at);
         }
-        self.change_at = Some(self.made);
+        self.change_at = Some(self.counts.made);
         Ok(())
     }
 
@@ -2648,13 +2686,7 @@ impl Encode {
             loop {
                 match encoder.receive_packet(&mut self.packet) {
                     Ok(()) if nothing_in(&self.packet) => {}
-                    Ok(()) => {
-                        let unit = raw::packet_unit(&mut self.packet).ok_or_else(|| {
-                            cibucan::error::internal("a packet does not fit a unit")
-                        })?;
-                        self.out.push_back(unit);
-                        self.made += 1;
-                    }
+                    Ok(()) => self.counts.hand_on(&mut self.packet, &mut self.out)?,
                     Err(ffmpeg::Error::Eof) => break,
                     Err(error) if again(&error) => break,
                     Err(error) => return Err(failed("encoding", error)),
@@ -2680,7 +2712,7 @@ impl Encode {
                 Err(error) if again(&error) => return Ok(()),
                 Err(ffmpeg::Error::Eof) => {
                     self.finished = true;
-                    return Ok(());
+                    return self.check_gave();
                 }
                 Err(error) => return Err(failed("encoding", error)),
             }
@@ -2690,10 +2722,35 @@ impl Encode {
             if self.setup_later {
                 self.setup_from_first_packet();
             }
-            let unit = raw::packet_unit(&mut self.packet)
-                .ok_or_else(|| cibucan::error::internal("a packet does not fit a unit"))?;
-            self.out.push_back(unit);
-            self.made += 1;
+            self.counts.hand_on(&mut self.packet, &mut self.out)?;
+        }
+        Ok(())
+    }
+
+    /// At the end of an encoder: one that took units and gave no packet, or pictures and far fewer packets, failed
+    /// whatever it answered.
+    fn check_gave(&mut self) -> Result<(), ProviderError> {
+        let Counts {
+            put_now, made_now, ..
+        } = self.counts;
+        self.counts.put_now = 0;
+        self.counts.made_now = 0;
+        let what = if self.picture {
+            "pictures"
+        } else {
+            "units of sound"
+        };
+        if put_now > 0 && made_now == 0 {
+            return Err(cibucan::error::internal(&format!(
+                "the encoder `{}` took {put_now} {what} and gave no packet by its end",
+                self.name
+            )));
+        }
+        if self.picture && made_now * 2 < put_now {
+            return Err(cibucan::error::internal(&format!(
+                "the encoder `{}` took {put_now} pictures and gave {made_now} packets",
+                self.name
+            )));
         }
         Ok(())
     }
@@ -2815,6 +2872,7 @@ impl Part for Encode {
             }
             self.send_sound(Some(&frame))?;
         }
+        self.counts.put_now += 1;
         self.drain()?;
         Ok(None)
     }
@@ -2930,6 +2988,11 @@ impl Part for Encode {
 
     fn timings(&self) -> Vec<Timing> {
         alloc::vec![self.timing.clone(), self.converting.clone()]
+    }
+
+    #[cfg(test)]
+    fn stand_in(&mut self, gives: fn(u64) -> bool) {
+        self.counts.gives = Some(gives);
     }
 }
 

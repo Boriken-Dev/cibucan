@@ -107,3 +107,6 @@ All notable changes to this project are documented here. The format is based on
   pictures (6 of 100) as packets of nothing, and the join failed on them; it is held to a peak (`pc_vbr`) in both
   modes, and a packet of nothing is not handed on. A join was given a subtitle track as sound; it is added as what
   its codec is, and a decoder refuses one in words. Interlaced pictures are encoded as fields.
+- `cibucan-ffmpeg`: an encoder that took pictures and gave no packet ended its run `Finished`, with a file of no
+  pictures; one that took units and gave no packet by its end, or gave fewer than half as many packets as it took
+  pictures, now fails the run and says so.

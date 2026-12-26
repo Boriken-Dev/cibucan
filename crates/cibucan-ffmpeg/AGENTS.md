@@ -139,6 +139,8 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   test input with what the build has: a size, rate, busyness, pictures interlaced, of 10 bits or at uneven times,
   B pictures, sound (its encoder, channels, tracks), subtitles, and seconds of sound before the first picture
   (`sound_lead`). `steps::sample::probe` reads a container back: each track's medium, codec, count and times.
+- An encoder that took units and gave no packet by its end, or fewer than half as many packets as it took
+  pictures, fails the run in words (at its end, or when `give_held` or a new description ends it): never `Finished`.
 - An encoder's packet that holds nothing (Media Foundation gives one now and then) is not handed on. A join adds a
   track of subtitles as what its codec is; a decoder refuses one in words. Interlaced pictures are encoded as
   fields (`INTERLACED_DCT`, `INTERLACED_ME`).

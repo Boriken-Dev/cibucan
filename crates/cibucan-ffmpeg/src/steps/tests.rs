@@ -102,13 +102,23 @@ fn open(edges: &[&str], holds: Vec<Limit>) -> Open {
 
 /// Runs `open` over `input` in this process, through the core's runner.
 fn through(open: &Open, input: &[u8]) -> Result<Kept, String> {
+    through_changed(open, input, |_| {})
+}
+
+/// As [`through`], with `change` made to the pipeline before it runs.
+fn through_changed(
+    open: &Open,
+    input: &[u8],
+    change: impl FnOnce(&mut Pipeline),
+) -> Result<Kept, String> {
     let waker = Waker::new();
     let wake = {
         let waker = waker.clone();
         Arc::new(move || waker.wake())
     };
-    let pipeline =
+    let mut pipeline =
         Pipeline::open(library(), open, wake).map_err(|why| why.message().to_string())?;
+    change(&mut pipeline);
     let mut chain = Chain::new(Options::default());
     let fed = chain.feed(Box::new(Bytes::of(input)));
     let stage = chain.stage(
@@ -1147,6 +1157,7 @@ mod at_change;
 mod at_most;
 mod changes;
 mod d3d11_lock;
+mod encoder_ends;
 mod fallback;
 mod more;
 mod rotation;

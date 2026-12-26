@@ -202,6 +202,14 @@ impl Pipeline {
         self
     }
 
+    /// Each part's [`Part::stand_in`]: its encoders give only the packets `gives` answers true for.
+    #[cfg(test)]
+    pub(crate) fn stand_in(&mut self, gives: fn(u64) -> bool) {
+        for part in &mut self.parts {
+            part.stand_in(gives);
+        }
+    }
+
     /// The timings of every part, by what each timed.
     pub fn timings(&self) -> Vec<Timing> {
         self.parts.iter().flat_map(|part| part.timings()).collect()
