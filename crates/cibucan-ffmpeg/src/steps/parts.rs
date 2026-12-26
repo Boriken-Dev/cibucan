@@ -591,6 +591,8 @@ struct SplitState {
     input_ended: bool,
     cancelled: bool,
     outputs: Vec<(VecDeque<Unit>, Map)>,
+    /// The container's head was read, and its tracks are the outputs there are: there may be none.
+    headed: bool,
     queued: usize,
     done: bool,
     failed: Option<String>,
@@ -655,7 +657,48 @@ impl std::io::Read for UnitReader {
 pub(crate) struct Reading {
     /// Whose clock its packets are on: one clock for every track.
     pub clock: Clock,
+    /// Which tracks are its outputs.
+    pub tracks: Tracks,
+    /// How long the container is looked at to know its tracks, in microseconds, and in bytes; the libraries' own
+    /// when `None`.
+    pub look: Option<u32>,
+    /// A broadcast's damage is passed over: packets marked corrupt are dropped, and a read that fails is tried
+    /// again, [`FAILED_READS`] times in a row.
+    pub damaged: bool,
+    /// The picture is placed by when it is shown, as what decodes it needs, and one that comes before any a decoder
+    /// can begin at begins no clock; else by when it is decoded.
+    pub shown: bool,
 }
+
+/// Which of a container's tracks a split gives. A still picture attached to a file is never one of its pictures.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum Tracks {
+    /// Every one: the main picture, the main sound, then the others.
+    #[default]
+    All,
+    /// The picture of this number, counted from 0 among the pictures, then the sounds.
+    Of {
+        picture: Option<u32>,
+        sounds: Sounds,
+    },
+}
+
+/// Which of a container's sounds a split gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sounds {
+    /// The one of this number, counted from 0 among the sounds.
+    Number(u32),
+    /// Every one, in the container's order.
+    Every,
+}
+
+/// How many times in a row a damaged container may fail to give a packet before it is given up on.
+const FAILED_READS: u32 = 64;
+/// Packets read before a track of framed AAC is described by its first frame.
+const EARLY: usize = 512;
+/// Pictures passed over before one a decoder can begin at, before they are given as they are: a stream may mark
+/// none.
+const LEADING: u32 = 600;
 
 /// Split: one input of a container's bytes; outputs, once it has read the container's head: its main picture track
 /// first, its main sound track second, then the others in the container's order. Its packets are placed on the
@@ -673,6 +716,25 @@ impl Split {
 
     /// A split that reads as `reading` says.
     pub(crate) fn with(wake: Wake, reading: Reading) -> Result<Split, ProviderError> {
+        Split::reads(None, wake, reading)
+    }
+
+    /// A split that reads its container from `reader`, on its own thread, and takes no units. A reader that waits
+    /// for good holds that thread, not whoever drops the split.
+    pub(crate) fn over(
+        reader: Box<dyn std::io::Read + Send>,
+        wake: Wake,
+        reading: Reading,
+    ) -> Result<Split, ProviderError> {
+        Split::reads(Some(reader), wake, reading)
+    }
+
+    fn reads(
+        reader: Option<Box<dyn std::io::Read + Send>>,
+        wake: Wake,
+        reading: Reading,
+    ) -> Result<Split, ProviderError> {
+        let own_reader = reader.is_some();
         let shared = Arc::new(SplitShared {
             state: Mutex::new(SplitState {
                 input: VecDeque::with_capacity(SPLIT_IN),
@@ -680,6 +742,7 @@ impl Split {
                 input_ended: false,
                 cancelled: false,
                 outputs: Vec::new(),
+                headed: false,
                 queued: 0,
                 done: false,
                 failed: None,
@@ -693,7 +756,8 @@ impl Split {
         let thread = std::thread::Builder::new()
             .name("cibucan FFmpeg split".to_string())
             .spawn(move || {
-                let outcome = split(&read, &timed, &reading);
+                let reader = reader.unwrap_or_else(|| Box::new(UnitReader(Arc::clone(&read))));
+                let outcome = split(reader, &read, &timed, &reading);
                 let mut state = read.state();
                 if let Err(why) = outcome
                     && !state.cancelled
@@ -707,99 +771,219 @@ impl Split {
             .map_err(|_| cibucan::error::internal("the split's thread could not be started"))?;
         Ok(Split {
             shared,
-            thread: Some(thread),
+            thread: Some(thread).filter(|_| !own_reader),
             timing,
         })
+    }
+
+    /// Whether the container's head was read: its outputs are then all there are.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be read.
+    pub(crate) fn headed(&self) -> Result<bool, ProviderError> {
+        self.check()?;
+        Ok(self.shared.state().headed)
     }
 
     /// Whether more may come: its head not read yet, or an output not ended. One look, under one lock: the head
     /// may come between two looks at the count of outputs.
     pub(crate) fn reading(&self) -> bool {
         let state = self.shared.state();
-        (state.outputs.is_empty() && !state.done)
+        (!state.headed && !state.done)
             || !(state.done
                 && state.failed.is_none()
                 && state.outputs.iter().all(|(units, _)| units.is_empty()))
     }
 }
 
-fn split(
-    shared: &Arc<SplitShared>,
-    timing: &Mutex<Timing>,
-    reading: &Reading,
-) -> Result<(), String> {
-    let mut options = Dictionary::new();
-    options.set("fflags", "+genpts");
-    let mut input = raw::input_from(Box::new(UnitReader(Arc::clone(shared))), options)
-        .map_err(|why| format!("the container could not be read: {why}"))?;
+/// The streams of `input` that `tracks` names, in the order of the split's outputs.
+fn chosen(input: &format::context::Input, tracks: &Tracks) -> Result<Vec<usize>, String> {
     let usable = |stream: &format::stream::Stream<'_>| {
         !stream
             .disposition()
             .contains(format::stream::Disposition::ATTACHED_PIC)
     };
-    let mut order: Vec<usize> = Vec::new();
-    for kind in [media::Type::Video, media::Type::Audio] {
-        if let Some(best) = input.streams().best(kind).filter(usable) {
-            order.push(best.index());
+    let Tracks::Of { picture, sounds } = tracks else {
+        let mut order: Vec<usize> = Vec::new();
+        for kind in [media::Type::Video, media::Type::Audio] {
+            if let Some(best) = input.streams().best(kind).filter(usable) {
+                order.push(best.index());
+            }
+        }
+        for stream in input.streams() {
+            if !order.contains(&stream.index()) && usable(&stream) {
+                order.push(stream.index());
+            }
+        }
+        return Ok(order);
+    };
+    let of_kind = |kind: media::Type| -> Vec<usize> {
+        input
+            .streams()
+            .filter(|stream| stream.parameters().medium() == kind && usable(stream))
+            .map(|stream| stream.index())
+            .collect()
+    };
+    // A first track that is not there is one the container has none of; a later one was meant.
+    let numbered = |of: &[usize], number: u32, what: &str| match of.get(number as usize) {
+        None if number > 0 => Err(format!("the input has no {what} track {number}")),
+        found => Ok(found.copied()),
+    };
+    let heard = of_kind(media::Type::Audio);
+    let heard = match sounds {
+        Sounds::Every => heard,
+        Sounds::Number(number) => numbered(&heard, *number, "sound")?.into_iter().collect(),
+    };
+    let pictures = of_kind(media::Type::Video);
+    let picture = match picture {
+        Some(number) => numbered(&pictures, *number, "picture")?,
+        None => None,
+    };
+    Ok(picture.into_iter().chain(heard).collect())
+}
+
+/// Reads the next packet of `input`; `None` at its end, or when the split was dropped.
+fn next_packet(
+    input: &mut raw::IoInput,
+    shared: &SplitShared,
+    timing: &Mutex<Timing>,
+    damaged: bool,
+) -> Result<Option<Packet>, String> {
+    let _doing = super::watch::doing(|| "split: reading the container".to_string());
+    let mut failed = 0;
+    loop {
+        let mut packet = Packet::empty();
+        let read = timing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .time(|| packet.read(input));
+        match read {
+            Ok(()) => return Ok(Some(packet)),
+            Err(ffmpeg::Error::Eof) => return Ok(None),
+            Err(error) if again(&error) => {}
+            Err(error) => {
+                if shared.state().cancelled {
+                    return Ok(None);
+                }
+                failed += 1;
+                if !damaged || failed > FAILED_READS {
+                    return Err(format!("the container could not be read on: {error}"));
+                }
+            }
         }
     }
-    for stream in input.streams() {
-        if !order.contains(&stream.index()) && usable(&stream) {
-            order.push(stream.index());
-        }
+}
+
+fn split(
+    reader: Box<dyn std::io::Read + Send>,
+    shared: &Arc<SplitShared>,
+    timing: &Mutex<Timing>,
+    reading: &Reading,
+) -> Result<(), String> {
+    let mut options = Dictionary::new();
+    options.set(
+        "fflags",
+        if reading.damaged {
+            "+genpts+discardcorrupt"
+        } else {
+            "+genpts"
+        },
+    );
+    if let Some(look) = reading.look {
+        options.set("analyzeduration", &look.to_string());
+        options.set("probesize", &look.to_string());
     }
-    let mut places = alloc::vec![None; input.nb_streams() as usize];
-    let mut bases = alloc::vec![Rational(1, 90_000); input.nb_streams() as usize];
-    // Framed AAC is handed on bare, its headers skipped, with the setup they said.
-    let mut framed = alloc::vec![false; input.nb_streams() as usize];
-    let mut outputs = Vec::new();
+    let mut input = raw::input_from(reader, options)
+        .map_err(|why| format!("the container could not be read: {why}"))?;
+    let order = chosen(&input, &reading.tracks)?;
+    let count = input.nb_streams() as usize;
+    let mut places = alloc::vec![None; count];
+    let mut bases = alloc::vec![Rational(1, 90_000); count];
+    let mut framed = alloc::vec![false; count];
     for (place, index) in order.iter().enumerate() {
         let stream = input.stream(*index).ok_or("a stream went away")?;
         places[*index] = Some(place);
         bases[*index] = stream.time_base();
         framed[*index] = framed_aac(&stream.parameters());
-        outputs.push((VecDeque::new(), describe_stream(&stream)));
+    }
+    // Framed AAC is handed on bare, its headers skipped, with the setup its first frame says: the container's own
+    // word is of the sound decoded, whose rate may be twice the frames'.
+    let mut said: Vec<Option<[u8; 2]>> = alloc::vec![None; count];
+    let mut early: VecDeque<Packet> = VecDeque::new();
+    while early.len() < EARLY
+        && (framed.iter().zip(&said)).any(|(framed, said)| *framed && said.is_none())
+    {
+        let Some(packet) = next_packet(&mut input, shared, timing, reading.damaged)? else {
+            break;
+        };
+        let of = packet.stream();
+        if framed.get(of) == Some(&true) && said[of].is_none() {
+            said[of] = packet.data().and_then(unframed).map(|(_, setup)| setup);
+        }
+        early.push_back(packet);
+    }
+    let mut outputs = Vec::new();
+    for index in &order {
+        let stream = input.stream(*index).ok_or("a stream went away")?;
+        outputs.push((VecDeque::new(), describe_stream(&stream, said[*index])));
     }
     // One clock for every track, counted in the main picture's time base where there is one.
-    let base = order
-        .first()
-        .and_then(|index| input.stream(*index))
-        .filter(|stream| stream.parameters().medium() == media::Type::Video)
+    let first = order.first().and_then(|index| input.stream(*index));
+    let picture = first
+        .as_ref()
+        .is_some_and(|stream| stream.parameters().medium() == media::Type::Video);
+    let base = first
+        .filter(|_| picture)
         .map_or(Rational(1, 90_000), |stream| stream.time_base());
     let mut timeline = Timeline::new(reading.clock, base, outputs.len());
+    let by_shown = reading.shown && picture;
+    // Pictures before one a decoder can begin at, while the clock is to begin with what is shown first.
+    let mut leading = by_shown && matches!(reading.clock, Clock::Counted | Clock::Began(_));
+    let mut led = 0;
     {
         let mut state = shared.state();
         state.outputs = outputs;
+        state.headed = true;
     }
     (shared.wake)();
     loop {
-        let mut packet = Packet::empty();
-        let _doing = super::watch::doing(|| "split: reading the container".to_string());
-        let read = timing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .time(|| packet.read(&mut input));
-        match read {
-            Ok(()) => {}
-            Err(ffmpeg::Error::Eof) => return Ok(()),
-            Err(error) if again(&error) => continue,
-            Err(error) => {
-                if shared.state().cancelled {
-                    return Ok(());
-                }
-                return Err(format!("the container could not be read on: {error}"));
-            }
-        }
-        let Some(Some(place)) = places.get(packet.stream()).copied() else {
+        let packet = match early.pop_front() {
+            Some(packet) => Some(packet),
+            None => next_packet(&mut input, shared, timing, reading.damaged)?,
+        };
+        let Some(mut packet) = packet else {
+            return Ok(());
+        };
+        let of = packet.stream();
+        let Some(Some(place)) = places.get(of).copied() else {
             continue;
         };
-        if framed[packet.stream()]
-            && let Some(header) = packet.data().and_then(adts_header)
-        {
-            raw::skip_front(&mut packet, header);
+        if framed[of] {
+            match packet.data().and_then(adts_header) {
+                Some(header) => {
+                    raw::skip_front(&mut packet, header);
+                }
+                // Not a frame, where the others are: a broadcast's damage.
+                None if said[of].is_some() => continue,
+                None => {}
+            }
         }
-        if let Some(at) = packet.dts().or(packet.pts()) {
-            let moved = timeline.place(place, at, bases[packet.stream()])? - at;
+        if leading && place == 0 {
+            led += 1;
+            if packet.is_key() || led > LEADING {
+                leading = false;
+            } else {
+                continue;
+            }
+        }
+        let at = if by_shown && place == 0 {
+            packet.pts().or(packet.dts())
+        } else {
+            packet.dts().or(packet.pts())
+        };
+        if let Some(at) = at {
+            let moved = timeline.place(place, at, bases[of])? - at;
             if moved != 0 {
                 packet.set_pts(packet.pts().map(|shown| shown + moved));
                 packet.set_dts(packet.dts().map(|decoded| decoded + moved));
@@ -823,6 +1007,24 @@ fn split(
         drop(state);
         (shared.wake)();
     }
+}
+
+/// What an AAC frame as it is broadcast (ADTS) says of itself: how long its header is, and what a container that
+/// is told once is told (the two bytes of an AudioSpecificConfig). `None` for what is not such a frame, or one
+/// whose channels only a longer description gives.
+fn unframed(frame: &[u8]) -> Option<(usize, [u8; 2])> {
+    let header = adts_header(frame)?;
+    if frame.len() <= header {
+        return None;
+    }
+    let object = u16::from(frame[2] >> 6) + 1;
+    let rate = u16::from(frame[2] >> 2) & 0xF;
+    let channels = u16::from(frame[2] & 1) << 2 | u16::from(frame[3] >> 6);
+    if channels == 0 || usize::from(rate) >= AAC_RATES.len() {
+        return None;
+    }
+    let told = object << 11 | rate << 7 | channels << 3;
+    Some((header, told.to_be_bytes()))
 }
 
 /// The rates AAC numbers, by their index.
@@ -866,7 +1068,8 @@ fn adts_header(bytes: &[u8]) -> Option<usize> {
 /// Pictures a second beyond which a stream's word is not believed.
 const MOST_PICTURES_A_SECOND: u32 = 1000;
 
-fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
+/// The description of `stream`, whose setup is what its first frame `said` where its frames say it.
+fn describe_stream(stream: &format::stream::Stream<'_>, said: Option<[u8; 2]>) -> Map {
     let parameters = stream.parameters();
     let shape = raw::shape_of(&parameters);
     let picture = parameters.medium() == media::Type::Video;
@@ -892,7 +1095,9 @@ fn describe_stream(stream: &format::stream::Stream<'_>) -> Map {
             (average, _) => average,
         })
         .flatten();
-    let setup = if framed_aac(&parameters) {
+    let setup = if let Some(said) = said {
+        said.to_vec()
+    } else if framed_aac(&parameters) {
         aac_setup(&parameters)
     } else {
         raw::setup_of(&parameters)
@@ -3853,5 +4058,27 @@ impl Drop for Join {
         let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
         chunks.ready.clear();
         chunks.filling = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unframed;
+
+    #[test]
+    fn an_aac_frame_as_it_is_broadcast_says_what_a_container_is_told_once() {
+        // AAC-LC, 48 kHz, two channels, no check of itself: a header of seven bytes, and `0x11 0x90` for a container.
+        let frame = [0xff, 0xf1, 0x4c, 0x80, 0x01, 0x7f, 0xfc, 0x21, 0x10];
+        assert_eq!(unframed(&frame), Some((7, [0x11, 0x90])));
+        // With a check, two bytes more.
+        let checked = [0xff, 0xf0, 0x4c, 0x80, 0x01, 0xbf, 0xfc, 0, 0, 0x21, 0x10];
+        assert_eq!(unframed(&checked), Some((9, [0x11, 0x90])));
+        // 44.1 kHz and six channels.
+        let surround = [0xff, 0xf1, 0x51, 0x80, 0x01, 0x7f, 0xfc, 0x21];
+        assert_eq!(unframed(&surround), Some((7, [0x12, 0x30])));
+        // What is not a frame, a frame of nothing, and channels that only a longer description gives.
+        assert_eq!(unframed(&[0x47, 0x40, 0x00, 0x10, 0, 0, 0, 0]), None);
+        assert_eq!(unframed(&frame[..7]), None);
+        assert_eq!(unframed(&[0xff, 0xf1, 0x4c, 0x00, 0x01, 0x7f, 0xfc, 0x21]), None);
     }
 }

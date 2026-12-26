@@ -98,12 +98,17 @@ fn first_ms(tracks: &[(PacketDescription, Vec<i64>)]) -> i64 {
 fn every_track_is_placed_on_one_clock_the_inputs_counted_or_begun_at_a_time() {
     let stream = sample::make(library(), &Sample::new("video/mp2t", 320, 180)).expect("made");
     let as_is = split_all(&stream, Reading::default()).expect("split");
-    let kept = split_all(&stream, Reading { clock: Clock::Kept }).expect("split");
+    let kept = split_all(&stream, Reading {
+            clock: Clock::Kept,
+            ..Reading::default()
+        },
+    ).expect("split");
     assert_eq!(first_ms(&as_is), first_ms(&kept));
     let counted = split_all(
         &stream,
         Reading {
             clock: Clock::Counted,
+            ..Reading::default()
         },
     )
     .expect("split");
@@ -112,6 +117,7 @@ fn every_track_is_placed_on_one_clock_the_inputs_counted_or_begun_at_a_time() {
         &stream,
         Reading {
             clock: Clock::Began(600_000),
+            ..Reading::default()
         },
     )
     .expect("split");

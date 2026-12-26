@@ -85,6 +85,7 @@ impl Timeline {
             self.last.resize(track + 1, None);
         }
         let ticks = |seconds: i64| seconds.rescale(Rational(1, 1), self.base);
+        let given = at;
         let at = at.rescale(base, self.base);
         let last = self.last[track];
         let jumped = last.is_some_and(|last| {
@@ -105,8 +106,12 @@ impl Timeline {
             }
             (_, _, _) => at + *self.shift.get_or_insert(self.starts - at),
         };
-        self.last[track] = Some(placed);
-        Ok(placed.rescale(self.base, base))
+        self.last[track] = Some(match last {
+            Some(last) if !jumped => last.max(placed),
+            _ => placed,
+        });
+        // Moved in the track's own ticks, every time by as many: a coarser base would jolt it.
+        Ok(given + self.shift.unwrap_or(0).rescale(self.base, base))
     }
 }
 
