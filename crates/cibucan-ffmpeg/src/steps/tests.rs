@@ -17,6 +17,7 @@ use super::colour::Colour;
 use super::parts::{Asked, Encode, Part, Split};
 use super::sample::{self, Sample};
 use super::{Library, Pipeline};
+use crate::arguments::Keyframes;
 use crate::raw;
 
 fn library() -> &'static Library {
@@ -529,6 +530,7 @@ fn asked(b_frames: u32, global_header: bool) -> Asked {
         keyframe_ms: 100_000,
         b_frames: Some(b_frames),
         colour: Colour::default(),
+        keyframes: None,
     }
 }
 
@@ -1165,3 +1167,33 @@ mod opening;
 mod rotation;
 mod sound;
 mod surfaces;
+
+#[test]
+fn a_rule_says_which_pictures_are_coded_by_themselves_counted_or_on_the_clock() {
+    cibucan::testing::within(600, || {
+        let by = |keyframes: Keyframes, from: i64| {
+            let mut encode = Encode::new(
+                "mpeg2video",
+                true,
+                Asked {
+                    keyframes: Some(keyframes),
+                    ..asked(0, false)
+                },
+            );
+            encode
+                .described(0, &super::test_description(64, 48))
+                .expect("described");
+            let units = (from..from + 150)
+                .filter_map(|at| super::test_picture(64, 48, at))
+                .collect();
+            key_frames(&put_all(&mut encode, units, &mut |_, _| {}))
+        };
+        // Six seconds at 25 a second: every two seconds from the first picture.
+        assert_eq!(by(Keyframes::Counted, 0), [0, 50, 100]);
+        // From 1.32 s on the item's clock: the first, then the first of each two seconds of the clock.
+        assert_eq!(
+            by(Keyframes::Clock { began_ms: 1_320 }, 33),
+            [33, 50, 100, 150]
+        );
+    });
+}

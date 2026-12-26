@@ -267,6 +267,7 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
         keyframe_ms: 2000,
         b_frames: sample.b_frames,
         colour: Colour::default(),
+        keyframes: None,
     };
     let lead = i64::from(sample.sound_lead) * i64::from(sample.rate);
     let mut tracks: Vec<(Map, Vec<Unit>)> = Vec::new();

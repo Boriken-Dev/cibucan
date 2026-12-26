@@ -22,11 +22,14 @@ use cibucan_media::forms::{
     detail, framing, layout, property, request,
 };
 use ffmpeg::util::error::EAGAIN;
-use ffmpeg::{Dictionary, Packet, Rational, codec, decoder, encoder, filter, format, frame, media};
+use ffmpeg::{
+    Dictionary, Packet, Rational, Rescale, codec, decoder, encoder, filter, format, frame, media,
+};
 use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
-use super::rules::{Clock, Timeline};
+use super::rules::{Clock, Marks, NANOSECONDS, Timeline};
+use crate::arguments::Keyframes;
 use crate::raw;
 
 /// Surfaces a decoder on a device keeps beyond what it needs itself: what may be held downstream at once.
@@ -2255,7 +2258,14 @@ pub(crate) struct Asked {
     pub b_frames: Option<u32>,
     /// The host's colour, for pictures that state none (a filter to RGB reads it).
     pub colour: Colour,
+    /// Which pictures are coded by themselves by a rule, when one is (`Keyframes`): the encoder's own then come no
+    /// oftener than every ten seconds, and with a rule on a clock none where the picture changes.
+    pub keyframes: Option<Keyframes>,
 }
+
+/// How many seconds an encoder may go before it codes a picture by itself unasked, where a rule says which are:
+/// well past where it is told to.
+const UNASKED_SECONDS: u64 = 10;
 
 enum Encoder {
     Picture(encoder::video::Encoder),
@@ -2320,6 +2330,8 @@ pub(crate) struct Encode {
     setup_later: bool,
     /// The next picture is coded by itself: asked of it.
     key_next: bool,
+    /// The rule that marks which pictures are coded by themselves, when one does.
+    marks: Option<Marks>,
     /// The bit rate the encoder is opened anew with at the next picture: held while it runs.
     bit_rate_next: Option<u64>,
     /// Units given, units made, the changes of description told and the one to tell when the units before it
@@ -2371,6 +2383,7 @@ fn parameter_sets(packet: &[u8], hevc: bool) -> Vec<u8> {
 
 impl Encode {
     pub(crate) fn new(name: &str, picture: bool, asked: Asked) -> Encode {
+        let marks = asked.keyframes.map(Marks::new);
         Encode {
             name: name.to_string(),
             picture,
@@ -2388,6 +2401,7 @@ impl Encode {
             description: None,
             setup_later: false,
             key_next: false,
+            marks,
             bit_rate_next: None,
             taken: 0,
             counts: Counts::default(),
@@ -2468,8 +2482,15 @@ impl Encode {
         } else {
             self.asked.keyframe_ms
         };
+        // Under a rule the pictures it marks are the ones coded by themselves; the encoder's own come seldom.
+        let gop_ms = match (&self.asked.keyframes, self.name.ends_with("_mediacodec")) {
+            // Android's codes one by its own count, in whole seconds, and not where it is told.
+            (Some(_), true) => 2000,
+            (Some(_), false) => UNASKED_SECONDS * 1000,
+            (None, _) => u64::from(keyframe_ms),
+        };
         made.set_gop(
-            u32::try_from(u64::from(rate) * u64::from(keyframe_ms) / 1_000_000)
+            u32::try_from(u64::from(rate) * gop_ms / 1_000_000)
                 .unwrap_or(60)
                 .max(1),
         );
@@ -2501,6 +2522,14 @@ impl Encode {
         let mut options = Dictionary::new();
         // As many threads as the encoder makes good use of, as the `ffmpeg` program asks.
         options.set("threads", "auto");
+        if matches!(
+            self.asked.keyframes,
+            Some(Keyframes::Clock { .. } | Keyframes::Found { .. })
+        ) {
+            // No picture coded by itself where the picture changes: another size of the same picture, made
+            // elsewhere, need not see the change at the same one.
+            options.set("sc_threshold", "0");
+        }
         match self.name.as_str() {
             "libx264" | "libx265" => options.set("preset", "veryfast"),
             "libsvtav1" => options.set("preset", "10"),
@@ -2903,6 +2932,13 @@ impl Part for Encode {
             let (width, height) = shown(&picture);
             let mut frame = raw::picture_of(unit, format, width, height)
                 .ok_or_else(|| cibucan::error::bad_value("not a picture of this flow"))?;
+            // A rule marks which pictures are coded by themselves, by their time and whether the source's was.
+            if let Some(marks) = self.marks.as_mut()
+                && let Some(at) = frame.pts()
+                && marks.marks(at.rescale(self.time_base, NANOSECONDS), frame.is_key())
+            {
+                self.key_next = true;
+            }
             // What the decoder said of a picture is not what an encoder is to make of it.
             frame.set_kind(ffmpeg::picture::Type::None);
             Colour::of(&picture).onto(&mut frame);
