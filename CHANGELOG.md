@@ -110,6 +110,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture
+  that is not IDR, as many films' do: a segment cut there could not be decoded by itself.
 - `cibucan-ffmpeg`: a stream handed on with its own clock kept lost its first pictures when they are decoded before
   zero and shown after it (B pictures).
 - `cibucan-kit`: a transport stream's table packet whose adaptation field leaves no payload ended the tracker with a

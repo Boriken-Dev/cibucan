@@ -466,6 +466,16 @@ pub(crate) fn packet_of(unit: &Unit) -> ffmpeg::Packet {
     packet
 }
 
+/// `packet` with other `bytes`: its times and what is said of it stay.
+pub(crate) fn packet_with(packet: &ffmpeg::Packet, bytes: &[u8]) -> ffmpeg::Packet {
+    let mut made = ffmpeg::Packet::copy(bytes);
+    made.set_pts(packet.pts());
+    made.set_dts(packet.dts());
+    made.set_duration(packet.duration());
+    made.set_flags(packet.flags());
+    made
+}
+
 /// The rows of plane `at` of a picture of `format` and `height`.
 fn rows_of(format: ffi::AVPixelFormat, at: usize, height: c_int) -> c_int {
     // SAFETY: a lookup in the libraries' static table; null for a format they do not know.

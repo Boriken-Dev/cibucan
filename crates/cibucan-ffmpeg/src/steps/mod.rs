@@ -14,6 +14,7 @@ mod pipeline;
 mod prove;
 pub(crate) mod rules;
 pub mod sample;
+mod sets;
 #[cfg(test)]
 mod tests;
 mod watch;

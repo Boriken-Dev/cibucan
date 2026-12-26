@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use cibucan::guatiao::Map;
-use cibucan::unit::Unit;
+use cibucan::unit::{Unit, flags, unit_of_vec};
 use cibucan_media::forms::PacketDescription;
 
 use super::super::parts::{Join, Part, Writing};
@@ -194,4 +194,69 @@ fn a_picture_that_did_not_show_what_it_is_ends_a_container_that_says_it_first_in
         "{}",
         why.message()
     );
+}
+
+/// `packet` framed by lengths of four bytes, as one that is no IDR picture and has no parameter sets.
+fn not_idr(packet: &[u8]) -> Vec<u8> {
+    let mut made = Vec::new();
+    let mut rest = packet;
+    while let Some((length, after)) = rest.split_first_chunk::<4>() {
+        let (nal, after) = after.split_at(u32::from_be_bytes(*length) as usize);
+        rest = after;
+        let first = match nal[0] & 0x1f {
+            7 | 8 => continue,
+            5 => nal[0] & 0xe0 | 1,
+            _ => nal[0],
+        };
+        made.extend_from_slice(length);
+        made.push(first);
+        made.extend_from_slice(&nal[1..]);
+    }
+    made
+}
+
+#[test]
+fn a_transport_stream_has_the_parameter_sets_wherever_it_can_be_joined() {
+    // Films begin groups with pictures that are not IDR: a stream joined there shows nothing without the sets.
+    let film = Sample {
+        pictures: 150,
+        ..Sample::new("video/mp2t", 320, 180)
+    };
+    let bytes = sample::make(library(), &film).expect("made");
+    let file = sample::plain_mp4(&bytes, true).expect("written");
+    let (picture, pictures) = tracks_of(&file).swap_remove(0);
+    let mut places = 0;
+    let units: Vec<Unit> = pictures
+        .iter()
+        .map(|unit| {
+            let bytes = unit.bytes(0).expect("in memory");
+            let begins = unit.flags() & flags::BEGINS != 0;
+            places += usize::from(begins);
+            let mut made = unit_of_vec(if begins {
+                not_idr(bytes)
+            } else {
+                bytes.to_vec()
+            });
+            made.set_place(unit.start(), unit.length());
+            made.set_order(unit.order());
+            made.set_flags(unit.flags() & flags::BEGINS);
+            made
+        })
+        .collect();
+    assert!(places > 1, "{places}");
+    let mut join = join("video/mp2t", 1, Writing::default());
+    join.described(0, &picture).expect("described");
+    let mut bytes = put(&mut join, 0, units);
+    bytes.extend(end(&mut join, 1));
+    let (_, written) = tracks_of(&bytes).swap_remove(0);
+    assert_eq!(written.len(), pictures.len());
+    let with_sets = |unit: &&Unit| {
+        let bytes = unit.bytes(0).expect("in memory");
+        [7u8, 8].iter().all(|kind| {
+            bytes
+                .windows(4)
+                .any(|at| at[..3] == [0, 0, 1] && at[3] & 0x1f == *kind)
+        })
+    };
+    assert_eq!(written.iter().filter(with_sets).count(), places);
 }

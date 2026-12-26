@@ -29,6 +29,7 @@ use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
 use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, rate_of};
+use super::sets::with_sets;
 use crate::arguments::{BLANK, Keyframes, fitted_to_multiples};
 use crate::library::told;
 use crate::raw;
@@ -4341,6 +4342,17 @@ impl Join {
             return Err(cibucan::error::internal("the container is not begun"));
         };
         let mut packet = raw::packet_of(unit);
+        if self.container == "mpegts"
+            && packet.is_key()
+            && let Some(described) = self.inputs[at].as_ref()
+            && described.codec == "h264"
+            && let Some(setup) = described.setup.as_ref()
+            && let Some(made) = packet
+                .data()
+                .and_then(|data| with_sets(setup.as_ref(), data))
+        {
+            packet = raw::packet_with(&packet, &made);
+        }
         packet.rescale_ts(self.input_bases[at], self.stream_bases[at]);
         let track = &mut self.tracks[at];
         let Some(placed) = packet.dts().or(packet.pts()) else {
