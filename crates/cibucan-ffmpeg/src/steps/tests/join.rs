@@ -161,7 +161,9 @@ fn tracks_of_shares(units: &[Unit], by: i64) -> Vec<Unit> {
 fn a_transport_stream_says_what_it_holds_again_and_again() {
     let bytes = sample::make(library(), &Sample::new("video/mp2t", 320, 180)).expect("made");
     let tables = bytes
-        .chunks_exact(188)
+        .as_chunks::<188>()
+        .0
+        .iter()
         .filter(|packet| packet[0] == 0x47 && packet[1] & 0x1F == 0 && packet[2] == 0)
         .count();
     // Joined at any moment, its two seconds are told within a fraction of one.

@@ -7,10 +7,13 @@
 // The one place outside the core with `unsafe`: a counting allocator must implement `GlobalAlloc`.
 #![allow(unsafe_code)]
 
+extern crate alloc;
+
+use alloc::sync::Arc;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::alloc::System;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use cibucan::guatiao::Map;
 use cibucan::guatiao::library::ProviderError;

@@ -792,7 +792,7 @@ impl Split {
             .map_err(|_| cibucan::error::internal("the split's thread could not be started"))?;
         Ok(Split {
             shared,
-            thread: Some(thread).filter(|_| !own_reader),
+            thread: (!own_reader).then_some(thread),
             timing,
         })
     }

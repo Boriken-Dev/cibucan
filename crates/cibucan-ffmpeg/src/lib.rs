@@ -206,6 +206,7 @@ struct Proven {
     hardware: Hardware,
     encodes: Vec<String>,
     /// Whether the libraries proved it, and convert on it: else the `ffmpeg` program does.
+    #[cfg(feature = "library")]
     on_the_libraries: bool,
 }
 
@@ -585,6 +586,7 @@ impl Inner {
                 proven.push(Proven {
                     hardware: device,
                     encodes,
+                    #[cfg(feature = "library")]
                     on_the_libraries: false,
                 });
             }
@@ -840,9 +842,9 @@ impl Inner {
                     .find(|proven| proven.hardware == *hardware);
                 proven.is_some_and(|proven| proven.on_the_libraries)
             });
-            Some(&process)
-                .filter(|_| proven && self.way != Way::Command)
-                .and_then(|process| library::Conversion::of(process, &settings))
+            (proven && self.way != Way::Command)
+                .then(|| library::Conversion::of(&process, &settings))
+                .flatten()
                 .filter(library::Conversion::can_be_made)
                 .map(|conversion| self.decoding_where_it_can(conversion))
         };

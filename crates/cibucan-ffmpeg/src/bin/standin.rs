@@ -113,21 +113,21 @@ fn main() -> ExitCode {
                 std::thread::park();
             }
         }
-        Some(first) if first.starts_with("to=") => {
-            if args.iter().any(|arg| arg.starts_with("device=")) {
-                match config.get("device").map(String::as_str) {
-                    Some("silent") => {
-                        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-                        loop {
-                            std::thread::park();
-                        }
+        Some(first)
+            if first.starts_with("to=") && args.iter().any(|arg| arg.starts_with("device=")) =>
+        {
+            match config.get("device").map(String::as_str) {
+                Some("silent") => {
+                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                    loop {
+                        std::thread::park();
                     }
-                    Some("fails") => {
-                        eprintln!("the device is gone");
-                        return ExitCode::FAILURE;
-                    }
-                    _ => {}
                 }
+                Some("fails") => {
+                    eprintln!("the device is gone");
+                    return ExitCode::FAILURE;
+                }
+                _ => {}
             }
         }
         _ => {}

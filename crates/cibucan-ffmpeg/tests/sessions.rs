@@ -18,8 +18,7 @@ const MP4: &str = "video/mp4";
 fn engine(mode: &str, hardware: &str) -> FfmpegConverter {
     FfmpegConverter::try_from(FfmpegConfig {
         mode: Some(mode.to_string()),
-        worker: Some(env!("CARGO_BIN_EXE_cibucan-ffmpeg-worker").to_string())
-            .filter(|_| mode == "worker"),
+        worker: (mode == "worker").then(|| env!("CARGO_BIN_EXE_cibucan-ffmpeg-worker").to_string()),
         hardware: hardware.to_string(),
         ..FfmpegConfig::default()
     })

@@ -22,6 +22,9 @@ use super::parts::{Asked, Decode, Download, Encode, Filter, Join, Part, Split, T
 /// Units a run holds ready on each output.
 const READY: usize = 16;
 
+/// A part of a run, and one of its outputs or inputs.
+pub(crate) type Place = (usize, u32);
+
 /// Where units go: from a part's output to another part's input.
 struct Route {
     from: (usize, u32),
@@ -209,7 +212,7 @@ impl Pipeline {
     pub(crate) fn of_parts(
         parts: Vec<Box<dyn Part>>,
         names: Vec<String>,
-        routes: &[((usize, u32), (usize, u32))],
+        routes: &[(Place, Place)],
         wake: Wake,
     ) -> Pipeline {
         Pipeline {

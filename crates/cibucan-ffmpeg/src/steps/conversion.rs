@@ -21,6 +21,7 @@ use super::parts::{
     Asked, Blank, Decode, Download, Encode, Filter, Join, Part, Reading, Sounds, Split, Tracks,
     Wake, Writing,
 };
+use super::pipeline::Place;
 use super::rules::Clock;
 use super::{picture_property, sound_property};
 use crate::arguments::{Keyframes, audio_encoder, system_decoders, system_encoders};
@@ -72,7 +73,7 @@ impl Bell {
 struct Parts {
     parts: Vec<Box<dyn Part>>,
     names: Vec<String>,
-    routes: Vec<((usize, u32), (usize, u32))>,
+    routes: Vec<(Place, Place)>,
 }
 
 impl Parts {
