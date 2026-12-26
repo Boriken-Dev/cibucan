@@ -1517,8 +1517,34 @@ fn number(limit: &Limit) -> Option<u64> {
     u64::from_value(&limit.value).ok()
 }
 
-/// The libraries' graph that holds a picture to `holds`, from a picture of `width` by `height`.
-pub(crate) fn picture_graph(holds: &[Limit], width: u32, height: u32) -> String {
+/// What `holds` makes of a number the source has (`None` when it does not say): an exact value always, an
+/// at most only when the source is above it, so a limit of at most never raises. A source that does not say is
+/// left as it is under at most.
+fn held_value(holds: &[Limit], property: &str, source: Option<u64>) -> Option<u64> {
+    use cibucan::model::compare;
+    let of = |compare: &str| {
+        holds
+            .iter()
+            .filter(|limit| limit.property == property && limit.compare == compare)
+            .find_map(number)
+    };
+    if let Some(exact) = of(compare::EXACTLY) {
+        return Some(exact);
+    }
+    of(compare::AT_MOST).filter(|most| source.is_some_and(|source| source > *most))
+}
+
+/// Pictures a second, in thousandths, that a filter holding `holds` makes of a source of `source`, when it changes
+/// them.
+pub(crate) fn held_rate(holds: &[Limit], source: Option<u32>) -> Option<u32> {
+    held_value(holds, picture_property::FRAME_RATE, source.map(u64::from))
+        .and_then(|rate| u32::try_from(rate).ok())
+        .filter(|rate| *rate > 0)
+}
+
+/// The libraries' graph that holds a picture to `holds`, from a picture of `width` by `height` at `rate` pictures
+/// a second in thousandths (`None` when unknown).
+pub(crate) fn picture_graph(holds: &[Limit], width: u32, height: u32, rate: Option<u32>) -> String {
     use cibucan::model::compare;
     let mut steps: Vec<String> = Vec::new();
     fn held<'a>(holds: &'a [Limit], property: &'a str) -> impl Iterator<Item = &'a Limit> {
@@ -1564,12 +1590,8 @@ pub(crate) fn picture_graph(holds: &[Limit], width: u32, height: u32) -> String 
             most_h.unwrap_or(u64::from(height))
         ));
     }
-    for limit in held(holds, picture_property::FRAME_RATE) {
-        if let Some(milli) = number(limit)
-            && (limit.compare == compare::EXACTLY || limit.compare == compare::AT_MOST)
-        {
-            steps.push(format!("fps={milli}/1000"));
-        }
+    if let Some(milli) = held_rate(holds, rate) {
+        steps.push(format!("fps={milli}/1000"));
     }
     for limit in held(holds, picture_property::LAYOUT) {
         if limit.compare == compare::EXACTLY
@@ -1589,26 +1611,20 @@ pub(crate) fn picture_graph(holds: &[Limit], width: u32, height: u32) -> String 
     }
 }
 
-/// The graph that holds sound to `holds`.
-pub(crate) fn sound_graph(holds: &[Limit]) -> String {
+/// The graph that holds sound of `rate` samples a second and `channels` channels to `holds`: an exact value is
+/// made, and an at most only lowers.
+pub(crate) fn sound_graph(holds: &[Limit], rate: u32, channels: u32) -> String {
     let mut resample = Vec::new();
     let mut format = Vec::new();
+    if let Some(rate) = held_value(holds, sound_property::SAMPLE_RATE, Some(u64::from(rate))) {
+        resample.push(format!("aresample={rate}"));
+    }
+    if let Some(held) = held_value(holds, sound_property::CHANNELS, Some(u64::from(channels))) {
+        let held = u32::try_from(held).unwrap_or(2).max(1);
+        format.push(format!("channel_layouts={}", raw::layout_text(None, held)));
+    }
     for limit in holds {
         match limit.property.as_str() {
-            sound_property::SAMPLE_RATE => {
-                if let Some(rate) = number(limit) {
-                    resample.push(format!("aresample={rate}"));
-                }
-            }
-            sound_property::CHANNELS => {
-                if let Some(channels) = number(limit) {
-                    let channels = u32::try_from(channels).unwrap_or(2);
-                    format.push(format!(
-                        "channel_layouts={}",
-                        raw::layout_text(None, channels)
-                    ));
-                }
-            }
             sound_property::FORMAT => {
                 if let Ok(name) = String::from_value(&limit.value) {
                     let name = name.as_str();
@@ -1673,12 +1689,25 @@ impl Filter {
         }
     }
 
+    /// Pictures a second of the input, in thousandths, when it says.
+    fn source_rate(&self) -> Option<u32> {
+        self.input
+            .as_ref()
+            .and_then(PictureDescription::of)
+            .and_then(|picture| picture.frame_rate)
+    }
+
     fn graph_for_picture(
         &self,
         frame: &frame::Video,
         time_base: Rational,
     ) -> Result<filter::Graph, ffmpeg::Error> {
-        let spec = picture_graph(&self.holds, frame.width(), frame.height());
+        let spec = picture_graph(
+            &self.holds,
+            frame.width(),
+            frame.height(),
+            self.source_rate(),
+        );
         let args = format!(
             "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect=1/1",
             frame.width(),
@@ -1695,7 +1724,7 @@ impl Filter {
         frame: &frame::Audio,
         time_base: Rational,
     ) -> Result<filter::Graph, ffmpeg::Error> {
-        let spec = sound_graph(&self.holds);
+        let spec = sound_graph(&self.holds, frame.rate(), u32::from(frame.channels()));
         let args = format!(
             "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
             time_base.numerator(),
@@ -1758,12 +1787,7 @@ impl Filter {
                         .as_ref()
                         .and_then(PictureDescription::of)
                         .and_then(|picture| picture.frame_rate);
-                    let held_rate = self
-                        .holds
-                        .iter()
-                        .find(|limit| limit.property == picture_property::FRAME_RATE)
-                        .and_then(number)
-                        .and_then(|rate| u32::try_from(rate).ok());
+                    let held_rate = held_rate(&self.holds, rate);
                     self.telling.say(
                         picture_description(
                             &self.picture_frame,
