@@ -1290,6 +1290,12 @@ pub(crate) struct Decode {
     device: Option<(Arc<raw::Device>, String)>,
     /// Decoders of the system's tried first, quietly, by name; FFmpeg's own after.
     system: Vec<String>,
+    /// What a decoder in memory refuses is a stream's damage, and is passed over.
+    damaged: bool,
+    /// How many packets were refused, the last with why.
+    refused: (u64, String),
+    /// Where the next frame is taken to be when it does not say.
+    next: Option<i64>,
     packets: Option<PacketDescription>,
     time_base: Rational,
     decoder: Option<Decoder>,
@@ -1332,6 +1338,9 @@ impl Decode {
         Decode {
             device,
             system: Vec::new(),
+            damaged: false,
+            refused: (0, String::new()),
+            next: None,
             packets: None,
             time_base: Rational(1, 1),
             decoder: None,
@@ -1368,6 +1377,51 @@ impl Decode {
             system: names.iter().map(ToString::to_string).collect(),
             ..Decode::new(None)
         }
+    }
+
+    /// The same decoder, which passes over what a broadcast damaged: it goes on from the next packet it can read,
+    /// and fails only when it could read none.
+    pub(crate) fn over_damage(mut self) -> Decode {
+        self.damaged = true;
+        self
+    }
+
+    /// Whether what the decoder refuses now is passed over: in memory, there is no other to go on with.
+    fn passes_over(&mut self, why: &ffmpeg::Error) -> bool {
+        let passes = self.damaged && (self.device.is_none() || self.fell_back.is_some());
+        if passes {
+            self.refused.0 += 1;
+            self.refused.1 = why.to_string();
+        }
+        passes
+    }
+
+    /// The end of a decoder that passes damage over: one that read nothing of what it was given failed.
+    fn check_read(&self) -> Result<(), ProviderError> {
+        if !self.damaged || self.sent + self.refused.0 == 0 || self.given.is_some() {
+            return Ok(());
+        }
+        let why = match self.refused.1.as_str() {
+            "" => "the decoder found nothing in it",
+            why => why,
+        };
+        Err(cibucan::error::bad_value(&format!(
+            "nothing of a track could be decoded: {why}"
+        )))
+    }
+
+    /// How long the frame just decoded lasts, in ticks: a picture by the rate the stream states, sound by its
+    /// samples.
+    fn lasts(&self, picture: bool) -> i64 {
+        let lasts = if picture {
+            let rate = self.packets.as_ref().and_then(|packets| packets.frame_rate);
+            let rate = rate.and_then(|rate| i32::try_from(rate).ok()).filter(|rate| *rate > 0);
+            1i64.rescale(Rational(1000, rate.unwrap_or(30_000)), self.time_base)
+        } else {
+            let rate = i32::try_from(self.sound.rate()).unwrap_or(48_000).max(1);
+            (self.sound.samples() as i64).rescale(Rational(1, rate), self.time_base)
+        };
+        lasts.max(1)
     }
 
     /// Why the device was left, when it was.
@@ -1501,7 +1555,11 @@ impl Decode {
                 Ok(true)
             }
             Err(error) if again(&error) => Ok(false),
-            Err(ffmpeg::Error::InvalidData) => Ok(true),
+            Err(error @ ffmpeg::Error::InvalidData) => {
+                self.passes_over(&error);
+                Ok(true)
+            }
+            Err(error) if self.passes_over(&error) => Ok(true),
             Err(error) => {
                 self.fall_back(&error)?;
                 Ok(false)
@@ -1515,6 +1573,7 @@ impl Decode {
 
     /// Takes what the decoder has until `room` units wait.
     fn drain_to(&mut self, room: usize) -> Result<(), ProviderError> {
+        let mut refused_now = 0;
         while self.out.len() < room && !self.finished {
             let received = match self.decoder.as_mut() {
                 Some(Decoder::Picture(decoder)) => self
@@ -1540,7 +1599,20 @@ impl Decode {
                 }
                 Err(ffmpeg::Error::Eof) => {
                     self.finished = true;
-                    return Ok(());
+                    return self.check_read();
+                }
+                Err(error) if self.passes_over(&error) => {
+                    if !self.eof {
+                        return Ok(());
+                    }
+                    // Nothing more is sent: what it still holds is asked for until its end, or until it is
+                    // plainly not coming to one.
+                    refused_now += 1;
+                    if refused_now > KEPT {
+                        self.finished = true;
+                        return self.check_read();
+                    }
+                    continue;
                 }
                 Err(error) => {
                     self.fall_back(&error)?;
@@ -1553,6 +1625,23 @@ impl Decode {
             } else {
                 self.sound.timestamp()
             };
+            if !picture && (self.sound.samples() == 0 || self.sound.rate() == 0) {
+                continue;
+            }
+            // A frame that does not say its time comes right after the last.
+            let at = match (at, self.next) {
+                (None, Some(next)) => {
+                    if picture {
+                        self.picture.set_pts(Some(next));
+                    } else {
+                        self.sound.set_pts(Some(next));
+                    }
+                    Some(next)
+                }
+                (None, None) if self.damaged => continue,
+                (at, _) => at,
+            };
+            self.next = at.map(|at| at + self.lasts(picture));
             if self.fell_back.is_some()
                 && let (Some(at), Some(given)) = (at, self.given)
                 && at <= given

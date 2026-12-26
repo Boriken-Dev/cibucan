@@ -1166,6 +1166,7 @@ mod at_most;
 mod changes;
 mod clock;
 mod d3d11_lock;
+mod damage;
 mod encoder_ends;
 mod fallback;
 mod join;
