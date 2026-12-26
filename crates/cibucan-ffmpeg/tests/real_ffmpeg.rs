@@ -423,8 +423,16 @@ fn a_picture_already_h264_is_copied_not_encoded_again_each_way() {
             ),
             &input,
         );
-        let sizes = |stream: &[u8]| probed("packet=size", "v:0", stream);
-        assert_eq!(sizes(&output), sizes(&input), "{mode}");
+        let sizes = |stream: &[u8]| -> Vec<u64> {
+            let said = probed("packet=size", "v:0", stream);
+            said.iter().filter_map(|size| size.parse().ok()).collect()
+        };
+        let (made, had) = (sizes(&output), sizes(&input));
+        assert_eq!(made.len(), had.len(), "{mode}");
+        // MP4 gives each part of a picture a length of four bytes where the stream had a start code of three or four.
+        for (made, had) in made.iter().zip(&had) {
+            assert!(made.abs_diff(*had) <= 8, "{mode}: {made} and {had}");
+        }
     }
 }
 
