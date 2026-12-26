@@ -17,7 +17,7 @@ pub fn manifest(item: &Item, cuts: &Cuts) -> Result<String, ProviderError>;  // 
 ## What a host gives
 
 - A rendition's `format` carries `codecs=`; its `facts` or tracks carry rates, sizes and languages. A bit rate is
-  required of each.
+  required of each, and codecs of pictures and sound: dash.js plays nothing of a manifest without them.
 - `whole_start` (of a rendition of pictures or its picture track) where every piece is read whole from its own
   beginning, with no picture dropped.
 - A rendition's `tracks` say what its pieces hold: list them always. One that holds pictures and sound is left out
@@ -32,8 +32,8 @@ pub fn manifest(item: &Item, cuts: &Cuts) -> Result<String, ProviderError>;  // 
 ## Answers
 
 - An item with nothing in a format it takes, one that has pictures and no rendition of them, in such a format, that
-  holds them without sound, or a listed rendition without a bit rate: unsupported, each saying which in its message.
-  Any option: bad value.
+  holds them without sound, or a listed rendition without a bit rate or, but for text, codecs: unsupported, each
+  saying which in its message. Any option: bad value.
 - A name it did not write and a part: missing. A piece that is not listed: missing, except of a live item the next
   (`Later` where `even_ms` is, `Piece` where `part_ms` is) and with `part_ms` the one after.
 

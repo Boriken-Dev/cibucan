@@ -357,12 +357,20 @@ impl Period<'_, '_> {
                 "a rendition of this item says no bit rate, which a manifest must say of each",
             ));
         };
+        let codecs = codecs(&rendition.format);
+        // dash.js plays nothing of a manifest that leaves them out, and says only that there are no streams.
+        if codecs.is_none() && of != kind::TEXT {
+            return Err(error::unsupported(&format!(
+                "the format of the rendition `{}` says no codecs, which a player of a manifest goes by",
+                rendition.id
+            )));
+        }
         let _ = write!(
             text,
             "      <Representation id=\"{}\" bandwidth=\"{bandwidth}\"",
             folder(&rendition.id)
         );
-        if let Some(codecs) = codecs(&rendition.format) {
+        if let Some(codecs) = codecs {
             let _ = write!(text, " codecs=\"{}\"", escaped(&codecs));
         }
         let number = |name| outlets::number_of(rendition, of, name).filter(|n| *n > 0);
@@ -761,7 +769,7 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
 /// # Errors
 ///
 /// Unsupported when no rendition is in a format DASH takes here, the item has pictures and none of them can be listed
-/// apart from sound, one listed says no bit rate, or a live item lacks the host's clock or the time of its own.
+/// apart from sound, one listed says no bit rate or (but for text) no codecs, or a live item lacks the host's clock or the time of its own.
 pub fn manifest(item: &Item, cuts: &Cuts) -> Result<String, ProviderError> {
     let sets = sets(&chosen(item)?);
     if item.live {

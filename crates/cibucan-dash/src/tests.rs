@@ -463,6 +463,28 @@ fn an_item_of_nothing_but_pictures_and_sound_in_one_is_refused_saying_why() {
 }
 
 #[test]
+fn pictures_and_sound_say_their_codecs_and_text_need_not() {
+    let whole = apart();
+    let cut = pieces(&[1000]);
+    assert!(manifest(&whole, &all(&whole, &cut)).is_ok());
+    for (at, one) in whole.renditions.iter().enumerate() {
+        let mut item = whole.clone();
+        let essence = one.format.split(';').next().expect("a type").to_string();
+        let is_text = essence == "text/vtt";
+        item.renditions[at].format = essence;
+        let written = manifest(&item, &all(&item, &cut));
+        if is_text {
+            assert!(written.is_ok(), "{}", one.id);
+            continue;
+        }
+        let refused = written.expect_err("no codecs");
+        assert!(error::is_unsupported(&refused));
+        let names = format!("`{}`", one.id);
+        assert!(refused.message().contains(&names), "{}", refused.message());
+    }
+}
+
+#[test]
 fn a_rate_is_needed_and_a_transport_stream_is_not_taken() {
     let mut bare = video("main", 1, 1, 1);
     bare.facts = Map::new();

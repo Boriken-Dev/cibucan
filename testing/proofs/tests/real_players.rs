@@ -428,10 +428,18 @@ fn ffmpeg_reads_a_film_whole_through_both_outlets() {
         let split = || {
             lent(vec![
                 (
-                    rendition("v", "video/mp4", &[kind::PICTURE], &["a"]),
+                    rendition(
+                        "v",
+                        "video/mp4;codecs=\"avc1.42C01E\"",
+                        &[kind::PICTURE],
+                        &["a"],
+                    ),
                     &pictures,
                 ),
-                (rendition("a", "audio/mp4", &[kind::SOUND], &[]), &sound),
+                (
+                    rendition("a", "audio/mp4;codecs=\"mp4a.40.2\"", &[kind::SOUND], &[]),
+                    &sound,
+                ),
             ])
         };
         let cases: [(&str, &str, Lent, &[&str]); 4] = [

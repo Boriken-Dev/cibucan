@@ -37,7 +37,7 @@ fn lent(live: bool) -> Lent {
     facts.set(facts::BIT_RATE, 1000u64);
     let rendition = Rendition {
         id: "main".to_string(),
-        format: "video/mp4".to_string(),
+        format: "video/mp4;codecs=\"avc1.42C01E\"".to_string(),
         facts,
         ..Rendition::default()
     };

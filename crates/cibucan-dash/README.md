@@ -13,7 +13,8 @@ is. It opens no socket and holds no piece: the host lists its pieces, makes them
   beside them, a set a language. A rendition that holds pictures and sound in one is left out, as dash.js refuses it.
   `segmentAlignment` only where the pieces show it. An item whose pictures cannot be listed apart from sound is
   refused, not listed as its sound.
-- **Nothing made up**: what a rendition does not say is left out. Each needs a bit rate, which the format requires.
+- **Nothing made up**: what a rendition does not say is left out. Each needs a bit rate, which the format requires, and
+  its codecs (text aside), without which dash.js plays nothing.
   `startWithSAP` is said of pictures only where the host states `whole_start`, that every piece is read whole from
   its own beginning.
 - **Live items**: counted by number where the host holds to one length (`even_ms`), else as a timeline; `UTCTiming`
