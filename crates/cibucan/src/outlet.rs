@@ -153,7 +153,9 @@ pub struct Rendition {
     /// What is known of it as a whole, by names its format defines.
     #[map(default)]
     pub facts: Map,
-    /// The tracks each of its pieces holds.
+    /// The tracks each of its pieces holds, which a host should always list. With none listed an outlet goes by the
+    /// format's type alone: a rendition that holds more than one kind of track is taken for one kind, and no error
+    /// says so.
     #[map(default)]
     pub tracks: Vec<Track>,
     /// The ids of the renditions that go with it, for one that does not hold everything. Empty: it goes alone.
@@ -192,9 +194,15 @@ pub struct Pieces {
     /// When what is stamped 0 was made, or would have been, in milliseconds since the Unix epoch. A live item needs
     /// it.
     pub zero_unix_ms: Option<i64>,
+    /// How many pieces that began the clock again are listed no more; none where the host does not count.
+    pub jumps: Option<u64>,
 }
 
 /// One piece of a rendition.
+///
+/// A client can read it with nothing before it but the rendition's start, unless its first part says it does not
+/// begin. It still begins where a client that starts there cannot read a few units shown before its first whole one,
+/// and drops them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
 pub struct Piece {
     /// Its number, one more than the piece before.

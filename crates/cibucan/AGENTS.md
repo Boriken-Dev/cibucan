@@ -106,10 +106,15 @@ pub enum Answer {                                       // as a map: tag `answer
 - `OutletInfo { id, title, format, also, entry, takes, live, whole, options }`; `Asked { name, query, options }`.
 - `Item { renditions, live, length_ms, query, now_unix_ms, clock }`; `Rendition { id, format, facts: Map, tracks:
   Vec<Track>, beside, query }`; `Track { kind, facts: Map }`. The names of facts and kinds of tracks belong to whoever
-  defines the format; a host passes them on unread.
-- `Pieces { pieces, making: Option<Making>, ended, even_ms, part_ms, zero_unix_ms }`; `Piece { number, start_ms,
-  length_ms, jumped, parts }`; `Making { number, start_ms, parts, full }`; `Part { length_ms, begins }`.
+  defines the format; a host passes them on unread. A host should always list a rendition's `tracks`: with none, an
+  outlet goes by the format's type alone and takes it for one kind, with no error.
+- `Pieces { pieces, making: Option<Making>, ended, even_ms, part_ms, zero_unix_ms, jumps: Option<u64> }` (`jumps`:
+  how many pieces that began the clock again are listed no more); `Piece { number, start_ms, length_ms, jumped,
+  parts }`; `Making { number, start_ms, parts, full }`; `Part { length_ms, begins }`.
 - An item that is whole lists every piece, made or not. Renditions need not be cut at the same places.
+- A client can read a piece with nothing before it but the rendition's start, unless its first part says it does not
+  begin. It still begins where a client that starts there cannot read a few units shown before its first whole one,
+  and drops them.
 
 ## Models (setup only, never per unit)
 
