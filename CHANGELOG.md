@@ -139,3 +139,7 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: finding proved each device in the worker and then opened every one in the host's process,
   which could block as a proof could. A device is opened there when a step of the process first uses it, once,
   under the proofs' deadline on a thread of its own; one that does not open fails that run in words.
+- `cibucan-kit`: an MP4 sliced from a time gathered a fragment's samples by bytes and time alone: 64 million samples
+  that last nothing and weigh nothing, in a `moov` within bounds, were held in one run. A fragment holds at most
+  65,536 samples, a track that counts more samples than a table could size is refused, and sums of the file's
+  numbers are checked where `usize` is 32 bits.

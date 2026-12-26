@@ -29,6 +29,11 @@ const BOXES: usize = 1 << 20;
 const FRAGMENT_MS: u64 = 2000;
 /// The most bytes of samples a fragment made here holds; a fragment that would hold more ends sooner.
 const FRAGMENT_BYTES: u64 = 16 << 20;
+/// The most samples a fragment holds: samples that last nothing are all before the end of its two seconds.
+const FRAGMENT_SAMPLES: u32 = 65_536;
+/// The most samples a track may count: as many as a `moov` at its bound sizes one by one. A track that says more
+/// (a size said once for all) is refused, so a walk to a time is bounded.
+const TRACK_SAMPLES: u32 = (MOOV_BYTES / 4) as u32;
 /// The largest sample taken.
 const SAMPLE_BYTES: u32 = 64 << 20;
 /// What a box's header is at least.
@@ -144,7 +149,7 @@ fn children(bytes: &[u8], range: Range<usize>) -> Vec<Inner> {
             },
             size => (size, 8),
         };
-        if size < header || at + size > range.end {
+        if size < header || at.checked_add(size).is_none_or(|end| end > range.end) {
             break;
         }
         found.push(Inner {
@@ -202,8 +207,16 @@ impl Table {
 
     fn entry(&self, bytes: &[u8], index: u32) -> Option<usize> {
         (index < self.count)
-            .then(|| self.at + index as usize * self.size)
-            .filter(|at| at + self.size <= bytes.len())
+            .then(|| {
+                (index as usize)
+                    .checked_mul(self.size)
+                    .and_then(|from| from.checked_add(self.at))
+            })
+            .flatten()
+            .filter(|at| {
+                at.checked_add(self.size)
+                    .is_some_and(|end| end <= bytes.len())
+            })
     }
 }
 
@@ -358,6 +371,11 @@ fn track_of(moov: &[u8], trak: &Inner, movie_scale: u32) -> Result<Option<Track>
     } else {
         return Err(bad("a track gives no sizes"));
     };
+    if samples > TRACK_SAMPLES {
+        return Err(bad(format!(
+            "a track counts {samples} samples: more samples than a table could size, {TRACK_SAMPLES} at most"
+        )));
+    }
     let (chunks, wide) = match (table(b"stco"), table(b"co64")) {
         (Some(stco), _) => (Table::of(moov, &stco.body, 0, 4)?, false),
         (None, Some(co64)) => (Table::of(moov, &co64.body, 0, 8)?, true),
@@ -531,9 +549,11 @@ impl Walk {
                 .and_then(|at| be32(moov, at))
                 .ok_or_else(|| bad("a size is cut off"))?,
             Sizes::Each { table, bits } => {
-                let bit = self.index as usize * *bits as usize;
-                let at = table.at + bit / 8;
                 let cut = || bad("a size is cut off");
+                let bit = (self.index as usize)
+                    .checked_mul(*bits as usize)
+                    .ok_or_else(cut)?;
+                let at = table.at.checked_add(bit / 8).ok_or_else(cut)?;
                 match bits {
                     16 => u32::from(be16(moov, at).ok_or_else(cut)?),
                     8 => u32::from(*moov.get(at).ok_or_else(cut)?),
@@ -850,6 +870,7 @@ impl<R: Read + Seek> Fragments<R> {
         }
         let mut runs: Vec<(usize, Vec<Sample>)> = Vec::new();
         let mut bytes = 0u64;
+        let mut count = 0u32;
         'tracks: for at in 0..self.tracks.len() {
             let mut run = Vec::new();
             while let Some(sample) = self.next[at] {
@@ -864,15 +885,16 @@ impl<R: Read + Seek> Fragments<R> {
                 if time >= self.until_ms || !same {
                     break;
                 }
-                if bytes + u64::from(sample.size) > FRAGMENT_BYTES
-                    && !(runs.is_empty() && run.is_empty())
-                {
+                let full =
+                    bytes + u64::from(sample.size) > FRAGMENT_BYTES || count >= FRAGMENT_SAMPLES;
+                if full && !(runs.is_empty() && run.is_empty()) {
                     if !run.is_empty() {
                         runs.push((at, run));
                     }
                     break 'tracks;
                 }
                 bytes += u64::from(sample.size);
+                count += 1;
                 run.push(sample);
                 self.next[at] = self.walks[at].next(track, &self.moov, self.length)?;
             }
@@ -938,7 +960,12 @@ impl<R: Read + Seek> Fragments<R> {
         let mut offset = size + 8;
         for (_, run) in runs {
             offsets.push(offset);
-            offset += run.iter().map(|sample| sample.size).sum::<u32>();
+            let sizes = run
+                .iter()
+                .try_fold(0u32, |sum, sample| sum.checked_add(sample.size));
+            offset = sizes
+                .and_then(|sizes| offset.checked_add(sizes))
+                .ok_or_else(|| bad("a fragment of more bytes than it may hold"))?;
         }
         let mut made = header(trafs(&offsets), self.sequence);
         made.extend_from_slice(&((bytes + 8) as u32).to_be_bytes());

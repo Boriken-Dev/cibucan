@@ -70,7 +70,8 @@ wakes the caller's signal when it passes.
   other tracks begin at their sample shown at or before the picture; before the first picture, at the time, and
   `begins_at_ms` is the earliest. Tables read: `stts`, `ctts`, `stss` (absent: all sync), `stsc`, `stsz`/`stz2`,
   `stco`/`co64`; samples are walked through them as they go, nothing held twice. Bounds: a `moov` of at most 256
-  MiB, a million boxes at the top, a sample of at most 64 MiB, counts no larger than their boxes, every byte named
-  inside the file, else `NotMp4` in words. An MP4 already in fragments (`mvex`) is copied from the `moof` whose
+  MiB, a million boxes at the top, a sample of at most 64 MiB, counts no larger than their boxes, a track of at most
+  as many samples as a `moov` at its bound sizes one by one (64 Mi), a fragment of at most 65,536 samples, every byte
+  named inside the file, sums of the file's numbers checked, else `NotMp4` in words. An MP4 already in fragments (`mvex`) is copied from the `moof` whose
   picture run begins with a sync sample at or before the time, found by walking the top boxes.
 - `SliceError::{Io, NotMatroska, NotMp4, NoCluster}`.

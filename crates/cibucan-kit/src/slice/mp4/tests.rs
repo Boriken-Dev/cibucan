@@ -737,3 +737,76 @@ fn a_fallback_given_an_mp4_again_from_the_time_it_asks_loses_nothing() {
     let pictures: Vec<u32> = of(&samples, 1).iter().map(|sample| sample.index).collect();
     assert_eq!(pictures, (0..250).collect::<Vec<u32>>());
 }
+
+/// The `trun` sample counts of each `moof` of a fragmented MP4, in order.
+fn counts_per_fragment(bytes: &[u8]) -> Vec<u32> {
+    children(bytes, 0..bytes.len())
+        .iter()
+        .filter(|top| &top.kind == b"moof")
+        .map(|moof| {
+            children(bytes, moof.body.clone())
+                .iter()
+                .filter(|inner| &inner.kind == b"traf")
+                .flat_map(|traf| children(bytes, traf.body.clone()))
+                .filter(|inner| &inner.kind == b"trun")
+                .map(|trun| be32(bytes, trun.body.start + 4).expect("count"))
+                .sum()
+        })
+        .collect()
+}
+
+#[test]
+fn a_fragment_holds_a_bounded_number_of_samples_however_little_they_last() {
+    // 200,000 samples of 4 bytes that last nothing: every one is before the end of the first two seconds.
+    let mut picture = pictures(200_000, 200_000);
+    for sample in &mut picture.samples {
+        sample.size = 4;
+        sample.duration = 0;
+    }
+    picture.per_chunk = 1000;
+    let (_, bytes) = sliced(mp4(&[picture], true), 0);
+    let counts = counts_per_fragment(&bytes);
+    assert!(
+        counts.iter().all(|count| *count <= super::FRAGMENT_SAMPLES),
+        "{counts:?}"
+    );
+    assert_eq!(counts.iter().sum::<u32>(), 200_000);
+}
+
+#[test]
+fn a_track_that_counts_more_samples_than_a_table_could_size_is_refused_at_once() {
+    // One sample description; one run of times of 2^32 - 1 samples that last nothing, each of one byte said once for
+    // all, in one chunk.
+    let mut stbl = full(b"stsd", 0, 0, &table(&[boxed(b"avc1", &[1; 16])]));
+    stbl.extend(full(b"stts", 0, 0, &table(&[words(&[u32::MAX, 0])])));
+    stbl.extend(full(b"stsc", 0, 0, &table(&[words(&[1, u32::MAX, 1])])));
+    stbl.extend(full(b"stsz", 0, 0, &words(&[1, u32::MAX])));
+    stbl.extend(full(b"stco", 0, 0, &table(&[words(&[8])])));
+    let mut minf = full(b"vmhd", 0, 1, &[0; 8]);
+    minf.extend(boxed(b"stbl", &stbl));
+    let mut mdia = full(b"mdhd", 0, 0, &words(&[0, 0, 1000, 0, 0]));
+    let mut hdlr = words(&[0]);
+    hdlr.extend_from_slice(b"vide");
+    hdlr.extend_from_slice(&[0; 13]);
+    mdia.extend(full(b"hdlr", 0, 0, &hdlr));
+    mdia.extend(boxed(b"minf", &minf));
+    let mut tkhd = words(&[0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    tkhd.extend_from_slice(&[0; 44]);
+    let mut trak = full(b"tkhd", 0, 3, &tkhd);
+    trak.extend(boxed(b"mdia", &mdia));
+    let mut header = words(&[0, 0, 1000, 0, 1 << 16]);
+    header.extend_from_slice(&[0; 76]);
+    header.extend(words(&[2]));
+    let mut moov = full(b"mvhd", 0, 0, &header);
+    moov.extend(boxed(b"trak", &trak));
+    let mut file = boxed(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+    file.extend(boxed(b"mdat", &[0; 64]));
+    file.extend(boxed(b"moov", &moov));
+    let began = std::time::Instant::now();
+    let failed = slice_mp4(Cursor::new(file), 60_000).err();
+    assert!(
+        matches!(&failed, Some(SliceError::NotMp4(why)) if why.contains("more samples")),
+        "{failed:?}"
+    );
+    assert!(began.elapsed() < core::time::Duration::from_secs(1));
+}
