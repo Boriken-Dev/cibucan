@@ -157,7 +157,6 @@ pub(crate) trait Part: Send {
     }
     /// An encoder stands in for one that gives only the packets `gives` answers true for, by number; other
     /// parts ignore it.
-    /// opened; other parts ignore it.
     #[cfg(test)]
     fn stand_in(&mut self, gives: fn(u64) -> bool) {
         let _ = gives;

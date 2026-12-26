@@ -1818,7 +1818,7 @@ pub(crate) fn layout_text(
     }
 }
 
-// Tells an encoder not yet open that its sound is laid out as `frame`'s.
+/// Tells an encoder not yet open that its sound is laid out as `frame`'s.
 pub(crate) fn encode_layout(
     encoder: &mut ffmpeg::encoder::audio::Audio,
     frame: &frame::Audio,
