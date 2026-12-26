@@ -14,14 +14,14 @@ use cibucan::error;
 use cibucan::model::{Open, request};
 use cibucan::testing::{suite, within};
 use cibucan::unit::flags;
-use cibucan::{Unit, readiness};
+use cibucan::{Pool, Unit, readiness};
 use cibucan_media::forms::framing;
 use cibucan_media::{PacketDescription, PixelAspect, TimeBase};
 use cibucan_mf::{HARDWARE, HARDWARE_D3D11, MfConfig, MfStep, SOFTWARE};
 
-use support::drive::{Drive, Shown, decode, difference, edges};
-use support::exact::{Exact, boxed_h264};
-use support::{Content, Make, Packet, Stream, described, encode, picture, unit_of};
+use support::drive::{Drive, Shown, decode, difference, edges, lent};
+use support::exact::{Exact, boxed_h264, cut};
+use support::{Content, Make, Packet, Stream, described, encode, picture, resized, unit_of};
 
 /// The most the mean of a coded picture's samples may be from its source's, of 255: what these encoders lose at the
 /// rates asked. The picture after it in the source is always further.
@@ -96,8 +96,8 @@ fn the_contracts_suite_passes_over_every_edge() {
     within(240, || {
         let step = MfStep::default();
         for codec in CODECS {
-            // Fewer pictures than a receiver may hold on the device: the suite holds them all.
-            let mut make = Make::new(codec, 640, 368, 9);
+            // More pictures than a receiver may hold on the device: the run stops there, and goes on.
+            let mut make = Make::new(codec, 640, 368, 14);
             make.group = 4;
             make.both_sides = if codec == "h264" { 2 } else { 0 };
             let Some(stream) = made(make) else {
@@ -157,6 +157,76 @@ fn a_picture_of_1080_lines_is_shown_without_its_padding() {
                 let said = &shown[0].description;
                 assert_eq!((said.width, said.height), (1920, 1080), "{codec}");
                 assert_eq!(said.visible, None);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_picture_of_an_odd_size_is_described_as_it_is() {
+    within(120, || {
+        let step = MfStep::default();
+        // Only AV1 has them: H.264 and HEVC cut a 4:2:0 picture by twos.
+        let Some(stream) = made(Make::new("av1", 640, 368, 12)) else {
+            return;
+        };
+        let odd = resized(&stream, 639, 367);
+        for edge in edges(&step, "av1") {
+            let shown = decode(&step, edge, &odd.description(), odd.units()).expect("decodes");
+            assert_eq!(shown.len(), 12, "{edge}");
+            for (at, shown) in shown.iter().enumerate() {
+                let said = &shown.description;
+                assert_eq!((said.width, said.height), (639, 367), "{edge}");
+                assert_eq!(said.visible, None, "{edge}");
+                let own = source(Content::Moving, 640, 368, at);
+                let own = cut(&own, (640, 368), (0, 0, 639, 367));
+                let far = difference(&shown.samples, &own);
+                assert!(far < CLOSE, "{edge}, picture {at}: {far}");
+                // Colour a row off is wrong in one row alone, which the mean of all hides: light read as
+                // colour is some 50 away.
+                let light = 639 * 367;
+                for (what, row) in [
+                    ("last of light", light - 639..light),
+                    ("first of colour", light..light + 640),
+                    ("last of colour", own.len() - 640..own.len()),
+                ] {
+                    let far = difference(&shown.samples[row.clone()], &own[row]);
+                    assert!(far < 20.0, "{edge}, picture {at}, {what}: {far}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn a_lent_slot_gets_the_runs_own_picture_and_its_lender_the_memory() {
+    within(120, || {
+        let step = MfStep::default();
+        let stream = made(Make::new("h264", 640, 368, 3)).expect("a stream");
+        for edge in edges(&step, "h264") {
+            let mut drive = Drive::open(&step, edge, &stream.description()).expect("opens");
+            for unit in stream.units() {
+                let mut slot = cibucan::Slots::new(1);
+                let _ = slot.put(unit);
+                drive.run.offer(0, &mut slot).expect("takes");
+                assert!(slot.is_empty(), "room for three");
+            }
+            drive.run.end(0).expect("ends");
+            let lenders = Pool::new(3, 640 * 368 * 2);
+            let mut slots = lent(&lenders, 3);
+            let mut count = 0;
+            for _ in 0..1000 {
+                count += drive.run.pull(0, &mut slots).expect("gives").count;
+                if count == 3 {
+                    break;
+                }
+                assert_eq!(lenders.out(), 3 - count as usize, "{edge}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!((count, lenders.out()), (3, 0), "{edge}");
+            for at in 0..3 {
+                let unit = slots.take().expect("a picture");
+                assert_eq!((unit.start(), unit.flags() & flags::LENT), (at, 0));
             }
         }
     });

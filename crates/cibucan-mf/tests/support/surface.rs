@@ -32,7 +32,8 @@ pub fn read(unit: &Unit, width: u32, height: u32, ten_bits: bool) -> Vec<u16> {
         );
         let mut about = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut about);
-        assert_eq!((about.Width, about.Height), (width, height), "as described");
+        let even = (width.next_multiple_of(2), height.next_multiple_of(2));
+        assert_eq!((about.Width, about.Height), even, "no larger than it must");
         about.ArraySize = 1;
         about.MipLevels = 1;
         about.SampleDesc = DXGI_SAMPLE_DESC {
@@ -56,13 +57,15 @@ pub fn read(unit: &Unit, width: u32, height: u32, ten_bits: bool) -> Vec<u16> {
         answer.expect("readable");
         let bytes = if ten_bits { 2 } else { 1 };
         let mut out = Vec::with_capacity((width * height * 3 / 2) as usize);
-        for row in 0..(height + height / 2) as usize {
+        let light = (0..height).map(|row| (row, width));
+        let colour = (0..height.div_ceil(2)).map(|row| (about.Height + row, even.0));
+        for (row, across) in light.chain(colour) {
             let row = core::slice::from_raw_parts(
                 mapped
                     .pData
                     .cast::<u8>()
-                    .add(row * mapped.RowPitch as usize),
-                width as usize * bytes,
+                    .add(row as usize * mapped.RowPitch as usize),
+                across as usize * bytes,
             );
             super::samples(row, ten_bits, &mut out);
         }

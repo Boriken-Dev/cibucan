@@ -283,16 +283,18 @@ impl Exact {
     }
 }
 
-/// The part `shown` of a picture of `coded` samples.
+/// The part `shown` of a picture of `coded` samples, from an even place. Of an odd size, its colour has the pair and
+/// the row that its last column and row share with what is outside it.
 pub fn cut<T: Copy>(whole: &[T], coded: (u32, u32), shown: (u32, u32, u32, u32)) -> Vec<T> {
     let (width, height) = (coded.0 as usize, coded.1 as usize);
     let (left, top) = (shown.0 as usize, shown.1 as usize);
     let (across, down) = (shown.2 as usize, shown.3 as usize);
-    let light = (top..top + down).map(|y| y * width);
-    let colour = (top / 2..(top + down) / 2).map(|y| (height + y) * width);
+    let light = (top..top + down).map(|y| (y * width, across));
+    let pairs = across.next_multiple_of(2);
+    let colour = (top / 2..(top + down).div_ceil(2)).map(|y| ((height + y) * width, pairs));
     light
         .chain(colour)
-        .flat_map(|row| whole[row + left..row + left + across].iter().copied())
+        .flat_map(|(row, across)| whole[row + left..row + left + across].iter().copied())
         .collect()
 }
 

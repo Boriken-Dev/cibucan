@@ -122,6 +122,41 @@ pub fn unit_of(packet: &Packet) -> Unit {
     unit
 }
 
+/// `stream`, of AV1, saying it is of another size of as many blocks: what its encoder would not be asked for.
+pub fn resized(stream: &Stream, width: u32, height: u32) -> Stream {
+    let make = stream.make;
+    let long = |value: u32| (value - 1).ilog2() + 1;
+    // The sequence header has the bits of each less one, then each less one.
+    let (across, down) = (long(make.width), long(make.height));
+    let field = |width: u32, height: u32| {
+        let lengths = u64::from((across - 1) << 4 | (down - 1));
+        let sizes = u64::from(width - 1) << down | u64::from(height - 1);
+        lengths << (across + down) | sizes
+    };
+    let bits = (8 + across + down) as usize;
+    let (from, to) = (field(make.width, make.height), field(width, height));
+    let mut out = stream.clone();
+    let first = &mut out.packets[0].bytes;
+    let bit = |bytes: &[u8], at: usize| u64::from(bytes[at / 8] >> (7 - at % 8) & 1);
+    let read = |bytes: &[u8], at| (at..at + bits).fold(0, |all, at| all << 1 | bit(bytes, at));
+    // It is in the first bytes, after the unit that marks a picture.
+    let found: Vec<usize> = (0..256).filter(|at| read(first, *at) == from).collect();
+    let [at] = found[..] else {
+        panic!("the size is there once, not at {found:?}");
+    };
+    for place in 0..bits {
+        let (byte, shift) = ((at + place) / 8, 7 - (at + place) % 8);
+        let one = (to >> (bits - 1 - place) & 1) as u8;
+        first[byte] = first[byte] & !(1 << shift) | one << shift;
+    }
+    out.make = Make {
+        width,
+        height,
+        ..make
+    };
+    out
+}
+
 /// Picture `at` of `content`: light then colour, 8 bits a sample, packed tight.
 pub fn picture(content: Content, width: u32, height: u32, at: usize) -> Vec<u8> {
     let (width, height) = (width as usize, height as usize);

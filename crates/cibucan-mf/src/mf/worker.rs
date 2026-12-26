@@ -25,7 +25,9 @@ use super::flow::{Item, Ready, Shared};
 use super::gpu::{Copying, Gpu, Landings, Own};
 use super::picture::{self, Crop, Room};
 use super::system::{Platform, wait};
-use super::transform::{Area, Decoded, Place, Taken, Transform, Wanted, by_decoder, read_memory};
+use super::transform::{
+    Area, Decoded, Frame, Place, Taken, Transform, Wanted, by_decoder, read_memory,
+};
 use crate::bitstream::{self, Codec, Facts};
 use crate::describe::{Device, Shape, pictures};
 use crate::fault::Fault;
@@ -738,19 +740,7 @@ impl Worker {
             duration: i64::try_from(mark.length).unwrap_or(0),
             ..PictureDetail::default()
         };
-        let area = frame.area;
-        // Colour is at half of both directions: a picture that begins at an odd place cannot be cut out of it.
-        let cut = area.left.is_multiple_of(2) && area.top.is_multiple_of(2);
-        let inner = if cut {
-            area
-        } else {
-            Area {
-                left: 0,
-                top: 0,
-                width: frame.width,
-                height: frame.height,
-            }
-        };
+        let (inner, visible) = handed_on(&frame);
         let sample = if frame.ten { 2 } else { 1 };
         let crop = Crop {
             skip: inner.left as usize * sample,
@@ -759,13 +749,13 @@ impl Worker {
             pair: 2 * sample,
             rows: inner.height as usize,
         };
-        let in_memory = Shape {
+        let shape = Shape {
             width: inner.width,
             height: inner.height,
-            visible: (!cut).then(|| visible(area)),
+            visible,
             ten: frame.ten,
         };
-        let placed = |worker: &mut Worker, shape: Shape, device: Option<&Device>| Placed {
+        let placed = |worker: &mut Worker, device: Option<&Device>| Placed {
             start: mark.start,
             length: mark.length,
             gap: worker.gap.take_if(|gap| *gap <= mark.number).is_some(),
@@ -780,7 +770,7 @@ impl Worker {
                     picture::copied(bytes, frame.stride, frame.height as usize, crop, &detail)
                 });
                 let unit = unit.ok().flatten().ok_or_else(|| self.short())?;
-                let placed = placed(self, in_memory, None);
+                let placed = placed(self, None);
                 self.give(unit, placed);
                 Ok(())
             }
@@ -790,7 +780,7 @@ impl Worker {
                 }
                 let To::Surface { held } = to else {
                     let copying = self.landings.copy(&gpu, &texture, slice, None)?;
-                    let placed = placed(self, in_memory, None);
+                    let placed = placed(self, None);
                     self.copies.push_back((copying, placed));
                     return Ok(());
                 };
@@ -799,28 +789,13 @@ impl Worker {
                     inner.width.next_multiple_of(2),
                     inner.height.next_multiple_of(2),
                 );
-                let odd = size != (inner.width, inner.height);
-                let shape = Shape {
-                    width: size.0,
-                    height: size.1,
-                    visible: match (cut, odd) {
-                        (false, _) => Some(visible(area)),
-                        (true, true) => Some(visible(Area {
-                            left: 0,
-                            top: 0,
-                            ..area
-                        })),
-                        (true, false) => None,
-                    },
-                    ten: frame.ten,
-                };
                 let device = Device {
                     luid: gpu.luid.clone(),
                     held,
                 };
                 let corner = (inner.left, inner.top);
                 let copying = self.landings.copy(&gpu, &texture, slice, Some(CORNER))?;
-                let mut placed = placed(self, shape, Some(&device));
+                let mut placed = placed(self, Some(&device));
                 placed.left = Some(Left {
                     _decoded: decoded.sample,
                     texture,
@@ -939,13 +914,26 @@ impl Worker {
     }
 }
 
-fn visible(area: Area) -> Visible {
-    Visible {
+/// The part of a coded picture that is handed on, and the part of that to be shown, when it is not all of it. Colour
+/// is at half of both directions, so a picture that begins at an odd place cannot be cut out: all of it is handed on.
+fn handed_on(frame: &Frame) -> (Area, Option<Visible>) {
+    let area = frame.area;
+    if area.left.is_multiple_of(2) && area.top.is_multiple_of(2) {
+        return (area, None);
+    }
+    let whole = Area {
+        left: 0,
+        top: 0,
+        width: frame.width,
+        height: frame.height,
+    };
+    let visible = Visible {
         left: area.left,
         top: area.top,
         width: area.width,
         height: area.height,
-    }
+    };
+    (whole, Some(visible))
 }
 
 fn ticks_of(places: i128, base: TimeBase) -> i128 {
@@ -965,4 +953,37 @@ fn size_of_first(width: Option<u32>, height: Option<u32>) -> (u32, u32) {
 fn joined(codec: Codec, opening: &[u8], packet: &[u8]) -> Vec<u8> {
     let at = bitstream::mark(codec, packet);
     [&packet[..at], opening, &packet[at..]].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_picture_that_begins_at_an_odd_place_is_handed_on_with_more_around_it() {
+        let of = |left, top, width, height| {
+            let area = Area {
+                left,
+                top,
+                width,
+                height,
+            };
+            let frame = Frame {
+                width: 640,
+                height: 368,
+                area,
+                ..Frame::default()
+            };
+            (area, handed_on(&frame))
+        };
+        for (area, given) in [of(0, 0, 640, 368), of(0, 0, 639, 367), of(16, 34, 601, 300)] {
+            assert_eq!(given, (area, None));
+        }
+        let (_, (given, visible)) = of(15, 34, 601, 300);
+        assert_eq!((given.left, given.top), (0, 0));
+        assert_eq!((given.width, given.height), (640, 368));
+        let visible = visible.expect("a part of it");
+        assert_eq!((visible.left, visible.top), (15, 34));
+        assert_eq!((visible.width, visible.height), (601, 300));
+    }
 }

@@ -11,7 +11,7 @@ use cibucan::guatiao::library::ProviderError;
 use cibucan::kinds::Step;
 use cibucan::model::{Described, Open};
 use cibucan::unit::{Slots, buffer, flags};
-use cibucan::{RunHandle, Unit, readiness};
+use cibucan::{Pool, RunHandle, Unit, readiness};
 use cibucan_media::{PacketDescription, PictureDescription, PictureLayout};
 use cibucan_mf::{HARDWARE, HARDWARE_D3D11, MfStep, SOFTWARE};
 
@@ -247,6 +247,19 @@ impl Drive {
         assert_eq!(self.run.poll()? & readiness::ENDED, readiness::ENDED);
         Ok(())
     }
+}
+
+/// `slots` slots lent to a run, with a buffer of `lenders` in each.
+pub fn lent(lenders: &Pool, slots: usize) -> Slots {
+    let mut out = Slots::new(slots);
+    for _ in 0..slots {
+        let mut raw = lenders.take().expect("a buffer").into_raw();
+        raw.flags |= flags::LENT;
+        // SAFETY: the record is the pool's unit just let go.
+        let unit = unsafe { Unit::from_raw(raw) }.expect("filled");
+        out.put(unit).expect("room");
+    }
+    out
 }
 
 /// Every picture of `units`, decoded by `edge`.

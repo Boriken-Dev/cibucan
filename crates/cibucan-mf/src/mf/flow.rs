@@ -260,12 +260,12 @@ impl Flow for Decoding {
 
     fn pull(&mut self, output: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
         Decoding::only(output, "output")?;
-        let mut state = self.shared.lock();
-        let empty = (0..units.capacity())
+        let room = (0..units.capacity())
             .filter(|at| !units.is_filled(*at))
             .count();
         let (mut count, mut answer) = (0, 0);
-        while count < empty {
+        while count < room {
+            let mut state = self.shared.lock();
             // A batch is of one description: the first picture of another begins the next.
             let Some(ready) = state
                 .ready
@@ -279,10 +279,13 @@ impl Flow for Decoding {
             }
             state.progress.given += 1;
             state.progress.position = Some(ready.unit.start());
-            // There is an empty slot: they were counted.
+            // Outside the lock: a lent slot's unit is given back for this one, and that runs its owner's code.
+            drop(state);
+            // There is room: it was counted.
             let _ = units.put(ready.unit);
             count += 1;
         }
+        let state = self.shared.lock();
         if state.finished && state.ready.is_empty() {
             match &state.fault {
                 // What was decoded before it is given first.

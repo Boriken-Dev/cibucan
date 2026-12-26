@@ -37,14 +37,14 @@ opened at a time, on one input; a held limit is refused.
 - **Packets**: `annexb`, or `length` with `length_size` or an `avcC`/`hvcC` in `setup`; AV1 as its low-overhead units.
   H.264 and HEVC with no `framing` and no `setup` are refused at the first packet that shows no start code.
 - **Order**: pictures come out as shown, `start` and `length` those of their packets.
-- **Pictures in memory** are cut to the visible part, so `visible` is absent, unless it begins at an odd place.
-- **`width` and `height`** are the picture's as handed on, counted from the first pixel of what is handed on. A `d3d11`
-  receiver takes them from the description and not from the texture, which may be larger.
+- **`width` and `height`** are the shown picture's, odd ones too: it is cut out of the coded one, so `visible` is absent.
+  Only a picture that begins at an odd place, which colour at half size does not let be cut, comes whole, with
+  `visible`. A `d3d11` receiver takes them from the description and not from the texture, which may be larger.
 - **Pictures on the device** are copied there, out of the decoder's texture into one of the run's own, of one slice and
-  the size of the visible part (one larger where that is odd, with `visible`), which shaders and the video processor
-  read. The copy is queued before the unit is given, so it is ready for any work on the texture's own device. The device
-  is multithread protected: hold `ID3D11Multithread` around any sequence on its context. A receiver on the same adapter
-  may still have another device.
+  the size described, one larger where that is odd, which shaders and the video processor read. The copy is queued
+  before the unit is given, so it is ready for any work on the texture's own device. The device is multithread
+  protected: hold `ID3D11Multithread` around any sequence on its context. A receiver on the same adapter may still have
+  another device.
 - **`held`** (`surfaces`) is kept: when so many units are out the run stops, and goes on when one is given back. A unit
   shared is one. Units outlive the run, and may be given back on any thread.
 - **Colour**: the stream's headers win over the packets' description, field by field; what neither states is absent.
@@ -54,7 +54,10 @@ opened at a time, on one input; a held limit is refused.
 - **Losing its place** (a `GAP`, a packet that cannot be read, 48 packets without a picture): packets are skipped to the
   next marked `BEGINS` or carrying a sequence header, and the first picture from there has `GAP`. Pictures a decoder
   left out without a word are noticed by the later ones that come: the next has `GAP`.
-- **A picture its decoder marks corrupt** is left out: the next has `GAP`, and a key frame is asked for.
+- **A picture its decoder marks corrupt** is left out: the next has `GAP`, and a key frame is asked for. So
+  `PictureDetail::damaged` is 0 here, which says nothing: a decoder may conceal damage and not mark it.
+- **A lent slot** gets the run's own unit, and the lent one goes back unwritten.
+- **`Step::open_to`** is unsupported: no run is made on a device of the application's.
 - **Errors**: unsupported for a codec, depth, chroma or size nothing here decodes, or an adapter that is not there;
   `BAD_VALUE` for a description or framing that is wrong, and at the end when packets came and no picture did; the
   adapter's loss ends the run with its reason.
