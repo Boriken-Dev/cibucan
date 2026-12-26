@@ -190,6 +190,78 @@ pub(crate) fn same_sound(old: &Map, new: &Map) -> bool {
     }
 }
 
+/// The descriptions a part's output said, each from the unit it begins at, so a run tells a change in its place:
+/// [`Part::changes`] counts one when the next unit to be taken is the first of a new one, and [`Part::describe`]
+/// says the description of the last unit taken (the first, before any).
+#[derive(Debug, Default)]
+pub(crate) struct Telling {
+    /// Descriptions not yet passed, each with the number of the first unit made under it.
+    said: VecDeque<(u64, Map)>,
+    made: u64,
+    taken: u64,
+    /// Changes already passed.
+    reached: u64,
+}
+
+impl Telling {
+    /// The units made from now on are of `description`. Unless `again`, a description equal to the one in force is
+    /// no change; `again` tells it anew (an encoder opened anew).
+    pub(crate) fn say(&mut self, description: Map, again: bool) {
+        if let Some((at, last)) = self.said.back_mut() {
+            if *last == description && !again {
+                return;
+            }
+            if *at == self.made {
+                // Nothing was made under the last one: it never held.
+                *last = description;
+                let len = self.said.len();
+                if len >= 2 && self.said[len - 2].1 == self.said[len - 1].1 && !again {
+                    self.said.pop_back();
+                }
+                return;
+            }
+        }
+        self.said.push_back((self.made, description));
+    }
+
+    /// A unit was made under the description in force.
+    pub(crate) fn made(&mut self) {
+        self.made += 1;
+    }
+
+    /// A unit was taken.
+    pub(crate) fn taken(&mut self) {
+        self.taken += 1;
+        while self.said.len() > 1 && self.said[1].0 < self.taken {
+            self.said.pop_front();
+            self.reached += 1;
+        }
+    }
+
+    /// The description of the last unit taken; the first before any.
+    pub(crate) fn describe(&self) -> Option<Map> {
+        self.said
+            .front()
+            .map(|(_, description)| description.clone())
+    }
+
+    /// The description units are made under now.
+    pub(crate) fn last(&self) -> Option<&Map> {
+        self.said.back().map(|(_, description)| description)
+    }
+
+    /// Changes reached by the next unit to be taken.
+    pub(crate) fn changes(&self) -> u64 {
+        let next = self
+            .said
+            .iter()
+            .skip(1)
+            .filter(|(at, _)| *at <= self.taken && *at < self.made)
+            .count();
+        self.reached + next as u64
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Names.
 
@@ -882,7 +954,10 @@ pub(crate) struct Decode {
     fell_back: Option<String>,
     eof: bool,
     finished: bool,
-    description: Option<Map>,
+    telling: Telling,
+    /// What the last frame said of itself, and whether any frame was interlaced (a flow is, once one is).
+    key: Option<([i64; 9], bool)>,
+    interlaced: bool,
     /// Packets were lost before this place: what comes is dropped until a packet it can begin at.
     lost: bool,
     /// Asked to give what it holds: its end was sent, and it takes packets again once it gave every picture.
@@ -909,7 +984,9 @@ impl Decode {
             fell_back: None,
             eof: false,
             finished: false,
-            description: None,
+            telling: Telling::default(),
+            key: None,
+            interlaced: false,
             lost: false,
             giving: false,
             asks: Vec::new(),
@@ -1054,15 +1131,23 @@ impl Decode {
                 continue;
             }
             self.given = at.or(self.given);
+            // Each frame is compared with what was said: new parameters in the stream are a change, told before
+            // the first unit of the new one.
             let unit = if picture {
-                if self.description.is_none() {
+                let interlaced = self.interlaced || self.picture.is_interlaced();
+                let key = (raw::picture_key(&self.picture), interlaced);
+                if self.key != Some(key) {
+                    self.key = Some(key);
+                    self.interlaced = interlaced;
                     let surface = self.device.as_ref().map(|(_, kind)| surface_of(kind));
-                    self.description = Some(picture_description(
+                    let mut said = picture_description(
                         &self.picture,
                         self.time_base,
                         self.packets.as_ref().and_then(|packets| packets.frame_rate),
                         surface,
-                    ));
+                    );
+                    said.set("interlaced", interlaced);
+                    self.telling.say(said, false);
                 }
                 raw::picture_unit(&mut self.picture)
             } else {
@@ -1071,14 +1156,18 @@ impl Decode {
                 } else {
                     &mut self.sound
                 };
-                if self.description.is_none() {
-                    self.description = Some(sound_description(frame, self.time_base));
+                let key = (raw::sound_key(frame), false);
+                if self.key != Some(key) {
+                    self.key = Some(key);
+                    self.telling
+                        .say(sound_description(frame, self.time_base), false);
                 }
                 raw::sound_unit(frame)
             };
             let unit = unit
                 .ok_or_else(|| cibucan::error::internal("a decoded frame does not fit a unit"))?;
             self.out.push_back(unit);
+            self.telling.made();
         }
         Ok(())
     }
@@ -1171,7 +1260,11 @@ impl Part for Decode {
         if self.out.is_empty() {
             self.drain()?;
         }
-        Ok(self.out.pop_front())
+        let unit = self.out.pop_front();
+        if unit.is_some() {
+            self.telling.taken();
+        }
+        Ok(unit)
     }
 
     fn ended(&self, _output: u32) -> bool {
@@ -1179,7 +1272,11 @@ impl Part for Decode {
     }
 
     fn describe(&self, _output: u32) -> Option<Map> {
-        self.description.clone()
+        self.telling.describe()
+    }
+
+    fn changes(&self, _output: u32) -> u64 {
+        self.telling.changes()
     }
 
     fn asking(&mut self) -> Vec<Ask> {

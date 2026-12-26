@@ -42,6 +42,8 @@ pub struct Pipeline {
     told: Vec<bool>,
     /// The last part's changes of description already told, by output.
     seen: Vec<u64>,
+    /// The description of the units handed out since the last change told, by output: what `describe` answers.
+    said: Vec<Option<Map>>,
     /// What its parts ask of what feeds the run.
     asks: Vec<Ask>,
     /// Asked to give what it holds: the next part to ask, once every part before it gave what it held.
@@ -169,6 +171,7 @@ impl Pipeline {
             changed: Vec::new(),
             told: Vec::new(),
             seen: Vec::new(),
+            said: Vec::new(),
             asks: Vec::new(),
             giving: None,
             failed: None,
@@ -324,6 +327,7 @@ impl Pipeline {
                 self.changed.push(false);
                 self.told.push(false);
                 self.seen.push(0);
+                self.said.push(None);
             }
             for output in 0..outputs {
                 if !self.told[output] && self.parts[last].describe(output as u32).is_some() {
@@ -456,6 +460,9 @@ impl Flow for Pipeline {
         let mut answer = count;
         if core::mem::take(&mut self.changed[at]) {
             answer |= moved::CHANGED;
+            // Said now, before more is taken: the units just given are of the description of the last taken.
+            let last = self.last();
+            self.said[at] = self.parts[last].describe(output);
         }
         if self.ready[at].is_empty() && self.parts[self.last()].ended(output) {
             answer |= moved::ENDED;
@@ -529,6 +536,9 @@ impl Flow for Pipeline {
     }
 
     fn describe(&mut self, output: u32) -> Result<Map, ProviderError> {
+        if let Some(Some(said)) = self.said.get(output as usize) {
+            return Ok(said.clone());
+        }
         self.parts[self.last()]
             .describe(output)
             .ok_or_else(|| cibucan::error::not_found("that output is not described yet"))

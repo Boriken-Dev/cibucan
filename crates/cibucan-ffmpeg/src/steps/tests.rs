@@ -980,4 +980,167 @@ fn tracks_of(bytes: &[u8]) -> Vec<(Map, Vec<Unit>)> {
         .collect()
 }
 
+/// A run driven on this thread over `units`: what came out of output 0, and each description it said with the
+/// count of units given before it.
+fn drive_said(
+    run: cibucan::guatiao::library::Object<dyn cibucan::Run>,
+    units: Vec<Unit>,
+) -> Result<(Vec<Unit>, Vec<(usize, Map)>), String> {
+    let mut run = cibucan::RunHandle::new(run);
+    let mut given = Vec::new();
+    let mut said = Vec::new();
+    let mut slots = Slots::new(4);
+    let mut out = Slots::new(4);
+    let fail = |why: ProviderError| why.message().to_string();
+    let mut take = |run: &mut cibucan::RunHandle,
+                    given: &mut Vec<Unit>,
+                    said: &mut Vec<(usize, Map)>|
+     -> Result<bool, String> {
+        let moved = run.pull(0, &mut out).map_err(fail)?;
+        if moved.changed {
+            said.push((given.len(), run.describe(0).map_err(fail)?));
+        }
+        while let Some(unit) = out.take() {
+            given.push(unit);
+        }
+        Ok(moved.ended)
+    };
+    for unit in units {
+        let _ = slots.put(unit);
+        while !slots.is_empty() {
+            run.offer(0, &mut slots).map_err(fail)?;
+            take(&mut run, &mut given, &mut said)?;
+        }
+    }
+    run.end(0).map_err(fail)?;
+    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(120);
+    while !take(&mut run, &mut given, &mut said)? {
+        if std::time::Instant::now() > deadline {
+            return Err("it never ended".to_string());
+        }
+        std::thread::yield_now();
+    }
+    Ok((given, said))
+}
+
+/// Puts `units` in `part` and takes what it gives to its end: each unit, and each description with the count of
+/// units taken before it, as a run tells them.
+fn put_said(
+    part: &mut dyn Part,
+    units: Vec<Unit>,
+) -> Result<(Vec<Unit>, Vec<(usize, Map)>), String> {
+    let fail = |why: ProviderError| why.message().to_string();
+    let mut given = Vec::new();
+    let mut said: Vec<(usize, Map)> = Vec::new();
+    let mut seen = u64::MAX;
+    let mut take = |part: &mut dyn Part,
+                    given: &mut Vec<Unit>,
+                    said: &mut Vec<(usize, Map)>|
+     -> Result<(), String> {
+        loop {
+            let changes = part.changes(0);
+            let Some(unit) = part.take(0).map_err(fail)? else {
+                return Ok(());
+            };
+            if changes != seen {
+                seen = changes;
+                said.push((given.len(), part.describe(0).ok_or("not described")?));
+            }
+            given.push(unit);
+        }
+    };
+    for unit in units {
+        let mut unit = Some(unit);
+        let mut tries = 0;
+        while let Some(held) = unit.take() {
+            unit = part.put(0, held).map_err(fail)?;
+            take(part, &mut given, &mut said)?;
+            tries += 1;
+            if tries > 10_000 {
+                return Err("it stopped taking".to_string());
+            }
+        }
+    }
+    part.end(0).map_err(fail)?;
+    let mut rounds = 0;
+    while !part.ended(0) {
+        take(part, &mut given, &mut said)?;
+        rounds += 1;
+        if rounds > 100_000 {
+            return Err("it never ended".to_string());
+        }
+        std::thread::yield_now();
+    }
+    Ok((given, said))
+}
+
+/// Pictures `from..until` of `width` by `height`, encoded by `encoder` with its setup in the stream.
+fn coded(encoder: &str, width: u32, height: u32, from: i64, until: i64) -> (Map, Vec<Unit>) {
+    let mut encode = Encode::new(
+        encoder,
+        true,
+        Asked {
+            keyframe_ms: 2000,
+            ..Asked::default()
+        },
+    );
+    let pictures = (from..until)
+        .filter_map(|at| super::test_picture(width, height, at))
+        .collect();
+    let (packets, described) = super::run_part(
+        &mut encode,
+        &super::test_description(width, height),
+        pictures,
+    )
+    .expect("encoded");
+    (described.expect("described"), packets)
+}
+
+/// Packets of one track joined into a container of type `essence`.
+fn joined(essence: &str, described: &Map, packets: Vec<Unit>) -> Result<Vec<u8>, String> {
+    let fail = |why: ProviderError| why.message().to_string();
+    let mut join = super::parts::Join::new(essence, 1, Arc::new(|| {})).map_err(fail)?;
+    join.described(0, described).map_err(fail)?;
+    let mut bytes = Vec::new();
+    for packet in packets {
+        let mut packet = Some(packet);
+        while let Some(held) = packet.take() {
+            packet = join.put(0, held).map_err(fail)?;
+            while let Some(chunk) = join.take(0).map_err(fail)? {
+                bytes.extend_from_slice(chunk.bytes(0).unwrap_or(&[]));
+            }
+        }
+    }
+    join.end(0).map_err(fail)?;
+    while let Some(chunk) = join.take(0).map_err(fail)? {
+        bytes.extend_from_slice(chunk.bytes(0).unwrap_or(&[]));
+    }
+    Ok(bytes)
+}
+
+/// A transport stream of 50 pictures of 320 by 240, then 50 of 160 by 120, by `encoder`: one track whose size
+/// changes in the stream.
+fn two_sizes(encoder: &str) -> Vec<u8> {
+    let (described, mut packets) = coded(encoder, 320, 240, 0, 50);
+    packets.extend(coded(encoder, 160, 120, 50, 100).1);
+    joined("video/mp2t", &described, packets).expect("joined")
+}
+
+/// The size a description says.
+fn size_of(description: &Map) -> (u32, u32) {
+    let picture = PictureDescription::of(description).expect("pictures");
+    (picture.width, picture.height)
+}
+
+/// Opens `edges` of a run over a container's bytes.
+fn run_of(
+    edges: &[&str],
+    holds: Vec<Limit>,
+) -> cibucan::guatiao::library::Object<dyn cibucan::Run> {
+    library()
+        .open(&open(edges, holds), Arc::new(|| {}))
+        .expect("opens")
+}
+
+mod changes;
 mod sound;

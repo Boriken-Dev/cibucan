@@ -1563,3 +1563,58 @@ pub(crate) fn encode_layout(
         ) >= 0
     }
 }
+
+/// What a frame says of itself that its flow's description says too, as numbers to compare cheaply: a picture's
+/// size, format, pool of surfaces, colour and pixel's shape; sound's rate, format and layout.
+pub(crate) fn frame_key(frame: *const ffi::AVFrame, picture: bool) -> [i64; 9] {
+    // SAFETY: the caller's frame is alive; plain fields are read.
+    unsafe {
+        if picture {
+            let pool = (*frame).hw_frames_ctx;
+            [
+                i64::from((*frame).width),
+                i64::from((*frame).height),
+                i64::from((*frame).format),
+                if pool.is_null() {
+                    0
+                } else {
+                    (*pool).data as i64
+                },
+                (*frame).colorspace as i64,
+                (*frame).color_range as i64,
+                (*frame).color_primaries as i64,
+                ((*frame).color_trc as i64) << 32 | i64::from((*frame).sample_aspect_ratio.num),
+                i64::from((*frame).sample_aspect_ratio.den),
+            ]
+        } else {
+            let layout = &(*frame).ch_layout;
+            [
+                i64::from((*frame).sample_rate),
+                i64::from((*frame).format),
+                i64::from(layout.nb_channels),
+                layout.order as i64,
+                if layout.order == ffi::AVChannelOrder::AV_CHANNEL_ORDER_NATIVE {
+                    layout.u.mask as i64
+                } else {
+                    0
+                },
+                0,
+                0,
+                0,
+                0,
+            ]
+        }
+    }
+}
+
+/// [`frame_key`] of a picture.
+pub(crate) fn picture_key(frame: &frame::Video) -> [i64; 9] {
+    // SAFETY: the frame is alive for the borrow.
+    frame_key(unsafe { frame.as_ptr() }, true)
+}
+
+/// [`frame_key`] of sound.
+pub(crate) fn sound_key(frame: &frame::Audio) -> [i64; 9] {
+    // SAFETY: as above.
+    frame_key(unsafe { frame.as_ptr() }, false)
+}
