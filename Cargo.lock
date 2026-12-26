@@ -135,6 +135,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cibucan-dash"
+version = "0.0.0"
+dependencies = [
+ "cibucan",
+ "cibucan-media",
+]
+
+[[package]]
+name = "cibucan-dash-plugin"
+version = "0.0.0"
+dependencies = [
+ "cibucan",
+ "cibucan-dash",
+]
+
+[[package]]
 name = "cibucan-examples"
 version = "0.0.0"
 dependencies = [
@@ -162,6 +178,22 @@ version = "0.0.0"
 dependencies = [
  "cibucan",
  "cibucan-ffmpeg",
+]
+
+[[package]]
+name = "cibucan-hls"
+version = "0.0.0"
+dependencies = [
+ "cibucan",
+ "cibucan-media",
+]
+
+[[package]]
+name = "cibucan-hls-plugin"
+version = "0.0.0"
+dependencies = [
+ "cibucan",
+ "cibucan-hls",
 ]
 
 [[package]]
@@ -221,6 +253,9 @@ name = "cibucan-proofs"
 version = "0.0.0"
 dependencies = [
  "cibucan",
+ "cibucan-dash-plugin",
+ "cibucan-hls-plugin",
+ "cibucan-media",
  "cibucan-test-flonk-maker",
  "cibucan-test-flonk-reader",
  "cibucan-test-pass",

@@ -6,6 +6,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 
 use cibucan::Step;
+use cibucan::outlet::Outlet;
 use guatiao::library::Registry;
 
 /// The profile folder (`target/debug`) the running test binary was built into.
@@ -78,4 +79,18 @@ pub fn step(registry: &Registry, id: &str) -> Arc<dyn Step> {
         .find(|offer| offer.id() == id)
         .and_then(|offer| offer.shared())
         .unwrap_or_else(|| panic!("no step `{id}` was loaded"))
+}
+
+/// The outlet the provider `id` offers.
+///
+/// # Panics
+///
+/// When no such provider was loaded.
+pub fn outlet(registry: &Registry, id: &str) -> Arc<dyn Outlet> {
+    registry
+        .offers::<dyn Outlet>()
+        .into_iter()
+        .find(|offer| offer.id() == id)
+        .and_then(|offer| offer.shared())
+        .unwrap_or_else(|| panic!("no outlet `{id}` was loaded"))
 }

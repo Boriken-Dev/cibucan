@@ -1,0 +1,20 @@
+[package]
+name = "cibucan-dash"
+description = "A DASH outlet for cibucan: the manifest of an item whose pieces the host makes and sends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[dependencies]
+cibucan = { workspace = true }
+cibucan-media = { workspace = true }
+
+[dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

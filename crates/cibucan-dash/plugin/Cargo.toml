@@ -1,0 +1,20 @@
+[package]
+name = "cibucan-dash-plugin"
+description = "The DASH outlet as a library a host loads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+exclude = [".*", "*.local.*"]
+
+# A cdylib and nothing else: it exports the Guatiao entry symbol.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cibucan = { workspace = true }
+cibucan-dash = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "cibucan-proofs"
-description = "What the core promises, proved across plugin libraries: an invented form, no allocation per unit, every unit given back however a chain ends, a device whose surfaces are late"
+description = "What the core promises, proved across plugin libraries: an invented form, no allocation per unit, every unit given back however a chain ends, a device whose surfaces are late, outlets a player reads"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,10 @@ guatiao = { workspace = true, features = ["load", "provider"] }
 cibucan-test-flonk-maker = { path = "../plugins/flonk-maker" }
 cibucan-test-flonk-reader = { path = "../plugins/flonk-reader" }
 cibucan-test-pass = { path = "../plugins/pass" }
+cibucan-hls-plugin = { path = "../../crates/cibucan-hls/plugin" }
+cibucan-dash-plugin = { path = "../../crates/cibucan-dash/plugin" }
+# The names of facts an outlet reads.
+cibucan-media = { workspace = true }
 
 # `deny`, not the workspace's `forbid`: the allocation proof's counting allocator implements `GlobalAlloc`.
 [lints.rust]

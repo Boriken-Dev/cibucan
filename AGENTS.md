@@ -15,9 +15,10 @@ the repository fits together and how to work in it.
 | `crates/cibucan-pictures/` | still pictures through the `image` crate, and its `plugin/` |
 | `crates/cibucan-cli/` | the program `cibucan`: `ways`, `convert`, `engines`, over the plugin libraries beside it |
 | `crates/cibucan-text/` | lines of text, split by a key into outputs found while running, and its `plugin/` |
+| `crates/cibucan-hls/`, `crates/cibucan-dash/` | the outlets: playlists and manifests over an item's pieces, each with its `plugin/` |
 | `crates/cibucan-captions/` | CEA-608 and CEA-708 captions read out of a transport stream or its pictures as words; depends on nothing, the core included |
 | `testing/plugins/` | plugin libraries the proofs load: an invented form known to two of them, a pass-through step |
-| `testing/proofs/` | the proofs across plugin boundaries: invented form, allocations, endings, a mock device |
+| `testing/proofs/` | the proofs across plugin boundaries: invented form, allocations, endings, a mock device, the outlets and a real reader of them |
 | `benches/` | the cost of a step across a plugin boundary; its `README.md` records the numbers |
 | `examples/` | a package of examples, built with the workspace |
 | `tools/` | `sdk.lock` (the only toolchain pin), `build.py` and `build.cfg` |

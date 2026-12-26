@@ -19,6 +19,8 @@ medium and no engine; media, FFmpeg, pictures and text are crates on top of it.
   implement, the planner of every way a client can have an item, and a contract suite with two mock engines.
 - **[`cibucan-pictures`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-pictures)** and
   **[`cibucan-text`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-text)**: two small engines.
+- **[`cibucan-hls`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-hls)** and **[`cibucan-dash`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-dash)**: outlets that write an item's
+  playlists and manifest, whole or live, and say what each name below its address is.
 - **[`cibucan-kit`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-kit)**: a child
   process or a worker as a session, a conversion that falls back to the next device from the same time, MPEG-TS and
   fragmented MP4 followed and cut on a two-second clock, and a Matroska file read from a time.
@@ -30,7 +32,8 @@ medium and no engine; media, FFmpeg, pictures and text are crates on top of it.
 - **[`cibucan-cli`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-cli)**: the program `cibucan`,
   which lists the engines beside it, the ways a file can be had, and converts one file into another.
 
-There is no HTTP server, playlist or shared viewing here: those are a host's.
+There is no HTTP server or shared viewing here: those are a host's, which also makes and sends the pieces an
+outlet names.
 
 ## Installation
 
@@ -63,6 +66,7 @@ with its output on the item's clock, and the pieces it is cut into on the two-se
 | `cibucan-media` | media forms, formats, limits and the media planner |
 | `cibucan-kit` | what engines of byte sessions and hosts share |
 | `cibucan-pictures`, `cibucan-text` | two engines, each with its `plugin/` |
+| `cibucan-hls`, `cibucan-dash` | two outlets, each with its `plugin/` |
 | `cibucan-captions` | the captions a broadcast carries inside its picture, as words; a library by itself |
 | `cibucan-ffmpeg` | the FFmpeg engine; `plugin/` is the library a host loads |
 | `cibucan-mf` | the Media Foundation decoder engine, for Windows, with its `plugin/` |

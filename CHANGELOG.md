@@ -16,6 +16,15 @@ All notable changes to this project are documented here. The format is based on
   drains, a mock device, the step suite.
 - `cibucan`: the kinds `cibucan_outlet` and `cibucan_listing`, an item handed out in pieces asked for by name: the
   outlet writes the lists and says which piece a name is, the host makes and sends the pieces.
+- `cibucan-hls`: an HLS outlet: media and master playlists of whole and live items, sound and WebVTT text beside the
+  pictures, parts with preload hints, rendition reports, the blocking reload and the count of discontinuities that
+  left a live playlist.
+- `cibucan-dash`: a DASH outlet: static manifests of whole items and dynamic ones of live items, counted by number
+  or as a timeline, pictures and sound apart in adaptation sets a language (a rendition holding both is left out,
+  and an item whose pictures cannot be listed without it is refused), and pieces asked for while they are made.
+- `cibucan-media`: `facts`, the names of what a rendition and its tracks say of themselves, and `outlets`, what
+  outlets of media lists share. Among the facts, `whole_start`: the outlets say that pieces of pictures stand by
+  themselves only where a host states it.
 - `cibucan-media`: formats as MIME types with RFC 6381 codecs; open limits with well-known names, refused by name
   when nobody holds them; ranges on a time, unit or byte axis; picture and sound forms with typed views over a unit;
   the byte session kind `cibucan_media_session` and `ByteConverter`; abilities as the core's edges; the planner of
