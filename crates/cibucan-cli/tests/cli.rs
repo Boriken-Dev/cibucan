@@ -183,10 +183,21 @@ fn the_program_converts_through_the_plugins_beside_it_and_says_what_it_cannot_do
 }
 
 #[test]
+#[cfg(not(feature = "ffmpeg"))]
 fn without_engines_the_program_says_so() {
     let folder = installed("alone", &[]);
     let (code, _, why) = run(&folder, &["engines"]);
     assert_eq!(code, 3);
     assert!(why.contains("no engine is loaded"), "{why}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+#[cfg(feature = "ffmpeg")]
+fn with_the_feature_ffmpeg_its_engine_is_built_in() {
+    let folder = installed("built-in", &[]);
+    let (code, said, why) = run(&folder, &["engines"]);
+    assert_eq!(code, 0, "{why}");
+    assert!(said.contains("cibucan_ffmpeg (built in)"), "{said}");
     let _ = std::fs::remove_dir_all(&folder);
 }
