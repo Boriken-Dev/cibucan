@@ -477,3 +477,47 @@ fn every_encoder_of_h264_here_writes_into_a_container() {
         }
     });
 }
+
+/// Pictures of about a megabyte each (1080p noise at 10 Mbit a picture): more than this machine's D3D11 decoder
+/// takes in one buffer ("hardware accelerator failed to decode picture", from the `ffmpeg` program too). The
+/// decoder goes on in memory, and the run ends with every picture. The encoder is the processor's: this machine's
+/// device encoder of H.264 stops answering on these pictures, under the `ffmpeg` program as well.
+#[test]
+fn pictures_too_large_for_the_device_go_on_in_memory() {
+    cibucan::testing::within(600, || {
+        let library = library();
+        let found = library.library().found().expect("found");
+        let Some(device) = found
+            .devices
+            .iter()
+            .find(|device| device.decodes.iter().any(|codec| codec == "h264"))
+        else {
+            eprintln!("no device decodes H.264 here");
+            return;
+        };
+        let input = sample::make(
+            library.library(),
+            &Sample {
+                rate: 30,
+                pictures: 60,
+                busy: true,
+                bit_rate: Some(10_000_000),
+                ..Sample::new("video/mp2t", 1920, 1080)
+            },
+        )
+        .expect("made");
+        let decode = format!("decode.{}", device.kind);
+        let encode = h264(&library);
+        for mode in ["library", "worker"] {
+            let made = through(
+                &step(mode),
+                &["split", &decode, &encode, "join2.video/mp2t"],
+                &input,
+            )
+            .unwrap_or_else(|why| panic!("{decode} {encode} in {mode}: {why}"));
+            let probed = sample::probe(&made).expect("read");
+            let pictures = track(&probed, "picture").map_or(0, |picture| picture.count);
+            assert_eq!(pictures, 60, "{decode} {encode} in {mode}: every picture");
+        }
+    });
+}
