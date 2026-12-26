@@ -531,6 +531,7 @@ fn asked(b_frames: u32, global_header: bool) -> Asked {
         b_frames: Some(b_frames),
         colour: Colour::default(),
         keyframes: None,
+        rate_from_times: false,
     }
 }
 
@@ -1195,5 +1196,34 @@ fn a_rule_says_which_pictures_are_coded_by_themselves_counted_or_on_the_clock() 
             by(Keyframes::Clock { began_ms: 1_320 }, 33),
             [33, 50, 100, 150]
         );
+    });
+}
+
+#[test]
+fn an_encoder_reads_the_rate_from_the_first_pictures_times_when_the_one_stated_is_not_it() {
+    cibucan::testing::within(600, || {
+        let rate_of = |rate_from_times: bool| {
+            let mut encode = Encode::new(
+                "mpeg2video",
+                true,
+                Asked {
+                    rate_from_times,
+                    ..asked(0, false)
+                },
+            );
+            // A clock's ticks stated as the rate: 90,000 a second, for pictures 40 ms apart.
+            let mut described =
+                PictureDescription::of(&super::test_description(64, 48)).expect("pictures");
+            described.frame_rate = Some(90_000_000);
+            encode.described(0, &described.to_map()).expect("described");
+            let packets = put_all(&mut encode, pictures(10), &mut |_, _| {});
+            assert_eq!(packets.len(), 10);
+            encode
+                .describe(0)
+                .and_then(|map| PacketDescription::of(&map))
+                .and_then(|packets| packets.frame_rate)
+        };
+        assert_eq!(rate_of(true), Some(25_000));
+        assert_eq!(rate_of(false), Some(90_000_000));
     });
 }

@@ -134,6 +134,7 @@ impl Pipeline {
                 transfer: text_option(open, "transfer"),
             },
             keyframes: None,
+            rate_from_times: false,
         };
         let mut parts: Vec<Box<dyn Part>> = Vec::new();
         for edge in &open.edges {

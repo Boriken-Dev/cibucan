@@ -28,7 +28,7 @@ use ffmpeg::{
 use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
-use super::rules::{Clock, Marks, NANOSECONDS, Timeline};
+use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, rate_of};
 use crate::arguments::Keyframes;
 use crate::raw;
 
@@ -2261,6 +2261,9 @@ pub(crate) struct Asked {
     /// Which pictures are coded by themselves by a rule, when one is (`Keyframes`): the encoder's own then come no
     /// oftener than every ten seconds, and with a rule on a clock none where the picture changes.
     pub keyframes: Option<Keyframes>,
+    /// Whether the rate pictures come at is read from the times of the first of them before the encoder opens: an
+    /// input read from its middle may state how many fields there are, or how its clock ticks.
+    pub rate_from_times: bool,
 }
 
 /// How many seconds an encoder may go before it codes a picture by itself unasked, where a rule says which are:
@@ -2332,6 +2335,10 @@ pub(crate) struct Encode {
     key_next: bool,
     /// The rule that marks which pictures are coded by themselves, when one does.
     marks: Option<Marks>,
+    /// The first pictures, each with whether it is to be coded by itself, kept until they say how often they come;
+    /// and the rate they said, in thousandths a second.
+    first: Vec<(frame::Video, bool)>,
+    rate_seen: Option<u32>,
     /// The bit rate the encoder is opened anew with at the next picture: held while it runs.
     bit_rate_next: Option<u64>,
     /// Units given, units made, the changes of description told and the one to tell when the units before it
@@ -2402,6 +2409,8 @@ impl Encode {
             setup_later: false,
             key_next: false,
             marks,
+            first: Vec::new(),
+            rate_seen: None,
             bit_rate_next: None,
             taken: 0,
             counts: Counts::default(),
@@ -2475,7 +2484,7 @@ impl Encode {
             made.set_format(format);
         }
         made.set_time_base(self.time_base);
-        let rate = picture.frame_rate.unwrap_or(30_000);
+        let rate = self.rate_seen.or(picture.frame_rate).unwrap_or(30_000);
         made.set_frame_rate(Some(Rational(i32::try_from(rate).unwrap_or(30_000), 1000)));
         let keyframe_ms = if self.asked.keyframe_ms == 0 {
             2000
@@ -2640,6 +2649,48 @@ impl Encode {
             .to_map(),
         );
         self.encoder = Some(Encoder::Sound(opened));
+        Ok(())
+    }
+
+    /// Opens the encoder on the pictures kept, at the rate their times say, and gives it them.
+    fn begin_kept(&mut self) -> Result<(), ProviderError> {
+        if self.first.is_empty() {
+            return Ok(());
+        }
+        let first = core::mem::take(&mut self.first);
+        let times: Vec<i64> = first
+            .iter()
+            .filter_map(|(frame, _)| frame.pts())
+            .map(|at| at.rescale(self.time_base, NANOSECONDS))
+            .collect();
+        let stated = self
+            .input
+            .as_ref()
+            .and_then(PictureDescription::of)
+            .and_then(|picture| picture.frame_rate)
+            .map_or(Rational(0, 1), |milli| {
+                Rational(i32::try_from(milli).unwrap_or(i32::MAX), 1000)
+            });
+        let rate = rate_of(stated, &times);
+        self.rate_seen = u32::try_from(
+            i64::from(rate.numerator()) * 1000 / i64::from(rate.denominator().max(1)),
+        )
+        .ok()
+        .filter(|milli| *milli > 0);
+        if self.encoder.is_none() {
+            self.open_picture(&first[0].0)?;
+        }
+        for (frame, key) in first {
+            self.key_next = key;
+            if !self.send_picture(&frame)? {
+                self.drain()?;
+                if !self.send_picture(&frame)? {
+                    return Err(cibucan::error::internal(
+                        "the encoder took nothing after giving",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2894,6 +2945,7 @@ impl Part for Encode {
                 same_sound(now, description)
             };
             if !same {
+                self.begin_kept()?;
                 if self.asked.global_header {
                     // The setup was said once, up front, for a container: a new one would need a new container.
                     return Err(cibucan::error::unsupported(
@@ -2945,6 +2997,17 @@ impl Part for Encode {
             if let Some(aspect) = picture.pixel_aspect {
                 raw::set_frame_pixel_aspect(&mut frame, (aspect.width, aspect.height));
             }
+            if self.encoder.is_none() && self.asked.rate_from_times && self.rate_seen.is_none() {
+                // Kept until there are enough to say how often they come.
+                let key = core::mem::take(&mut self.key_next);
+                self.first.push((frame, key));
+                self.counts.put_now += 1;
+                if self.first.len() >= TOLD_BY {
+                    self.begin_kept()?;
+                }
+                self.drain()?;
+                return Ok(None);
+            }
             if let Some(bit_rate) = self.bit_rate_next.take()
                 && self.encoder.is_some()
             {
@@ -2995,6 +3058,8 @@ impl Part for Encode {
             return Ok(());
         }
         self.eof = true;
+        // Fewer pictures than the rate is told by: at what they said.
+        self.begin_kept()?;
         if self.encoder.is_none() {
             self.finished = true;
             return Ok(());
@@ -3083,8 +3148,14 @@ impl Part for Encode {
                 self.key_next = true;
                 Ok(())
             }
-            cibucan::model::request::GIVE_HELD if self.eof || self.encoder.is_none() => Ok(()),
-            cibucan::model::request::GIVE_HELD => self.finish_encoder(),
+            cibucan::model::request::GIVE_HELD if self.eof => Ok(()),
+            cibucan::model::request::GIVE_HELD => {
+                self.begin_kept()?;
+                if self.encoder.is_none() {
+                    return Ok(());
+                }
+                self.finish_encoder()
+            }
             _ => Err(cibucan::error::unsupported(
                 "a request this encoder does not know",
             )),
