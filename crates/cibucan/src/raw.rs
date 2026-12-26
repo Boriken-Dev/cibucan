@@ -1067,9 +1067,9 @@ impl<'a> Batch<'a> {
         self.slots.len()
     }
 
-    /// Whether slot `at` holds a unit.
+    /// Whether slot `at` holds a unit, and so has no room for one. A slot lent to be written has room.
     pub fn is_filled(&self, at: usize) -> bool {
-        self.slots.get(at).is_some_and(RawUnit::is_filled)
+        self.slots.get(at).is_some_and(|slot| !has_room(slot))
     }
 
     /// Takes the unit in slot `at`, leaving it empty.
@@ -1080,28 +1080,31 @@ impl<'a> Batch<'a> {
         unsafe { Unit::from_raw(raw) }
     }
 
-    /// Puts `unit` in slot `at` when it is empty.
+    /// Puts `unit` in slot `at` when it is empty, or lent: a lent unit still there is given back, unwritten.
     ///
     /// # Errors
     ///
     /// The unit, when the slot is filled or not there.
     pub fn put_at(&mut self, at: usize, unit: Unit) -> Result<(), Unit> {
         match self.slots.get_mut(at) {
-            Some(slot) if !slot.is_filled() => {
-                *slot = unit.into_raw();
+            Some(slot) if has_room(slot) => {
+                let lent = core::mem::replace(slot, unit.into_raw());
+                // SAFETY: a filled slot holds a unit as `from_bytes` (or `of`) promised; it is out of the batch now,
+                // and given back here, once.
+                drop(unsafe { Unit::from_raw(lent) });
                 Ok(())
             }
             _ => Err(unit),
         }
     }
 
-    /// Puts `unit` in the first empty slot.
+    /// Puts `unit` in the first slot that is empty or lent, as [`put_at`](Batch::put_at) does.
     ///
     /// # Errors
     ///
     /// The unit, when every slot holds one.
     pub fn put(&mut self, unit: Unit) -> Result<(), Unit> {
-        match self.slots.iter().position(|slot| !slot.is_filled()) {
+        match self.slots.iter().position(has_room) {
             Some(at) => self.put_at(at, unit),
             None => Err(unit),
         }
@@ -1113,9 +1116,14 @@ impl<'a> Batch<'a> {
         let lent = self
             .slots
             .get(at)
-            .is_some_and(|slot| slot.is_filled() && slot.flags & crate::unit::flags::LENT != 0);
+            .is_some_and(|slot| slot.is_filled() && has_room(slot));
         if lent { self.take(at) } else { None }
     }
+}
+
+/// Whether a run may put a unit in `slot`: it is empty, or lent and not written yet.
+fn has_room(slot: &RawUnit) -> bool {
+    !slot.is_filled() || slot.flags & crate::unit::flags::LENT != 0
 }
 
 /// The units of a slot of the `cibucan_run` kind, as a run implemented through [`Flow`](crate::flow::Flow) receives
@@ -1199,6 +1207,31 @@ mod tests {
         let back = slots.take().expect("filled");
         assert_eq!(back.bytes(0), Some(&[7u8][..]));
         assert_eq!(back.flags() & flags::LENT, 0);
+    }
+
+    #[test]
+    fn a_run_that_writes_nothing_into_a_lent_slot_puts_its_own_there() {
+        let (lenders, own) = (Pool::new(2, 8), Pool::new(3, 8));
+        let mut slots = Slots::new(2);
+        for _ in 0..2 {
+            let mut raw = lenders.take().expect("a buffer").into_raw();
+            raw.flags |= flags::LENT;
+            // SAFETY: the record is the pool's unit just let go.
+            let lent = unsafe { Unit::from_raw(raw) }.expect("filled");
+            slots.put(lent).expect("room");
+        }
+        let mut batch = Batch::of(&mut slots);
+        assert!(!batch.is_filled(0) && !batch.is_filled(1));
+        batch.put(own.take().expect("a buffer")).expect("room");
+        assert!(batch.is_filled(0) && !batch.is_filled(1));
+        assert_eq!(lenders.out(), 1);
+        batch
+            .put_at(1, own.take().expect("a buffer"))
+            .expect("room");
+        assert_eq!((lenders.out(), own.out()), (0, 2));
+        assert!(batch.put(own.take().expect("a buffer")).is_err());
+        drop(slots);
+        assert_eq!(own.out(), 0);
     }
 
     #[test]

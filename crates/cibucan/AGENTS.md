@@ -61,12 +61,18 @@ a timer. `testing::suite` checks every rule below on any step in one call.
 - **Requests to a run**: `hold` changes a limit while it runs, for an output's `Obeys` with `changes`; `ask` is a
   request by an open name (media's are in `cibucan-media`). Unknown or unchangeable: unsupported. The core names
   one: `request::GIVE_HELD`, give every unit held now as if the input ended, without ending; the run takes input
-  again once it gave them.
+  again once it gave them, and may need a unit flagged `BEGINS` first: it skips to one and flags the next `GAP`.
+- **A lent slot** (`LENT`) in `pull` has the caller's memory: a run whose unit has as many parts, each within its
+  `capacity` at its `stride`, may write there and clear the flag; any other gives it back and puts its own unit in the
+  slot. `Batch::put` and `put_at` do that, and `is_filled` is false for one, so a run that never writes into lent
+  memory need not know of it.
 - **Requests from a run**: it says `ASKS` (readiness and `moved`) and wakes its signal; `asking` gives each `Ask
   { input, name, value }` once. What drives it hands the request to what feeds that input; one that answers
   unsupported hands it on; at the head the feed gets it.
 - **Showing**: a unit whose surface kind shows rather than reads is given back with `Unit::present`, which renders it
   on the `Target` its run was opened with (`open_to`); its owner's `present` gives it back, `release` is never called.
+- **A device of the application's**: a `Target` may also name the device a run makes its surfaces on. A step that takes
+  none, or none of that kind, answers unsupported.
 
 ## Models (setup only, never per unit)
 

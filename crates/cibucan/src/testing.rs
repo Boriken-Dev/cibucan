@@ -871,7 +871,8 @@ pub fn within(seconds: u64, body: impl FnOnce() + Send + 'static) {
 /// in one call. `open` opens the edge; `input` makes the units it is offered, fresh each time the suite asks. Every
 /// unit offered is [counted](crate::unit::counted), so a unit kept or given back twice is caught. Half-way through
 /// its input it is asked to [give what it holds](crate::model::request::GIVE_HELD): done or unsupported, and no
-/// output ends before its input does.
+/// output ends before its input does. Units it gives are held until it gives no more, and the oldest then let go: a
+/// run may stop at a number held outside, and goes on when one is given back.
 ///
 /// It checks that the step says what it does (an edge by each name opened, or why there is none); that a run answers
 /// at once; that, driven on the caller's own thread one unit at a time, it gives everything it holds after its input
@@ -918,7 +919,7 @@ pub fn suite(step: &dyn Step, open: &Open, input: &dyn Fn() -> Vec<Unit>) -> Res
     };
 
     // On the caller's own thread, one unit at a time.
-    let kept = {
+    let (kept, given) = {
         let (signal, woken) = Woken::new();
         let mut run = crate::flow::RunHandle::new(
             step.open(open.clone(), signal)
@@ -938,11 +939,11 @@ pub fn suite(step: &dyn Step, open: &Open, input: &dyn Fn() -> Vec<Unit>) -> Res
                 ));
             }
         }
-        let kept = drive(&mut run, counted(input()), &woken)?;
+        let driven = drive(&mut run, counted(input()), &woken)?;
         drop(run);
-        kept
+        driven
     };
-    if kept.is_empty() {
+    if given == 0 {
         return Err("the edge gave nothing for the input given".to_string());
     }
     for unit in &kept {
@@ -1086,32 +1087,48 @@ impl Woken {
 
     /// Waits for a wake after `seen`: `false` when none came within a minute, a bound for a test, never a run's.
     fn wait(&self, seen: u64) -> bool {
+        self.within(seen, core::time::Duration::from_secs(60))
+    }
+
+    /// Waits for a wake after `seen`, or gives back the oldest of `kept` when none comes soon: the run may wait for
+    /// that. `false` when nothing is held and none came.
+    fn wait_or_let_go(&self, seen: u64, kept: &mut VecDeque<Unit>) -> bool {
+        if kept.is_empty() {
+            return self.wait(seen);
+        }
+        if !self.within(seen, core::time::Duration::from_millis(200)) {
+            drop(kept.pop_front());
+        }
+        true
+    }
+
+    fn within(&self, seen: u64, most: core::time::Duration) -> bool {
         let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         let (_count, timeout) = self
             .changed
-            .wait_timeout_while(count, core::time::Duration::from_secs(60), |now| {
-                *now == seen
-            })
+            .wait_timeout_while(count, most, |now| *now == seen)
             .unwrap_or_else(PoisonError::into_inner);
         !timeout.timed_out()
     }
 }
 
-/// Offers `units` one at a time, ends the input, and pulls every output until it ends: what came out, in order.
+/// Offers `units` one at a time, ends the input, and pulls every output until it ends: the last units that came out,
+/// as many as the run let be held, and how many came in all.
 fn drive(
     run: &mut crate::flow::RunHandle,
     units: Vec<Unit>,
     woken: &Woken,
-) -> Result<Vec<Unit>, String> {
+) -> Result<(VecDeque<Unit>, u64), String> {
     // Half-way it is asked to give what it holds; known or not, nothing ends before the input does.
     let give_at = units.len() / 2;
     let mut asked = false;
-    let mut kept = Vec::new();
+    let mut kept = VecDeque::new();
+    let mut given = 0u64;
     let mut one = Slots::new(1);
     let mut ended: Vec<bool> = Vec::new();
-    let pull = |run: &mut crate::flow::RunHandle,
-                kept: &mut Vec<Unit>,
-                ended: &mut Vec<bool>|
+    let mut pull = |run: &mut crate::flow::RunHandle,
+                    kept: &mut VecDeque<Unit>,
+                    ended: &mut Vec<bool>|
      -> Result<bool, String> {
         let outputs = run
             .outputs()
@@ -1129,7 +1146,8 @@ fn drive(
                 ));
             }
             while let Some(unit) = out.take() {
-                kept.push(unit);
+                kept.push_back(unit);
+                given += 1;
                 moved = true;
             }
             if answer.ended && !ended[output as usize] {
@@ -1163,7 +1181,7 @@ fn drive(
                     "asked to give what it holds, an output ended before its input did".to_string(),
                 );
             }
-            if answer.count == 0 && !moved && !woken.wait(seen) {
+            if answer.count == 0 && !moved && !woken.wait_or_let_go(seen, &mut kept) {
                 return Err("it took nothing, gave nothing, and never woke its caller".to_string());
             }
         }
@@ -1176,7 +1194,7 @@ fn drive(
         if !ended.is_empty() && ended.iter().all(|over| *over) {
             break;
         }
-        if !moved && !woken.wait(seen) {
+        if !moved && !woken.wait_or_let_go(seen, &mut kept) {
             return Err(
                 "after its input ended it said \"nothing yet\" and never woke its caller again"
                     .to_string(),
@@ -1193,7 +1211,7 @@ fn drive(
             return Err(alloc::format!("output {output} after its end: {answer:?}"));
         }
     }
-    Ok(kept)
+    Ok((kept, given))
 }
 
 /// A feed of units given beforehand.

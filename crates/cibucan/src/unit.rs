@@ -28,7 +28,8 @@ pub mod flags {
     pub const LAST: u32 = 1 << 2;
     /// Its memory may be written by whoever holds it.
     pub const WRITABLE: u32 = 1 << 3;
-    /// Memory its lender wants filled: put in the room a run fills, written there, and handed back to the lender.
+    /// Memory its lender wants filled: put in the room a run fills, written there or given back unwritten for a unit
+    /// of the run's own ([`Run`](crate::kinds::Run)).
     pub const LENT: u32 = 1 << 4;
     /// The first unit after its flow's description changed: it and every unit after it are read by the new one.
     pub const CHANGED: u32 = 1 << 5;

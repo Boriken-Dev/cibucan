@@ -240,8 +240,12 @@ pub struct PictureDetail {
     pub top_first: u8,
     /// Half-fields it is shown longer, as a source asked.
     pub repeat: u8,
+    /// 1 when its decoder says part of it is damaged or made up from others. 0 says nothing: some conceal damage and
+    /// do not tell. A decoder that knows gives the picture so, or leaves it out and flags the next with
+    /// [`GAP`](cibucan::unit::flags::GAP); it never gives it as whole.
+    pub damaged: u8,
     /// Zero.
-    pub reserved: u32,
+    pub reserved: [u8; 3],
     /// How long it is shown, in the flow's time base; 0 unknown.
     pub duration: i64,
 }
@@ -259,7 +263,8 @@ impl PictureDetail {
             interlaced: bytes[1],
             top_first: bytes[2],
             repeat: bytes[3],
-            reserved: 0,
+            damaged: bytes[4],
+            reserved: [0; 3],
             duration: i64::from_ne_bytes(duration),
         })
     }
@@ -270,7 +275,7 @@ impl PictureDetail {
             return false;
         };
         bytes[..4].copy_from_slice(&[self.kind, self.interlaced, self.top_first, self.repeat]);
-        bytes[4..8].fill(0);
+        bytes[4..8].copy_from_slice(&[self.damaged, 0, 0, 0]);
         bytes[8..].copy_from_slice(&self.duration.to_ne_bytes());
         true
     }
@@ -384,9 +389,11 @@ impl PacketDescription {
 /// any engine of this family, guesses one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
 pub struct PictureDescription {
-    /// Width in pixels.
+    /// Width in pixels of the picture as it is handed on, from the first pixel of its memory or surface; padding a
+    /// codec needs is outside it, or [`visible`](PictureDescription::visible) leaves it out. A surface may itself be
+    /// larger, which its own object says.
     pub width: u32,
-    /// Height in pixels.
+    /// Height in pixels, as [`width`](PictureDescription::width) is counted.
     pub height: u32,
     /// The layout: [`layout`].
     pub layout: String,
@@ -1035,7 +1042,8 @@ mod tests {
             interlaced: 1,
             top_first: 1,
             repeat: 0,
-            reserved: 0,
+            damaged: 1,
+            reserved: [0; 3],
             duration: 3003,
         };
         let mut bytes = [0u8; 16];

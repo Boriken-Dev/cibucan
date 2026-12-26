@@ -63,10 +63,11 @@ pub trait Step: Send + Sync {
         signal: Object<dyn Signal>,
     ) -> Result<Object<dyn Run>, ProviderError>;
 
-    /// Starts a run as [`open`](Step::open) does, its units shown on `target`: a surface of the application's,
-    /// held by reference for the run and let go when the run is dropped. Only a step whose output's surface kind
-    /// shows units somewhere ([`Unit::present`](crate::unit::Unit::present)) takes one; any other answers
-    /// unsupported, which is the default.
+    /// Starts a run as [`open`](Step::open) does, on something of the application's, held by reference for the run
+    /// and let go when the run is dropped: a surface its units are shown on
+    /// ([`Unit::present`](crate::unit::Unit::present)), or the device its surfaces are to be made on, so that the
+    /// application reads them with no copy between devices. Which, the target's kind says. A step that takes none, or
+    /// none of that kind, answers unsupported, which is the default.
     fn open_to(
         &self,
         open: Open,
@@ -74,9 +75,7 @@ pub trait Step: Send + Sync {
         target: Object<dyn Target>,
     ) -> Result<Object<dyn Run>, ProviderError> {
         let _ = (open, signal, target);
-        Err(crate::error::unsupported(
-            "this step shows nothing on a target",
-        ))
+        Err(crate::error::unsupported("this step takes no target"))
     }
 
     /// What it uses that is somebody else's, for a host to show.
@@ -95,8 +94,14 @@ pub trait Step: Send + Sync {
 /// The caller owns it and drives it from one thread at a time. Dropping it ends the run and gives back every unit
 /// it holds. A unit slot is the bytes of an array of [`RawUnit`](crate::unit::RawUnit)s, empty slots null: in
 /// `offer` the run takes units from the front, emptying each slot it takes; in `pull` it fills empty slots, and
-/// writes into a slot lent to it (flag [`LENT`](crate::unit::flags::LENT)), clearing the flag. Every filled slot
-/// holds a unit whose owner gives it back once; that is what each side promises the other.
+/// slots lent to it (flag [`LENT`](crate::unit::flags::LENT)). Every filled slot holds a unit whose owner gives it
+/// back once; that is what each side promises the other.
+///
+/// **A lent slot** holds memory the caller wants written: a part for each part of the units the flow gives, each
+/// with its room in `capacity` and, for rows, the bytes from one to the next in `stride`, as the caller chose them.
+/// A run whose unit fits so (as many parts, each within its room at that stride) may write it there, set each `len`,
+/// the place and the flags, and clear `LENT`. Any other run, one that never writes into lent memory too, gives the
+/// lent unit back and puts its own in the slot: a caller tells by where the parts point, and is never stopped by it.
 ///
 /// **Hazard.** `offer` and `pull` are safe to call, yet the bytes they carry are followed as units: a caller that
 /// writes bytes it did not get from [`Slots`](crate::unit::Slots) forges units, and the run then frees or reads

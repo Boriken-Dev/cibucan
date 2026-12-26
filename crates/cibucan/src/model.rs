@@ -63,8 +63,11 @@ pub mod property {
 /// answers unsupported.
 pub mod request {
     /// Give every unit held now (units a run keeps back until those after them come, or until its input ends) as if
-    /// the input ended, without ending: the output does not end, and the run takes input again once it gave them. Its
-    /// value is null.
+    /// the input ended, without ending: the output does not end, and the run takes input again once it gave them. It
+    /// may have forgotten what it was given before: whoever asks sends next a unit that can be begun at
+    /// ([`BEGINS`](crate::unit::flags::BEGINS)). A run that needs one and is given another skips to the next there is,
+    /// flags the first unit after with [`GAP`](crate::unit::flags::GAP), and asks for one if its medium has a request
+    /// for it. Its value is null.
     pub const GIVE_HELD: &str = "give_held";
 }
 

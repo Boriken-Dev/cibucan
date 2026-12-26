@@ -43,7 +43,8 @@ pub struct Kind {
     pub shares: bool,
     /// Whether a unit is shown rather than read ([`Unit::present`](cibucan::Unit::present)).
     pub shown: bool,
-    /// For a kind that is shown, the kind of the target its run is opened with ([`target`]).
+    /// The kind of the target ([`target`]) its run is opened with: always, for a kind that is shown; for another,
+    /// when the application wants the surfaces on a device of its own and the step takes one.
     pub target: Option<&'static str>,
     /// Whether this repository proves it on a device; `false`: defined by its platform's documentation, not run here.
     pub proved: bool,
@@ -52,12 +53,13 @@ pub struct Kind {
 /// A texture of Direct3D 11.
 pub const D3D11: Kind = Kind {
     name: "d3d11",
-    object: "`ID3D11Texture2D*`, an array texture of the producer's pool",
+    object: "`ID3D11Texture2D*` of the producer's pool, of one slice or of many. It may be larger than the picture, \
+             which begins at its first pixel: the texture's own size (`GetDesc`) is what coordinates are divided by",
     offset: "the index of the picture's slice in that array",
-    holding: "the unit holds one reference of the producer's frame (FFmpeg's `AVFrame`), which holds the texture and \
-              its pool; a receiver that keeps the picture longer than the unit copies the slice into a texture of its \
-              own, or calls `AddRef` on the texture and keeps the unit too: the slice is reused once the unit is \
-              given back",
+    holding: "the unit holds what keeps the texture, and keeps the producer from writing into that slice, until it is \
+              given back. A receiver that needs the picture longer keeps the unit, or copies the slice into a texture \
+              of its own: an `AddRef` of its own keeps the texture and not the picture, which is written over once \
+              the unit is given back",
     device: "`luid:` and the adapter's LUID as 16 hex digits, high part first ([`luid`]). Equal text is the same \
              adapter, not the same `ID3D11Device`: use the texture's own (`ID3D11Texture2D::GetDevice`), or compare \
              that pointer with yours; another device of the adapter needs the texture shared. The device is \
@@ -72,7 +74,7 @@ pub const D3D11: Kind = Kind {
     held: "the description's `held`: the producer's pool less what it keeps in flight; holding more stops it",
     shares: true,
     shown: false,
-    target: None,
+    target: Some(target::D3D11_DEVICE),
     proved: true,
 };
 
@@ -146,8 +148,14 @@ pub fn kind(name: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|kind| kind.name == name)
 }
 
-/// The kinds of a target ([`Target::kind`](cibucan::Target::kind)) that units are shown on.
+/// The kinds of a target ([`Target::kind`](cibucan::Target::kind)): what units are shown on, or the device a run is
+/// to make its surfaces on.
 pub mod target {
+    /// An `ID3D11Device*` in the target's `handle`, held for as long as the target is, that a run decodes or draws
+    /// with and makes its textures on, so the application reads them on its own device. The application made it with
+    /// `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`; the run turns its multithread protection on, and both hold
+    /// `ID3D11Multithread::Enter` and `Leave` around a sequence on its immediate context.
+    pub const D3D11_DEVICE: &str = "d3d11.device";
     /// An `ANativeWindow*` of Android in the target's `handle`, held for as long as the target is
     /// (`ANativeWindow_acquire`), and let go with it.
     pub const ANATIVEWINDOW: &str = "anativewindow";
@@ -194,7 +202,7 @@ mod tests {
         assert!(super::kind("acme.texture").is_none());
         const { assert!(!MEDIACODEC_OUTPUT.shares && MEDIACODEC_OUTPUT.shown) };
         for kind in &KINDS {
-            assert_eq!(kind.shown, kind.target.is_some(), "{}", kind.name);
+            assert!(!kind.shown || kind.target.is_some(), "{}", kind.name);
         }
         assert_eq!(luid(0, 0x1_2345), "luid:0000000000012345");
         assert_eq!(luid(-1, 1), "luid:ffffffff00000001");

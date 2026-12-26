@@ -87,7 +87,8 @@ before it is refused at load.
   `YUV420P10`, `YUV422P10`, `YUV444P10` (10 bits low); each layout's planes, the fewest bytes of a row and the rows, are
   `PictureLayout::plane(at)`, a part's `stride` being at least the row. Every optional field absent means "not stated",
   and nothing here or in an engine guesses it. A picture on a device names its `surface` (`d3d11`, see `surface`): its
-  unit holds no plane the processor reads.
+  unit holds no plane the processor reads. `width` and `height` are of the picture as handed on, from its first pixel; a
+  surface may itself be larger, which its own object says.
   - `matrix`, `range`, `primaries`, `transfer`: open names, with constants in `colour::{matrix, range, primaries,
     transfer}`: BT.601 of 625 and 525 lines, BT.709, BT.2020 (and constant luminance), sRGB, PQ, HLG, Display P3,
     linear, RGB; `range::{FULL, LIMITED}`. A step converting to RGB uses what is stated, and when nothing is, an
@@ -106,8 +107,10 @@ before it is refused at load.
   (`Run::hold`). `request::KEY_FRAME = "media.key_frame"` (`Run::ask`): the next coded picture stands by itself;
   asked of an encoder by a host, or of what feeds it by a decoder that lost its place.
 - `TimeBase { num, den }` (`of`, `NANOSECONDS`): what a unit's `start`, `order` and `length` count, said once per flow.
-- `PictureDetail { kind, interlaced, top_first, repeat, reserved, duration }`, 16 bytes, `of(bytes)` and
-  `write(bytes)`; named `detail::PICTURE` (`media.picture.v1`) in a flow's description.
+- `PictureDetail { kind, interlaced, top_first, repeat, damaged, reserved, duration }`, 16 bytes, `of(bytes)` and
+  `write(bytes)`; named `detail::PICTURE` (`media.picture.v1`) in a flow's description. `damaged` 1: its decoder says
+  part of it is made up; 0 says nothing. A decoder that knows says so, or leaves the picture out and flags the next
+  `GAP`.
 - `PacketDescription { codec, medium, time_base, setup, track, width, height, layout, frame_rate, sample_rate,
   channels, bit_rate, language, alone, framing, length_size, matrix, range, primaries, transfer,
   pixel_aspect, rotation }` (`to_map`, `of`):
@@ -135,7 +138,9 @@ whether they are shown rather than read. `KINDS`, `kind(name)`.
 
 - `D3D11` (`d3d11`): `ID3D11Texture2D*` and the array index; the device is the adapter's LUID (`luid(high, low)`):
   equal text is the same adapter, not the same `ID3D11Device`. Both sides hold `ID3D11Multithread::Enter`/`Leave`
-  around a sequence on the immediate context. `readers` says whether a shader or the video processor may read it.
+  around a sequence on the immediate context. `readers` says whether a shader or the video processor may read it. To
+  have the textures on its own device, an application opens the run with a `Target` of kind `target::D3D11_DEVICE`
+  (`Step::open_to`), where the step takes one.
 - `CVPIXELBUFFER`, `AHARDWAREBUFFER`: defined by their platforms' documentation, not proved here.
 - `MEDIACODEC_OUTPUT`: the unit holds a codec's output buffer index; `Unit::present` renders it on the surface the run
   was opened with (`Step::open_to`, a `Target` of kind `target::ANATIVEWINDOW` held for the run); given back
