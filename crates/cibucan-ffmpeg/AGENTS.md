@@ -172,5 +172,5 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - Tests on a real FFmpeg: `CIBUCAN_TEST_FFMPEG=/usr/bin/ffmpeg cargo test -p cibucan-ffmpeg --test
   real_ffmpeg -- --ignored` (needs `ffprobe` beside it; `CIBUCAN_TEST_MODES=library,command` limits the modes). They
   make their inputs with what the build has, so an LGPL build passes.
-- Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in the root
-  `benches/README.md`.
+- Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in
+  this crate's `benches/README.md`.
