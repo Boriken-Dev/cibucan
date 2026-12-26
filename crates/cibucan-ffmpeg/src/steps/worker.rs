@@ -12,7 +12,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -447,10 +447,7 @@ impl WorkerFlow {
             .name("cibucan FFmpeg worker errors".to_string())
             .spawn(move || {
                 let mut last = None;
-                for line in std::io::BufReader::new(&mut stderr).lines() {
-                    let Ok(line) = line else {
-                        break;
-                    };
+                cibucan_kit::each_line(&mut stderr, |line| {
                     let line = line.trim();
                     if let Some(bytes) = line.strip_prefix(FINISHED) {
                         let mut state = telling.state();
@@ -464,7 +461,7 @@ impl WorkerFlow {
                     } else if !line.is_empty() {
                         last = Some(line.to_string());
                     }
-                }
+                });
                 let mut state = telling.state();
                 state.exiting = true;
                 if state.whole.is_none()
