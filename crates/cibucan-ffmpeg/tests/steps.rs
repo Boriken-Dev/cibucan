@@ -51,7 +51,8 @@ impl Drain for Keep {
 fn step(mode: &str) -> FfmpegStep {
     FfmpegStep::try_from(FfmpegConfig {
         mode: Some(mode.to_string()),
-        worker: (mode == "worker").then(|| env!("CARGO_BIN_EXE_cibucan-ffmpeg-worker").to_string()),
+        // In mode `library` too: devices are proved in it, and a chain on a device runs in it.
+        worker: Some(env!("CARGO_BIN_EXE_cibucan-ffmpeg-worker").to_string()),
         ..FfmpegConfig::default()
     })
     .expect("a mode this build has")

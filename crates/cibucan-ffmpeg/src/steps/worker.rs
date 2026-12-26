@@ -1,16 +1,20 @@
 //! A whole chain of FFmpeg's steps in the worker program: the host's run writes the container's bytes to the
 //! worker's standard input and reads the made container's bytes from its standard output, and nothing else crosses.
 //! The worker runs the chain as one [`Pipeline`] on the core's runner. Both sides wait on their own primitives,
-//! woken when bytes or room come: no timer.
+//! woken when bytes or room come. One thread of the host's watches the worker: a worker from which nothing came for
+//! [`QUIET`] while it was given input and its output was being read (a device's encoder that stopped answering) is
+//! ended, and the run fails in words.
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::time::Duration;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use cibucan::guatiao::library::ProviderError;
 use cibucan::guatiao::{FromValue, Map, Value};
@@ -29,6 +33,9 @@ pub const WORDS: &str = "steps";
 const UNIT_BYTES: usize = 256 * 1024;
 /// Units waiting each way.
 const ROOM: usize = 16;
+
+/// How long a worker may give nothing while it is given input and its output is read before it is ended.
+pub const QUIET: Duration = Duration::from_secs(30);
 
 /// The worker's words for `open`: `steps <edge>... -- <hold>... -- <option>...`, a hold `property:compare:value`
 /// and an option `name=value`.
@@ -209,6 +216,11 @@ pub fn work_steps(words: &[String]) -> std::process::ExitCode {
 struct State {
     input: VecDeque<Unit>,
     input_ended: bool,
+    /// The writer holds a unit it is writing to the worker.
+    writing: bool,
+    /// Since when nothing came while the worker was given input and its output was read.
+    quiet_since: Option<Instant>,
+    quiet: Duration,
     output: VecDeque<Unit>,
     output_ended: bool,
     failed: Option<String>,
@@ -221,6 +233,7 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     wake: Arc<dyn Fn() + Send + Sync>,
+    child: Mutex<Child>,
 }
 
 impl Shared {
@@ -232,7 +245,6 @@ impl Shared {
 /// A whole chain run by the worker program, as a run of the host's.
 pub struct WorkerFlow {
     shared: Arc<Shared>,
-    child: Child,
     threads: Vec<JoinHandle<()>>,
     description: Map,
 }
@@ -264,20 +276,6 @@ impl WorkerFlow {
             .map_err(|why| {
                 cibucan::error::not_found(&format!("the worker did not start: {why}"))
             })?;
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                input: VecDeque::with_capacity(ROOM),
-                input_ended: false,
-                output: VecDeque::with_capacity(ROOM),
-                output_ended: false,
-                failed: None,
-                cancelled: false,
-                taken: 0,
-                given: 0,
-            }),
-            changed: Condvar::new(),
-            wake,
-        });
         let mut stdin = child
             .stdin
             .take()
@@ -290,6 +288,24 @@ impl WorkerFlow {
             .stderr
             .take()
             .ok_or_else(|| cibucan::error::internal("no stderr"))?;
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                input: VecDeque::with_capacity(ROOM),
+                input_ended: false,
+                writing: false,
+                quiet_since: None,
+                quiet: QUIET,
+                output: VecDeque::with_capacity(ROOM),
+                output_ended: false,
+                failed: None,
+                cancelled: false,
+                taken: 0,
+                given: 0,
+            }),
+            changed: Condvar::new(),
+            wake,
+            child: Mutex::new(child),
+        });
         let writing = Arc::clone(&shared);
         let writer = std::thread::Builder::new()
             .name("cibucan FFmpeg worker input".to_string())
@@ -302,6 +318,7 @@ impl WorkerFlow {
                                 return;
                             }
                             if let Some(unit) = state.input.pop_front() {
+                                state.writing = true;
                                 break Some(unit);
                             }
                             if state.input_ended {
@@ -314,9 +331,12 @@ impl WorkerFlow {
                         }
                     };
                     (writing.wake)();
+                    let _doing = super::watch::doing(|| "worker: writing its input".to_string());
                     match unit {
                         Some(unit) => {
-                            if stdin.write_all(unit.bytes(0).unwrap_or(&[])).is_err() {
+                            let written = stdin.write_all(unit.bytes(0).unwrap_or(&[]));
+                            writing.state().writing = false;
+                            if written.is_err() {
                                 return;
                             }
                         }
@@ -358,7 +378,9 @@ impl WorkerFlow {
                                 .unwrap_or_else(PoisonError::into_inner);
                         }
                     };
+                    let doing = super::watch::doing(|| "worker: reading its output".to_string());
                     let read = unit.bytes_mut(0).map_or(Ok(0), |bytes| stdout.read(bytes));
+                    drop(doing);
                     let mut state = reading.state();
                     match read {
                         Ok(0) | Err(_) => {
@@ -370,6 +392,7 @@ impl WorkerFlow {
                         Ok(count) => {
                             unit.set_len(0, count as u64);
                             state.output.push_back(unit);
+                            state.quiet_since = None;
                         }
                     }
                     drop(state);
@@ -391,6 +414,11 @@ impl WorkerFlow {
                 }
             })
             .map_err(|_| cibucan::error::internal("a thread could not be started"))?;
+        let watching = Arc::clone(&shared);
+        let watcher = std::thread::Builder::new()
+            .name("cibucan FFmpeg worker watch".to_string())
+            .spawn(move || watch(&watching))
+            .map_err(|_| cibucan::error::internal("a thread could not be started"))?;
         let mut description = Map::new();
         let essence = open
             .edges
@@ -401,17 +429,72 @@ impl WorkerFlow {
         description.set(cibucan::model::bytes::TYPE, essence.as_str());
         Ok(WorkerFlow {
             shared,
-            child,
-            threads: alloc::vec![writer, reader, teller],
+            threads: alloc::vec![writer, reader, teller, watcher],
             description,
         })
+    }
+}
+
+/// Ends the worker once it gave nothing for its quiet time while it was given input and its output was being read.
+/// Waits on the state's condition, woken by every change, and for no longer than the time left.
+fn watch(shared: &Shared) {
+    let mut state = shared.state();
+    loop {
+        if state.cancelled || state.output_ended {
+            return;
+        }
+        // Given input, or all of it: what it has is enough to answer with something.
+        let pressed = (!state.input.is_empty() || state.writing || state.input_ended)
+            && state.output.len() < ROOM;
+        if !pressed {
+            state.quiet_since = None;
+            state = shared
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        let since = *state.quiet_since.get_or_insert_with(Instant::now);
+        let left = state.quiet.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            let quiet = state.quiet.as_secs();
+            state.failed = Some(format!(
+                "the worker gave nothing for {quiet} s while it was given input, and was ended"
+            ));
+            drop(state);
+            let _ = shared
+                .child
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .kill();
+            (shared.wake)();
+            return;
+        }
+        state = shared
+            .changed
+            .wait_timeout(state, left)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
     }
 }
 
 impl WorkerFlow {
     /// The worker's process id, for a host that measures it.
     pub fn id(&self) -> u32 {
-        self.child.id()
+        self.shared
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .id()
+    }
+
+    /// Ends the worker once it gave nothing for `quiet` while it was given input and its output was read, in place
+    /// of [`QUIET`].
+    #[must_use]
+    pub fn quiet_for(self, quiet: Duration) -> WorkerFlow {
+        self.shared.state().quiet = quiet;
+        self.shared.changed.notify_all();
+        self
     }
 }
 
@@ -477,7 +560,13 @@ impl Flow for WorkerFlow {
         drop(state);
         self.shared.changed.notify_all();
         if ended {
-            let status = self.child.wait().ok();
+            let status = self
+                .shared
+                .child
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .wait()
+                .ok();
             if !status.is_some_and(|status| status.success()) {
                 return Err(cibucan::error::bad_value(
                     &failed.unwrap_or_else(|| "the worker failed".to_string()),
@@ -519,14 +608,24 @@ impl Flow for WorkerFlow {
         drop(state);
         drop((input, output));
         self.shared.changed.notify_all();
-        let _ = self.child.kill();
+        let _ = self
+            .shared
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .kill();
     }
 }
 
 impl Drop for WorkerFlow {
     fn drop(&mut self) {
         self.cancel();
-        let _ = self.child.wait();
+        let _ = self
+            .shared
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wait();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }

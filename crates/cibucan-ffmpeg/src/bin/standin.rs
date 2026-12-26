@@ -3,7 +3,11 @@
 //!
 //! What it says it has is in `standin.cfg` beside it as it was run, one `name=value` a line: `hwaccels`, `encoders` and `fails`
 //! (devices whose proof fails, by API) as lists split by commas, and `breaks_after`, the bytes a conversion on a
-//! device copies before the device fails. Each run's arguments are added to `standin.log` beside it, one run a line,
+//! device copies before the device fails.
+//!
+//! In place of the engine's worker: given `prove` words it answers `yes`, except for a candidate named in the list
+//! `silent`, for which it never answers; given `steps` words it reads its input and never writes, as a worker whose
+//! device stopped answering. Each run's arguments are added to `standin.log` beside it, one run a line,
 //! split by tabs.
 
 #![forbid(unsafe_code)]
@@ -77,6 +81,24 @@ fn main() -> ExitCode {
     {
         // A log the tests read; nothing is lost but what it says when it cannot be written.
         let _ = writeln!(file, "{}", args.join("\t"));
+    }
+    match args.first().map(String::as_str) {
+        Some("prove") => {
+            if args.iter().any(|arg| list(&config, "silent").contains(arg)) {
+                loop {
+                    std::thread::park();
+                }
+            }
+            println!("yes");
+            return ExitCode::SUCCESS;
+        }
+        Some("steps") => {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            loop {
+                std::thread::park();
+            }
+        }
+        _ => {}
     }
     let has = |word: &str| args.iter().any(|arg| arg == word);
     let mut out = std::io::stdout().lock();

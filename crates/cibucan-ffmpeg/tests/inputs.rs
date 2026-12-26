@@ -50,7 +50,8 @@ impl Drain for Keep {
 fn step(mode: &str) -> FfmpegStep {
     FfmpegStep::try_from(FfmpegConfig {
         mode: Some(mode.to_string()),
-        worker: (mode == "worker").then(|| env!("CARGO_BIN_EXE_cibucan-ffmpeg-worker").to_string()),
+        // In mode `library` too: devices are proved in it, and a chain on a device runs in it.
+        worker: Some(env!("CARGO_BIN_EXE_cibucan-ffmpeg-worker").to_string()),
         ..FfmpegConfig::default()
     })
     .expect("a mode this build has")
@@ -58,6 +59,7 @@ fn step(mode: &str) -> FfmpegStep {
 
 /// Runs `edges` of `step` over `input` through the core's runner: the bytes made, or why it ended otherwise.
 fn through(step: &FfmpegStep, edges: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let _doing = cibucan_ffmpeg::steps::doing(|| format!("running {edges:?}"));
     let waker = Waker::new();
     let open = Open {
         edges: edges.iter().map(ToString::to_string).collect(),
@@ -139,6 +141,7 @@ fn check(name: &'static str, input: &[u8], edges: &[&str], step: f64) -> Vec<Row
     let before = sample::probe(input).expect("the input reads back");
     let mut rows = Vec::new();
     for mode in ["library", "worker"] {
+        let _doing = cibucan_ffmpeg::steps::doing(|| format!("{name} in {mode}"));
         let made = through(&self::step(mode), edges, input)
             .unwrap_or_else(|why| panic!("{name} in {mode}: {why}"));
         let after = sample::probe(&made).unwrap_or_else(|why| panic!("{name} in {mode}: {why}"));
@@ -467,6 +470,7 @@ fn every_encoder_of_h264_here_writes_into_a_container() {
             .collect();
         for encode in &encoders {
             for join in ["join2.video/mp2t", "join2.video/x-matroska"] {
+                let _doing = cibucan_ffmpeg::steps::doing(|| format!("{encode} into {join}"));
                 let made = through(&library, &["split", "decode", encode, join], &input)
                     .unwrap_or_else(|why| panic!("{encode} into {join}: {why}"));
                 let probed = sample::probe(&made).expect("read");
@@ -509,6 +513,7 @@ fn pictures_too_large_for_the_device_go_on_in_memory() {
         let decode = format!("decode.{}", device.kind);
         let encode = h264(&library);
         for mode in ["library", "worker"] {
+            let _doing = cibucan_ffmpeg::steps::doing(|| format!("{decode} {encode} in {mode}"));
             let made = through(
                 &step(mode),
                 &["split", &decode, &encode, "join2.video/mp2t"],

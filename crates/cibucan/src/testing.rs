@@ -845,10 +845,17 @@ impl MockDevice {
 pub fn within(seconds: u64, body: impl FnOnce() + Send + 'static) {
     use std::sync::mpsc::RecvTimeoutError;
     let (done, finished) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        body();
-        let _ = done.send(());
-    });
+    // Named as the test's own thread, so what a thread says of itself names the test.
+    let mut builder = std::thread::Builder::new();
+    if let Some(name) = std::thread::current().name() {
+        builder = builder.name(name.to_string());
+    }
+    let thread = builder
+        .spawn(move || {
+            body();
+            let _ = done.send(());
+        })
+        .expect("a thread for the test's body");
     // Under Miri, time passes by instructions run, a hundred times slower or more: the deadline is that much later.
     let limit = if cfg!(miri) {
         seconds.saturating_mul(100)

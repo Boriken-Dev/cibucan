@@ -57,6 +57,8 @@ pub struct Pipeline {
     edges: Vec<String>,
     /// Where its timings go when it is dropped, for a host that measures it.
     report: Option<Arc<std::sync::Mutex<Vec<Timing>>>>,
+    /// Its state after each pump, for a person watching a run that stopped.
+    watched: super::watch::Doing,
 }
 
 impl Drop for Pipeline {
@@ -184,6 +186,7 @@ impl Pipeline {
             given: 0,
             edges: open.edges.clone(),
             report: None,
+            watched: super::watch::doing(|| format!("a run of {:?}, opened", open.edges)),
         };
         for (at, described) in open.inputs.iter().enumerate() {
             if let Some(&(part, input)) = pipeline.inputs.get(at)
@@ -225,6 +228,7 @@ impl Pipeline {
             return Err(ProviderError::new(error.status, error.message()));
         }
         let outcome = self.pump_inner();
+        self.watched.set(|| self.state());
         if let Err(error) = &outcome {
             self.failed = Some(ProviderError::new(error.status, error.message()));
         }
@@ -241,6 +245,8 @@ impl Pipeline {
             for route in &mut self.routes {
                 let (from, output) = route.from;
                 let (to, input) = route.to;
+                let edges = &self.edges;
+                let _doing = super::watch::doing(|| format!("{} to {}", edges[from], edges[to]));
                 let (head, tail) = self.parts.split_at_mut(to);
                 let giver = &mut head[from];
                 let taker = &mut tail[0];
@@ -353,6 +359,8 @@ impl Pipeline {
                 self.seen.push(0);
                 self.said.push(None);
             }
+            let edges = &self.edges;
+            let _doing = super::watch::doing(|| format!("{} out", edges[last]));
             for output in 0..outputs {
                 if !self.told[output] && self.parts[last].describe(output as u32).is_some() {
                     self.told[output] = true;
@@ -391,6 +399,36 @@ impl Pipeline {
 }
 
 impl Pipeline {
+    /// What each part holds, each route and each output, for a person.
+    fn state(&self) -> String {
+        let mut said = format!("a run of {:?}:", self.edges);
+        for (at, part) in self.parts.iter().enumerate() {
+            let edge = self.edges.get(at).map_or("?", String::as_str);
+            said.push_str(&format!(
+                " [{edge}: {} ended {}]",
+                part.state(),
+                part.ended(0)
+            ));
+        }
+        for route in &self.routes {
+            said.push_str(&format!(
+                " [{:?}->{:?} described {} held {} ended {}]",
+                route.from,
+                route.to,
+                route.described,
+                route.held.is_some(),
+                route.ended
+            ));
+        }
+        said.push_str(&format!(
+            " ready {:?} giving {:?} failed {}",
+            self.ready.iter().map(VecDeque::len).collect::<Vec<_>>(),
+            self.giving,
+            self.failed.is_some()
+        ));
+        said
+    }
+
     fn asks_bit(&self) -> u64 {
         if self.asks.is_empty() { 0 } else { moved::ASKS }
     }

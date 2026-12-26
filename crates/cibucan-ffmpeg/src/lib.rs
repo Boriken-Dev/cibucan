@@ -130,6 +130,22 @@ enum Way {
     Nothing,
 }
 
+/// The worker's program `config` names, else the one installed beside the running program; `None` when it is not
+/// there or this build has no libraries.
+fn worker_of(config: &FfmpegConfig) -> Option<PathBuf> {
+    #[cfg(feature = "library")]
+    return match &config.worker {
+        Some(named) => Some(PathBuf::from(named)).filter(|program| program.is_file()),
+        None => cibucan_kit::beside(library::WORKER)
+            .or_else(|| cibucan_kit::beside(library::PACKED_WORKER)),
+    };
+    #[cfg(not(feature = "library"))]
+    {
+        let _ = config;
+        None
+    }
+}
+
 impl Way {
     /// The way `config` asks for, or why it cannot be had.
     fn of(config: &FfmpegConfig) -> Result<Way, ProviderError> {
@@ -138,14 +154,7 @@ impl Way {
                 "`mode = \"{mode}\"` needs a build with FFmpeg's libraries; this one has the command alone"
             ))
         };
-        #[cfg(feature = "library")]
-        let worker = || match &config.worker {
-            Some(named) => Some(PathBuf::from(named)).filter(|program| program.is_file()),
-            None => cibucan_kit::beside(library::WORKER)
-                .or_else(|| cibucan_kit::beside(library::PACKED_WORKER)),
-        };
-        #[cfg(not(feature = "library"))]
-        let worker = || None::<PathBuf>;
+        let worker = || worker_of(config);
         let missing = || {
             let wanted = config
                 .worker
@@ -224,6 +233,9 @@ struct Inner {
     way: Way,
     /// Whether the host allows the `ffmpeg` program for what the libraries cannot make.
     command: bool,
+    /// The worker's program, in every mode where it is there: devices are proved in it, and in mode `library` a
+    /// chain on a device runs in it.
+    worker: Option<PathBuf>,
 }
 
 impl FfmpegConverter {
@@ -232,6 +244,7 @@ impl FfmpegConverter {
     pub fn new(config: FfmpegConfig) -> FfmpegConverter {
         let way = Way::of(&config).unwrap_or(Way::Nothing);
         let command = config.command;
+        let worker = worker_of(&config);
         #[cfg(feature = "library")]
         if way == Way::Library {
             // This process's standard error is a host's log.
@@ -250,6 +263,7 @@ impl FfmpegConverter {
             inner: Arc::new(Inner {
                 way,
                 command,
+                worker,
                 ffmpeg: Ffmpeg::new(&config.ffmpeg),
                 settings: Settings {
                     preset: config.preset,
@@ -964,9 +978,9 @@ impl FfmpegStep {
 
     fn of(converter: FfmpegConverter) -> FfmpegStep {
         FfmpegStep {
-            bytes: ByteStep::new(converter),
             #[cfg(feature = "library")]
-            steps: Arc::new(steps::Library::default()),
+            steps: Arc::new(steps::Library::with_worker(converter.inner.worker.clone())),
+            bytes: ByteStep::new(converter),
         }
     }
 
@@ -1027,7 +1041,15 @@ impl Step for FfmpegStep {
         #[cfg(feature = "library")]
         if self.offers_steps() {
             let wake: steps::Wake = Arc::new(move || signal.wake());
-            if let Way::Worker(program) = &self.converter().inner.way
+            // A whole chain runs in the worker in mode `worker`, and in mode `library` when a device is in it: a
+            // device's call that blocks for good blocks the worker, which is ended, and not this process.
+            let inner = &self.converter().inner;
+            let worker = match &inner.way {
+                Way::Worker(program) => Some(program),
+                Way::Library if steps::on_a_device(&open.edges) => inner.worker.as_ref(),
+                _ => None,
+            };
+            if let Some(program) = worker
                 && steps::whole(&open)
             {
                 let flow = steps::WorkerFlow::start(program, &open, wake)?;

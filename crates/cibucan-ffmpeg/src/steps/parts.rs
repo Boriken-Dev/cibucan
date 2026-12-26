@@ -155,6 +155,11 @@ pub(crate) trait Part: Send {
     fn giving(&self) -> bool {
         false
     }
+    /// What it holds and how far it is, for a person watching a run that stopped.
+    fn state(&self) -> String {
+        String::new()
+    }
+
     /// An encoder stands in for one that gives only the packets `gives` answers true for, by number; other
     /// parts ignore it.
     #[cfg(test)]
@@ -739,6 +744,7 @@ fn split(shared: &Arc<SplitShared>, timing: &Mutex<Timing>) -> Result<(), String
     (shared.wake)();
     loop {
         let mut packet = Packet::empty();
+        let _doing = super::watch::doing(|| "split: reading the container".to_string());
         let read = timing
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -905,6 +911,23 @@ fn framed(packets: &mut PacketDescription, encoded: bool) {
 }
 
 impl Part for Split {
+    fn state(&self) -> String {
+        let state = self.shared.state();
+        format!(
+            "in {} ended {} queued {} outs {:?} done {} failed {:?}",
+            state.input.len(),
+            state.input_ended,
+            state.queued,
+            state
+                .outputs
+                .iter()
+                .map(|(units, _)| units.len())
+                .collect::<Vec<_>>(),
+            state.done,
+            state.failed
+        )
+    }
+
     fn described(&mut self, _input: u32, _description: &Map) -> Result<(), ProviderError> {
         Ok(())
     }
@@ -1322,6 +1345,19 @@ impl Decode {
 }
 
 impl Part for Decode {
+    fn state(&self) -> String {
+        format!(
+            "out {} eof {} finished {} giving {} lost {} sent {} open {}",
+            self.out.len(),
+            self.eof,
+            self.finished,
+            self.giving,
+            self.lost,
+            self.sent,
+            self.decoder.is_some()
+        )
+    }
+
     fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
         let packets = PacketDescription::of(description)
             .ok_or_else(|| cibucan::error::bad_value("a decoder takes packets"))?;
@@ -2773,6 +2809,18 @@ impl Encode {
 }
 
 impl Part for Encode {
+    fn state(&self) -> String {
+        format!(
+            "out {} eof {} finished {} open {} made {} later {}",
+            self.out.len(),
+            self.eof,
+            self.finished,
+            self.encoder.is_some(),
+            self.counts.made,
+            self.setup_later
+        )
+    }
+
     fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
         if self.encoder.is_some()
             && let Some(now) = &self.input
@@ -3233,6 +3281,22 @@ impl Join {
 }
 
 impl Part for Join {
+    fn state(&self) -> String {
+        format!(
+            "described {:?} ended {:?} begun {} waiting {} finished {} ready {}",
+            self.inputs.iter().map(Option::is_some).collect::<Vec<_>>(),
+            self.ended,
+            self.begun,
+            self.waiting.len(),
+            self.finished,
+            self.chunks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ready
+                .len()
+        )
+    }
+
     fn inputs(&self) -> u32 {
         u32::try_from(self.inputs.len()).unwrap_or(1)
     }

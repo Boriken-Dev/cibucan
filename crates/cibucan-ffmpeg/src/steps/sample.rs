@@ -259,6 +259,7 @@ fn seconds(at: i64, time_base: TimeBase) -> f64 {
 /// layout), said in words; or the libraries failed.
 pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
     let found = library.found()?;
+    let _doing = super::watch::doing(|| format!("making a sample {}", sample.container));
     let global_header = !sample.container.ends_with("mp2t");
     let asked = Asked {
         bit_rate: sample.bit_rate,

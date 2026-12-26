@@ -10,14 +10,18 @@
 mod colour;
 mod parts;
 mod pipeline;
+mod prove;
 pub mod sample;
 #[cfg(test)]
 mod tests;
+mod watch;
 mod worker;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::time::Duration;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use cibucan::guatiao::Map;
@@ -34,10 +38,14 @@ pub use parts::{
     CONTAINERS, FFMPEG_SURFACE, Timing, Wake, picture_property, sound_property, surface_of,
 };
 pub use pipeline::Pipeline;
-pub use worker::{WORDS, WorkerFlow, words_of, work_steps};
+pub use prove::{DEADLINE, PROVE, work_proof};
+#[doc(hidden)]
+pub use watch::{Doing, doing};
+pub use worker::{QUIET, WORDS, WorkerFlow, words_of, work_steps};
 
 use crate::raw;
 use parts::{Asked, Decode, Encode, Part};
+use prove::{Candidate, Proof};
 
 /// The group every edge of the engine joins in.
 pub const JOINS: &str = "ffmpeg";
@@ -118,7 +126,7 @@ pub struct DeviceFound {
     device: Arc<raw::Device>,
 }
 
-/// What this build and this machine have, found once.
+/// What this build and this machine have, found once for the process.
 #[derive(Debug, Default)]
 pub struct Found {
     /// Codecs with a decoder.
@@ -129,14 +137,35 @@ pub struct Found {
     pub devices: Vec<DeviceFound>,
     /// Containers it writes, by the essence of their type.
     pub writes: Vec<String>,
-    /// What was tried and did not work, for a person.
+    /// What was tried and did not work, for a person: a candidate that did not answer in its deadline says so.
     pub failed: Vec<String>,
 }
 
-/// The engine's steps on its libraries.
+/// What was found, once for the process: made by the first thread that asks, while the others wait for it.
+static FOUND: OnceLock<Result<Found, String>> = OnceLock::new();
+
+/// Where the candidates that are not FFmpeg's own code on the processor are proved.
+#[derive(Debug, Clone, Default)]
+enum Prover {
+    /// In the worker program installed beside the running one, when there is one; else on threads.
+    #[default]
+    Beside,
+    /// In this worker program.
+    Worker(PathBuf),
+    /// On threads of this process.
+    Threads,
+}
+
+/// The engine's steps on its libraries. What they found is the process's, found once, unless the library was made
+/// to prove for itself ([`Library::proving`]) or to trust a host's edges ([`Library::for_edges`]).
 #[derive(Debug, Default)]
 pub struct Library {
-    found: OnceLock<Result<Found, String>>,
+    own: Option<OnceLock<Result<Found, String>>>,
+    prover: Prover,
+    deadline: Option<Duration>,
+    /// A test's candidates proved apart in place of the build's.
+    #[cfg(test)]
+    apart: Option<Vec<Candidate>>,
 }
 
 fn started() -> Result<(), String> {
@@ -238,6 +267,17 @@ fn hardware_encoder(name: &str) -> bool {
     !(name.starts_with("lib") || matches!(name, "mpeg2video" | "mpeg4" | "aac" | "ac3" | "flac"))
 }
 
+/// Whether a run of `edges` has a part on a device: a decoder or encoder of a device's, or a copy off one.
+pub fn on_a_device(edges: &[String]) -> bool {
+    edges.iter().any(|edge| {
+        edge.starts_with("download.")
+            || edge
+                .strip_prefix("decode.")
+                .is_some_and(|kind| kind != "sound")
+            || edge.strip_prefix("encode.").is_some_and(hardware_encoder)
+    })
+}
+
 /// Whether `open` is a whole chain, from a container's bytes to a container's: what a worker runs, since only
 /// container bytes cross to it.
 pub fn whole(open: &Open) -> bool {
@@ -290,24 +330,68 @@ impl Library {
                 });
             }
         }
-        let library = Self::default();
-        let _ = library.found.set(Ok(found));
-        Ok(library)
+        let own = OnceLock::new();
+        let _ = own.set(Ok(found));
+        Ok(Self {
+            own: Some(own),
+            ..Self::default()
+        })
     }
 
-    /// What this build and machine have: found on first call, by running each candidate; kept.
+    /// The process's library, whose candidates that are not FFmpeg's own code on the processor are proved in
+    /// `worker` when one is given, else as [`Library::default`] does: in the worker beside the running program, or
+    /// on threads. What the first library of the process to look found is every library's.
+    pub fn with_worker(worker: Option<PathBuf>) -> Self {
+        Self {
+            prover: worker.map_or(Prover::Beside, Prover::Worker),
+            ..Self::default()
+        }
+    }
+
+    /// A library that finds for itself, not the process's: each candidate that is not FFmpeg's own code on the
+    /// processor proved in `worker`, or on a thread of its own when `None`, within `deadline`.
+    pub fn proving(worker: Option<PathBuf>, deadline: Duration) -> Self {
+        Self {
+            own: Some(OnceLock::new()),
+            prover: worker.map_or(Prover::Threads, Prover::Worker),
+            deadline: Some(deadline),
+            #[cfg(test)]
+            apart: None,
+        }
+    }
+
+    /// What this build and machine have: found on first call, by running each candidate, and kept. Each candidate
+    /// that is not FFmpeg's own code on the processor is proved apart under a deadline ([`DEADLINE`]).
     ///
     /// # Errors
     ///
     /// Why the libraries could not be started.
     pub fn found(&self) -> Result<&Found, String> {
-        self.found
-            .get_or_init(|| {
-                started()?;
-                Ok(find())
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+        let finding = || {
+            started()?;
+            Ok(find(self))
+        };
+        match &self.own {
+            Some(own) => own.get_or_init(finding),
+            None => FOUND.get_or_init(finding),
+        }
+        .as_ref()
+        .map_err(Clone::clone)
+    }
+
+    /// The worker candidates are proved in, if any.
+    fn prover(&self) -> Option<PathBuf> {
+        match &self.prover {
+            Prover::Beside => cibucan_kit::beside(crate::library::WORKER)
+                .or_else(|| cibucan_kit::beside(crate::library::PACKED_WORKER)),
+            Prover::Worker(worker) => Some(worker.clone()),
+            Prover::Threads => None,
+        }
+    }
+
+    /// Proves `candidate` apart, as this library proves.
+    fn prove(&self, candidate: &Candidate, worker: Option<&std::path::Path>) -> Proof {
+        prove::prove(candidate, worker, self.deadline.unwrap_or(DEADLINE))
     }
 
     pub(crate) fn device(&self, kind: &str) -> Option<Arc<raw::Device>> {
@@ -373,7 +457,7 @@ impl Library {
     }
 }
 
-fn find() -> Found {
+fn find(library: &Library) -> Found {
     let mut found = Found::default();
     for family in PICTURE_CODECS.iter().chain(&SOUND_CODECS) {
         if parts::id_of(family)
@@ -390,44 +474,104 @@ fn find() -> Found {
             found.writes.push(essence.to_string());
         }
     }
+    let worker = library.prover();
+    let worker = worker.as_deref();
+    // FFmpeg's own encoders on the processor are proved here; the others apart, under a deadline.
     let mut pictures: Vec<Unit> = (0..12)
         .filter_map(|at| test_picture(320, 240, at))
         .collect();
     let picture_description = test_description(320, 240);
-    for name in PICTURE_ENCODERS {
+    let mut apart = Vec::new();
+    for (name, picture) in PICTURE_ENCODERS
+        .iter()
+        .map(|name| (*name, true))
+        .chain(SOUND_ENCODERS.iter().map(|name| (*name, false)))
+    {
         let Some(codec) = encoder::find_by_name(name) else {
             continue;
         };
-        let mut part = Encode::new(name, true, Asked::default());
-        let shares: Vec<Unit> = pictures.iter_mut().filter_map(Unit::share).collect();
-        match run_part(&mut part, &picture_description, shares) {
-            Ok((packets, _)) if !packets.is_empty() => found.encoders.push(Proven {
-                name: name.to_string(),
-                codec: codec.id().name().to_string(),
-                picture: true,
-                hardware: hardware_encoder(name),
-                surfaces: Vec::new(),
-            }),
-            Ok(_) => found.failed.push(format!("`{name}` gave nothing")),
-            Err(why) => found.failed.push(format!("`{name}`: {why}")),
-        }
-    }
-    for name in SOUND_ENCODERS {
-        let Some(codec) = encoder::find_by_name(name) else {
-            continue;
+        let proven = Proven {
+            name: name.to_string(),
+            codec: codec.id().name().to_string(),
+            picture,
+            hardware: hardware_encoder(name),
+            surfaces: Vec::new(),
         };
-        match prove_sound(name) {
-            Ok(()) => found.encoders.push(Proven {
-                name: name.to_string(),
-                codec: codec.id().name().to_string(),
-                picture: false,
-                hardware: hardware_encoder(name),
-                surfaces: Vec::new(),
-            }),
+        if proven.hardware {
+            apart.push(proven);
+            continue;
+        }
+        let _doing = watch::doing(|| format!("proving `{name}`"));
+        let proved = if picture {
+            let mut part = Encode::new(name, true, Asked::default());
+            let shares: Vec<Unit> = pictures.iter_mut().filter_map(Unit::share).collect();
+            match run_part(&mut part, &picture_description, shares) {
+                Ok((packets, _)) if !packets.is_empty() => Ok(()),
+                Ok(_) => Err("it gave nothing".to_string()),
+                Err(why) => Err(why),
+            }
+        } else {
+            prove_sound(name)
+        };
+        match proved {
+            Ok(()) => found.encoders.push(proven),
             Err(why) => found.failed.push(format!("`{name}`: {why}")),
         }
     }
+    #[cfg(test)]
+    if let Some(candidates) = &library.apart {
+        for candidate in candidates {
+            if let Proof::No(why) = library.prove(candidate, worker) {
+                found.failed.push(format!("{}: {why}", candidate.what()));
+            }
+        }
+        return found;
+    }
+    for proven in apart {
+        let candidate = Candidate::Encodes {
+            name: proven.name.clone(),
+            picture: proven.picture,
+        };
+        match library.prove(&candidate, worker) {
+            Proof::Yes => found.encoders.push(proven),
+            Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
+        }
+    }
+    // A stream for a device to decode is made by FFmpeg's own encoder of its codec.
+    let makers: Vec<(&str, String)> = PICTURE_CODECS
+        .iter()
+        .filter_map(|family| {
+            let maker = found
+                .encoders
+                .iter()
+                .find(|proven| proven.picture && !proven.hardware && proven.codec == *family)?;
+            Some((*family, maker.name.clone()))
+        })
+        .collect();
     for kind in DEVICES {
+        let opens = Candidate::Opens {
+            kind: kind.to_string(),
+        };
+        if let Proof::No(why) = library.prove(&opens, worker) {
+            found.failed.push(format!("{}: {why}", opens.what()));
+            continue;
+        }
+        let mut decodes = Vec::new();
+        for (family, maker) in &makers {
+            let candidate = Candidate::Decodes {
+                kind: kind.to_string(),
+                family: family.to_string(),
+                maker: maker.clone(),
+            };
+            match library.prove(&candidate, worker) {
+                Proof::Yes => decodes.push((family.to_string(), maker.clone())),
+                Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
+            }
+        }
+        let Some((_, maker)) = decodes.first().cloned() else {
+            continue;
+        };
+        // Proved apart, opened here for the steps that use it.
         let device = match raw::Device::open(kind, None) {
             Ok(device) => Arc::new(device),
             Err(why) => {
@@ -435,55 +579,26 @@ fn find() -> Found {
                 continue;
             }
         };
-        let mut decodes = Vec::new();
-        let mut surfaces_made = None;
-        for family in PICTURE_CODECS {
-            // A proof needs a stream of the codec: made here by an encoder that proved itself.
-            let Some(maker) = found
-                .encoders
-                .iter()
-                .find(|proven| proven.picture && proven.codec == family)
-            else {
-                continue;
-            };
-            match prove_device(kind, &device, &maker.name) {
-                Ok(surfaces) => {
-                    decodes.push(family.to_string());
-                    surfaces_made.get_or_insert(surfaces);
-                }
-                Err(why) => found
-                    .failed
-                    .push(format!("`{kind}` decoding `{family}`: {why}")),
-            }
-        }
-        if decodes.is_empty() {
-            continue;
-        }
         let surface = surface_of(kind).to_string();
-        if let Some((mut surfaces, description)) = surfaces_made {
-            for proven in found
-                .encoders
-                .iter_mut()
-                .filter(|proven| proven.picture && proven.hardware)
-            {
-                let mut part = Encode::new(&proven.name, true, Asked::default());
-                let given: Vec<Unit> = surfaces.iter_mut().filter_map(Unit::share).collect();
-                match run_part(&mut part, &description, given) {
-                    Ok((packets, _)) if !packets.is_empty() => {
-                        proven.surfaces.push(surface.clone())
-                    }
-                    Ok(_) => {}
-                    Err(why) => found.failed.push(format!(
-                        "`{}` from `{surface}` surfaces: {why}",
-                        proven.name
-                    )),
-                }
+        for proven in found
+            .encoders
+            .iter_mut()
+            .filter(|proven| proven.picture && proven.hardware)
+        {
+            let candidate = Candidate::Takes {
+                kind: kind.to_string(),
+                maker: maker.clone(),
+                encoder: proven.name.clone(),
+            };
+            match library.prove(&candidate, worker) {
+                Proof::Yes => proven.surfaces.push(surface.clone()),
+                Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
             }
         }
         found.devices.push(DeviceFound {
             kind: kind.to_string(),
             surface,
-            decodes,
+            decodes: decodes.into_iter().map(|(family, _)| family).collect(),
             device,
         });
     }
