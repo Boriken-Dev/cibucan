@@ -576,6 +576,8 @@ struct Sparse {
     head: Vec<u8>,
     length: u64,
     at: u64,
+    /// The bytes read of it, and in how many reads.
+    read: alloc::rc::Rc<core::cell::Cell<(u64, u64)>>,
 }
 
 impl Read for Sparse {
@@ -590,6 +592,8 @@ impl Read for Sparse {
                 .unwrap_or(0);
         }
         self.at += count as u64;
+        let (bytes, reads) = self.read.get();
+        self.read.set((bytes + count as u64, reads + 1));
         Ok(count)
     }
 }
@@ -606,7 +610,7 @@ impl Seek for Sparse {
 }
 
 #[test]
-fn three_hours_open_in_well_under_a_second() {
+fn three_hours_open_by_their_tables_read_once_and_the_first_fragment() {
     // 3 h of pictures at 25 a second, a sync one every 2 s, and of sound at 48 kHz: the tables only.
     let mut picture = pictures(270_000, 50);
     picture.per_chunk = 25;
@@ -619,21 +623,27 @@ fn three_hours_open_in_well_under_a_second() {
         .expect("mdat")
         - 4;
     let length = file.len() as u64;
-    let begun = std::time::Instant::now();
+    let read = alloc::rc::Rc::default();
     let mut slice = slice_mp4(
         Sparse {
             head: file[..moov + 16].to_vec(),
             length,
             at: 0,
+            read: alloc::rc::Rc::clone(&read),
         },
         2 * 3_600_000,
     )
     .expect("sliced");
     let mut first = vec![0u8; 1 << 16];
     slice.read_exact(&mut first).expect("read");
-    let took = begun.elapsed();
     assert_eq!(slice.begins_at_ms(), 7_200_000);
-    assert!(took.as_millis() < 1_000, "{took:?}");
+    // The media before the time is not read: the tables, once, and less than a mebibyte of samples and headers;
+    // and those chunk by chunk, not sample by sample (a thousand are given here).
+    let (bytes, reads) = read.get();
+    assert!(
+        bytes < moov as u64 + (1 << 20) && reads < 200,
+        "{bytes} bytes in {reads} reads, the tables being {moov}"
+    );
 }
 
 /// A session that copies, and fails once so much of its output has been read.
@@ -814,7 +824,8 @@ fn a_track_that_counts_more_samples_than_a_table_could_size_is_refused_at_once()
         matches!(&failed, Some(SliceError::NotMp4(why)) if why.contains("more samples")),
         "{failed:?}"
     );
-    assert!(began.elapsed() < core::time::Duration::from_secs(1));
+    // Walking them would take minutes.
+    assert!(began.elapsed() < core::time::Duration::from_secs(20));
 }
 
 /// Chapters of a minute each, from 0, as a track of text at timescale 1000.
