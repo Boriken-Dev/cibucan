@@ -267,10 +267,11 @@ impl Flow for Decoding {
         while count < room {
             let mut state = self.shared.lock();
             // A batch is of one description: the first picture of another begins the next.
-            let Some(ready) = state
-                .ready
-                .pop_front_if(|ready| count == 0 || ready.description.is_none())
-            else {
+            let next = state.ready.front();
+            if next.is_none_or(|ready| count > 0 && ready.description.is_some()) {
+                break;
+            }
+            let Some(ready) = state.ready.pop_front() else {
                 break;
             };
             if let Some(description) = ready.description {
