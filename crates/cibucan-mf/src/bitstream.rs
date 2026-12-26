@@ -333,6 +333,11 @@ impl Bits<'_> {
         }
         Some(((1u64 << zeros) - 1 + u64::from(self.take(zeros)?)) as u32)
     }
+
+    /// One the specification bounds by `most`: past it, what is read is no header.
+    fn golomb_to(&mut self, most: u32) -> Option<u32> {
+        self.golomb().filter(|value| *value <= most)
+    }
 }
 
 /// A sequence parameter set of ITU-T H.264 (7.3.2.1.1), after the unit's first byte.
@@ -352,7 +357,7 @@ fn h264(bytes: &[u8]) -> Option<Facts> {
             bits.bit()?;
         }
         facts.half_colour = colour == 1;
-        facts.bits = 8 + bits.golomb()?;
+        facts.bits = 8 + bits.golomb_to(8)?;
         bits.golomb()?;
         bits.bit()?;
         if bits.flag()? {
@@ -490,7 +495,7 @@ fn hevc(bytes: &[u8]) -> Option<Facts> {
         }
     }
     let mut facts = Facts {
-        bits: 8 + bits.golomb()?,
+        bits: 8 + bits.golomb_to(8)?,
         half_colour: colour == 1,
         interlaced: match (progressive, interlaced) {
             (true, false) => Some(false),
@@ -506,7 +511,7 @@ fn hevc(bytes: &[u8]) -> Option<Facts> {
 
 fn hevc_rest(bits: &mut Bits<'_>, layers: u32, facts: &mut Facts) -> Option<()> {
     bits.golomb()?;
-    let order_bits = bits.golomb()? + 4;
+    let order_bits = bits.golomb_to(12)? + 4;
     let rounds = if bits.flag()? { layers + 1 } else { 1 };
     for _ in 0..rounds * 3 + 6 {
         bits.golomb()?;
@@ -589,9 +594,9 @@ fn av1(bytes: &[u8]) -> Option<Facts> {
         if bits.flag()? {
             bits.skip(64)?;
             if bits.flag()? {
-                let mut zeros = 0;
+                let mut zeros = 0u32;
                 while !bits.flag()? {
-                    zeros += 1;
+                    zeros = zeros.saturating_add(1);
                 }
                 bits.skip(if zeros < 32 { zeros } else { 0 })?;
             }
@@ -986,6 +991,42 @@ mod tests {
         for end in 0..AV1.len() {
             let _ = facts(Codec::Av1, &AV1[..end]);
         }
+    }
+
+    #[test]
+    fn a_number_past_what_a_header_may_hold_is_refused() {
+        // The largest codes there are: added to, they pass the end of 32 bits.
+        const HUGE: u32 = u32::MAX - 7;
+        let stream = |head: &[u8], writer: &mut Writer| {
+            // Ones read on as flags set and codes of zero, to the end of any header.
+            for _ in 0..80 {
+                writer.put(u32::MAX, 32);
+            }
+            let mut stream = [&[0, 0, 0, 1], head].concat();
+            stream.extend(writer.unit());
+            stream
+        };
+        for depth in [HUGE, 9] {
+            let mut writer = Writer::default();
+            writer.put(110, 8).put(0, 16).golomb(0).golomb(1);
+            writer.golomb(depth);
+            let read = facts(Codec::H264, &stream(&[0x67], &mut writer));
+            assert_eq!(read, None, "{depth}");
+        }
+        let hevc = |depth: u32, order: u32| {
+            let mut writer = Writer::default();
+            writer.put(1, 8).put(0, 32).put(0, 32).put(0, 24).put(0, 8);
+            writer.golomb(0).golomb(1).golomb(64).golomb(64).put(0, 1);
+            writer.golomb(depth).golomb(0).golomb(order);
+            facts(Codec::Hevc, &stream(&[0x42, 1], &mut writer))
+        };
+        assert_eq!(hevc(HUGE, 0), None);
+        assert_eq!(hevc(9, 0), None);
+        let sound = hevc(2, 4).expect("read");
+        assert_eq!((sound.bits, sound.range), (10, Some(range::FULL)));
+        // What came before the number stands, and nothing after it is stated.
+        let cut = hevc(2, HUGE + 6).expect("read");
+        assert_eq!((cut.bits, cut.range), (10, None));
     }
 
     #[test]
