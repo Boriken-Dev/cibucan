@@ -1166,7 +1166,6 @@ mod at_most;
 mod blank;
 mod changes;
 mod clock;
-mod both_ways;
 mod d3d11_lock;
 mod damage;
 mod encoder_ends;

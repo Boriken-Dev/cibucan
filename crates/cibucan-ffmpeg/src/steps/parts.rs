@@ -3967,6 +3967,9 @@ impl Part for Blank {
 const CHUNK: usize = 256 * 1024;
 /// Chunks a join holds before it stops taking packets.
 const CHUNKS: usize = 16;
+/// The same where what is written is given at once: little is held, so that one nobody reads soon stops taking.
+const PROMPT_CHUNK: usize = 32 * 1024;
+const PROMPT_CHUNKS: usize = 4;
 /// Bytes of packets a join holds before it begins: what one track far ahead of another may bring.
 const WAITING_BYTES: u64 = 64 << 20;
 
@@ -3974,6 +3977,8 @@ struct Chunks {
     ready: VecDeque<Unit>,
     filling: Option<Unit>,
     pool: Pool,
+    /// The bytes of one unit.
+    size: usize,
 }
 
 struct ChunkWriter(Arc<Mutex<Chunks>>, Wake);
@@ -3982,12 +3987,13 @@ impl std::io::Write for ChunkWriter {
     fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
         let whole = bytes.len();
         let mut chunks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let size = chunks.size;
         while !bytes.is_empty() {
             if chunks.filling.is_none() {
                 let unit = chunks
                     .pool
                     .take()
-                    .unwrap_or_else(|| unit_of_vec(alloc::vec![0; CHUNK]));
+                    .unwrap_or_else(|| unit_of_vec(alloc::vec![0; size]));
                 let mut unit = unit;
                 unit.set_len(0, 0);
                 chunks.filling = Some(unit);
@@ -4003,7 +4009,7 @@ impl std::io::Write for ChunkWriter {
             }
             unit.set_len(0, (used + count) as u64);
             bytes = &bytes[count..];
-            if used + count == CHUNK
+            if used + count == size
                 && let Some(full) = chunks.filling.take()
             {
                 chunks.ready.push_back(full);
@@ -4099,6 +4105,8 @@ struct Track {
 /// Join: packets of one or several tracks into one container's bytes.
 pub(crate) struct Join {
     writing: Writing,
+    /// Units it holds before it stops taking packets.
+    chunks_room: usize,
     tracks: Vec<Track>,
     /// When the first packet waited.
     waited_since: Option<std::time::Instant>,
@@ -4139,8 +4147,14 @@ impl Join {
             .ok_or_else(|| {
                 cibucan::error::unsupported(&format!("no container `{essence}` here"))
             })?;
+        let (size, room) = if writing.prompt {
+            (PROMPT_CHUNK, PROMPT_CHUNKS)
+        } else {
+            (CHUNK, CHUNKS)
+        };
         Ok(Join {
             writing,
+            chunks_room: room,
             tracks: alloc::vec![Track::default(); inputs as usize],
             waited_since: None,
             container,
@@ -4154,9 +4168,10 @@ impl Join {
             waiting: VecDeque::new(),
             waiting_bytes: 0,
             chunks: Arc::new(Mutex::new(Chunks {
-                ready: VecDeque::with_capacity(CHUNKS * 2),
+                ready: VecDeque::with_capacity(room * 2),
                 filling: None,
-                pool: Pool::new(CHUNKS + 4, CHUNK),
+                pool: Pool::new(room + 4, size),
+                size,
             })),
             wake,
             finished: false,
@@ -4303,7 +4318,7 @@ impl Join {
             .unwrap_or_else(PoisonError::into_inner)
             .ready
             .len()
-            < CHUNKS
+            < self.chunks_room
     }
 
     fn finish(&mut self) -> Result<(), ProviderError> {

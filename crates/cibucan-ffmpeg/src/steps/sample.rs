@@ -409,6 +409,21 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// What `conversion` makes of `input`, whole.
+///
+/// # Errors
+///
+/// Why it could not be made, in words.
+#[cfg(test)]
+pub(crate) fn converted(
+    conversion: &crate::library::Conversion,
+    input: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let mut made = Vec::new();
+    super::conversion::run(conversion, std::io::Cursor::new(input), &mut made)?;
+    Ok(made)
+}
+
 /// What [`probe`] found of one track of a container.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probed {

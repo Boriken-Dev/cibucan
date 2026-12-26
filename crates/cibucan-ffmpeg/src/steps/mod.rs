@@ -45,6 +45,7 @@ pub use prove::{DEADLINE, PROVE, work_proof};
 pub use watch::{Doing, doing};
 pub use worker::{FINISHED, QUIET, WORDS, WorkerFlow, words_of, work_steps};
 
+use crate::library::Said;
 use crate::raw;
 use parts::{Asked, Decode, Encode, Part};
 use prove::{Candidate, Proof};
@@ -224,7 +225,32 @@ pub struct Library {
     apart: Option<Vec<Candidate>>,
 }
 
-fn started() -> Result<(), String> {
+/// Whether the libraries this process loaded have the encoder of this name.
+pub(crate) fn has_encoder(name: &str) -> bool {
+    started().is_ok() && encoder::find_by_name(name).is_some()
+}
+
+/// Whether they have the decoder of this name.
+pub(crate) fn has_decoder(name: &str) -> bool {
+    started().is_ok() && ffmpeg::decoder::find_by_name(name).is_some()
+}
+
+/// The version of the libraries that read and write containers, and the licence they say they have.
+pub(crate) fn build() -> (u32, &'static str) {
+    (format::version(), ffmpeg::util::license())
+}
+
+/// Sets how much the libraries say on standard error, for the whole process.
+pub(crate) fn say(said: Said) {
+    if started().is_ok() {
+        ffmpeg::log::set_level(match said {
+            Said::Errors => ffmpeg::log::Level::Error,
+            Said::Nothing => ffmpeg::log::Level::Fatal,
+        });
+    }
+}
+
+pub(crate) fn started() -> Result<(), String> {
     static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
     STARTED
         .get_or_init(|| {

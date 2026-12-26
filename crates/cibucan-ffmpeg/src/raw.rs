@@ -32,17 +32,6 @@ pub(crate) fn forget_tag(stream: &mut format::stream::StreamMut<'_>) {
     }
 }
 
-/// Whether a stream's parameters carry its description: what a decoder
-/// is given before the first frame.
-pub(crate) fn described(parameters: &codec::Parameters) -> bool {
-    // SAFETY: the pointer is to what `parameters` holds, alive for the
-    // borrow; only two plain fields are read.
-    unsafe {
-        let parameters = parameters.as_ptr();
-        !(*parameters).extradata.is_null() && (*parameters).extradata_size > 0
-    }
-}
-
 /// Writes `description` into parameters as what describes their stream.
 /// The parameters must be a copy of their own (`clone`), not a stream's.
 pub(crate) fn describe(
