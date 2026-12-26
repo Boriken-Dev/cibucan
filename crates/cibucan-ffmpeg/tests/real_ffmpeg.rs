@@ -377,13 +377,19 @@ fn a_conversion_begun_at_a_time_is_stamped_there_and_cut_like_one_begun_at_the_s
             spec(from, to, limits, kept(begins)),
             &cut,
         ));
-        // Its first picture is where the item has it, within a frame.
+        // Its first picture is where the item has it, within a frame. The command counts an input from its earliest
+        // track, which is sound here: primed ahead of the picture, and as far ahead as pictures are reordered (two at
+        // most by these encoders).
+        let near = if mode == "command" {
+            2 * FRAME_MS
+        } else {
+            FRAME_MS
+        };
         assert!(
-            later[0].abs_diff(begins) <= FRAME_MS,
+            later[0].abs_diff(begins) <= near,
             "{mode}: {later:?} from {begins}"
         );
-        // After its first piece, it is cut where the conversion from the start is. The command counts an input
-        // from its earliest track, which is sound primed ahead of the picture here: within a frame of it, then.
+        // After its first piece, it is cut where the conversion from the start is.
         let after: Vec<u64> = from_the_start
             .iter()
             .copied()
@@ -397,7 +403,7 @@ fn a_conversion_begun_at_a_time_is_stamped_there_and_cut_like_one_begun_at_the_s
         for (cut, whole) in later[1..].iter().zip(&after) {
             match mode {
                 "command" => assert!(
-                    cut.abs_diff(*whole) <= FRAME_MS,
+                    cut.abs_diff(*whole) <= near,
                     "{mode}: {later:?} and {after:?}"
                 ),
                 _ => assert_eq!(cut, whole, "{mode}: {later:?} and {after:?}"),

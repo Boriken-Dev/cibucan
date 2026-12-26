@@ -39,7 +39,7 @@ this one, behind the same kind.
 - **The item's clock**: with `keep_clock` and `starts_at_ms`, the output is stamped on the item's clock whatever
   the input's own times are, in any container, and its pictures a decoder can begin at are the first of every two
   seconds of that clock. With `keep_clock` alone the input's own times are kept (transport stream and fragmented
-  MP4).
+  MP4). In `command` mode, sound that lies ahead of the first picture makes it late by as much, a frame or two.
 - **Pictures as they are shown**: an encoded picture is upright, and scaled in the shape it is shown in; one handed
   on keeps its marks. A size that changes in the stream goes on in a transport stream; an MP4, which said its size
   once, ends in words.
