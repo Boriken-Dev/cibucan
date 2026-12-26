@@ -881,10 +881,81 @@ impl Device {
                 kind: kind_of,
             };
             if kind_of == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA {
-                // A receiver uses the device's immediate context from threads of its own.
+                // A receiver uses the device's immediate context from threads of its own, and holds the same lock
+                // around its sequences as the libraries do around theirs.
                 device.protect();
+                device.share_lock();
             }
             Ok(device)
+        }
+    }
+
+    /// Makes the libraries lock a D3D11 device with `ID3D11Multithread::Enter` and `Leave` (recursive, as they
+    /// ask), the lock `surface::D3D11` tells a receiver to hold, in place of the mutex of their own they made when
+    /// the device opened, which is closed.
+    fn share_lock(&self) {
+        let device = self.d3d11();
+        if device.is_null() {
+            return;
+        }
+        // SAFETY: a D3D11 device context's `hwctx` is FFmpeg's `AVD3D11VADeviceContext`; nothing else uses the
+        // context yet (it was made just now), so its lock is changed while nobody holds it. The multithread
+        // interface is the device's, alive as long as the device the context holds; the mutex closed is the one
+        // FFmpeg made for its default lock, which nothing names any more.
+        unsafe {
+            let multithread = d3d11::multithread(device);
+            if multithread.is_null() {
+                return;
+            }
+            let hwctx = (*(*self.context).data.cast::<ffi::AVHWDeviceContext>())
+                .hwctx
+                .cast::<D3d11Device>();
+            let made_its_own = (*hwctx).lock.is_some() && (*hwctx).lock_ctx != multithread;
+            let own = (*hwctx).lock_ctx;
+            (*hwctx).lock = Some(d3d11_enter);
+            (*hwctx).unlock = Some(d3d11_leave);
+            (*hwctx).lock_ctx = multithread;
+            if made_its_own {
+                d3d11::close_handle(own);
+            }
+        }
+    }
+
+    /// A receiver's turn on a D3D11 device, as `surface::D3D11` asks: it holds `ID3D11Multithread::Enter`, sets a
+    /// viewport of its own, draws, yields, reads the viewport back and puts the old one back, then leaves. Answers
+    /// whether it found its own state; `None` for another kind.
+    #[cfg(test)]
+    pub(crate) fn receiver_turn_for_test(&self, round: u32) -> Option<bool> {
+        use core::sync::atomic::Ordering;
+        let device = self.d3d11();
+        if device.is_null() {
+            return None;
+        }
+        // SAFETY: as in `share_lock`; the immediate context is the context's own, used here only inside the lock.
+        unsafe {
+            let hwctx = (*(*self.context).data.cast::<ffi::AVHWDeviceContext>())
+                .hwctx
+                .cast::<D3d11Device>();
+            let context = (*hwctx).device_context;
+            let multithread = d3d11::multithread(device);
+            if multithread.is_null() || context.is_null() {
+                return None;
+            }
+            d3d11::enter(multithread);
+            lock_seen::RECEIVER_INSIDE.store(true, Ordering::SeqCst);
+            #[allow(clippy::cast_precision_loss)]
+            let mine = [round as f32, 1.0, 16.0, 16.0, 0.0, 1.0];
+            let before = d3d11::viewport(context);
+            d3d11::set_viewport(context, &mine);
+            d3d11::draw_nothing(context);
+            for _ in 0..64 {
+                std::thread::yield_now();
+            }
+            let found = d3d11::viewport(context);
+            d3d11::set_viewport(context, &before);
+            lock_seen::RECEIVER_INSIDE.store(false, Ordering::SeqCst);
+            d3d11::leave(multithread);
+            Some(found == mine)
         }
     }
 
@@ -950,6 +1021,51 @@ impl Device {
 #[repr(C)]
 struct D3d11Device {
     device: *mut c_void,
+    device_context: *mut c_void,
+    video_device: *mut c_void,
+    video_context: *mut c_void,
+    lock: Option<unsafe extern "C" fn(*mut c_void)>,
+    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    lock_ctx: *mut c_void,
+}
+
+/// What a test sees of the one lock of a D3D11 device: the times FFmpeg took it, whether a receiver of the test's
+/// holds it now, and the times FFmpeg took it while a receiver held it (none, when it is one lock).
+#[cfg(test)]
+pub(crate) mod lock_seen {
+    use core::sync::atomic::{AtomicBool, AtomicU64};
+
+    pub(crate) static TAKEN: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static RECEIVER_INSIDE: AtomicBool = AtomicBool::new(false);
+    pub(crate) static OVERLAPS: AtomicU64 = AtomicU64::new(0);
+}
+
+/// FFmpeg's lock of a D3D11 device made the device's own: `ID3D11Multithread::Enter`, which a receiver holds too.
+///
+/// # Safety
+///
+/// `lock_ctx` is the device's `ID3D11Multithread`, alive while the device is.
+unsafe extern "C" fn d3d11_enter(lock_ctx: *mut c_void) {
+    // SAFETY: by this function's contract.
+    unsafe { d3d11::enter(lock_ctx) };
+    #[cfg(test)]
+    {
+        use core::sync::atomic::Ordering;
+        lock_seen::TAKEN.fetch_add(1, Ordering::SeqCst);
+        if lock_seen::RECEIVER_INSIDE.load(Ordering::SeqCst) {
+            lock_seen::OVERLAPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// `ID3D11Multithread::Leave`.
+///
+/// # Safety
+///
+/// As [`d3d11_enter`], entered before on this thread.
+unsafe extern "C" fn d3d11_leave(lock_ctx: *mut c_void) {
+    // SAFETY: by this function's contract.
+    unsafe { d3d11::leave(lock_ctx) };
 }
 
 /// FFmpeg 8.1's `AVD3D11VAFramesContext`.
@@ -1096,6 +1212,106 @@ mod d3d11 {
         }
     }
 
+    type EnterLeave = unsafe extern "system" fn(*mut c_void);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    /// The device's `ID3D11Multithread`, not held: it lives as long as the device. Null when it has none.
+    ///
+    /// # Safety
+    ///
+    /// As [`set_protected`].
+    pub(super) unsafe fn multithread(device: *mut c_void) -> *mut c_void {
+        // SAFETY: as `set_protected`; the reference the query took is given back at once, the interface being
+        // the device's own.
+        unsafe {
+            let multithread = query(device, &IID_ID3D11_MULTITHREAD);
+            if !multithread.is_null() {
+                release(multithread);
+            }
+            multithread
+        }
+    }
+
+    /// `ID3D11Multithread::Enter` (slot 3): the device's critical section, recursive.
+    ///
+    /// # Safety
+    ///
+    /// `multithread` is a live `ID3D11Multithread`.
+    pub(super) unsafe fn enter(multithread: *mut c_void) {
+        // SAFETY: by this function's contract.
+        unsafe { slot::<EnterLeave>(multithread, 3)(multithread) };
+    }
+
+    /// `ID3D11Multithread::Leave` (slot 4).
+    ///
+    /// # Safety
+    ///
+    /// As [`enter`], entered before on this thread.
+    pub(super) unsafe fn leave(multithread: *mut c_void) {
+        // SAFETY: by this function's contract.
+        unsafe { slot::<EnterLeave>(multithread, 4)(multithread) };
+    }
+
+    /// Closes a handle of the system's that nothing uses any more.
+    ///
+    /// # Safety
+    ///
+    /// `handle` is a handle no one will use again, or null or `INVALID_HANDLE_VALUE`.
+    pub(super) unsafe fn close_handle(handle: *mut c_void) {
+        if handle.is_null() || handle as isize == -1 {
+            return;
+        }
+        // SAFETY: by this function's contract.
+        unsafe { CloseHandle(handle) };
+    }
+
+    #[cfg(test)]
+    type SetViewports = unsafe extern "system" fn(*mut c_void, u32, *const [f32; 6]);
+    #[cfg(test)]
+    type GetViewports = unsafe extern "system" fn(*mut c_void, *mut u32, *mut [f32; 6]);
+    #[cfg(test)]
+    type Draw = unsafe extern "system" fn(*mut c_void, u32, u32);
+
+    /// `ID3D11DeviceContext::RSSetViewports` (slot 44) of one viewport.
+    ///
+    /// # Safety
+    ///
+    /// `context` is a live `ID3D11DeviceContext`, used inside the device's lock.
+    #[cfg(test)]
+    pub(super) unsafe fn set_viewport(context: *mut c_void, viewport: &[f32; 6]) {
+        // SAFETY: by this function's contract; a `D3D11_VIEWPORT` is six floats.
+        unsafe { slot::<SetViewports>(context, 44)(context, 1, viewport) };
+    }
+
+    /// `ID3D11DeviceContext::RSGetViewports` (slot 95): the first viewport, zero when none is set.
+    ///
+    /// # Safety
+    ///
+    /// As [`set_viewport`].
+    #[cfg(test)]
+    pub(super) unsafe fn viewport(context: *mut c_void) -> [f32; 6] {
+        let mut count = 1u32;
+        let mut viewport = [0f32; 6];
+        // SAFETY: by this function's contract; room for one viewport is said.
+        unsafe { slot::<GetViewports>(context, 95)(context, &mut count, &mut viewport) };
+        viewport
+    }
+
+    /// `ID3D11DeviceContext::Draw` (slot 13) of no vertex: work on the immediate context that changes nothing.
+    ///
+    /// # Safety
+    ///
+    /// As [`set_viewport`].
+    #[cfg(test)]
+    pub(super) unsafe fn draw_nothing(context: *mut c_void) {
+        // SAFETY: by this function's contract.
+        unsafe { slot::<Draw>(context, 13)(context, 0, 0) };
+    }
+
     /// The device's adapter's LUID, as [`cibucan_media::surface::luid`] writes it: `IDXGIDevice::GetAdapter`
     /// (slot 7), then `IDXGIAdapter::GetDesc` (slot 8).
     ///
@@ -1129,6 +1345,27 @@ mod d3d11 {
     use core::ffi::c_void;
 
     pub(super) unsafe fn set_protected(_device: *mut c_void) {}
+
+    pub(super) unsafe fn multithread(_device: *mut c_void) -> *mut c_void {
+        core::ptr::null_mut()
+    }
+
+    pub(super) unsafe fn enter(_multithread: *mut c_void) {}
+
+    pub(super) unsafe fn leave(_multithread: *mut c_void) {}
+
+    pub(super) unsafe fn close_handle(_handle: *mut c_void) {}
+
+    #[cfg(test)]
+    pub(super) unsafe fn set_viewport(_context: *mut c_void, _viewport: &[f32; 6]) {}
+
+    #[cfg(test)]
+    pub(super) unsafe fn viewport(_context: *mut c_void) -> [f32; 6] {
+        [0.0; 6]
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn draw_nothing(_context: *mut c_void) {}
 
     #[cfg(test)]
     pub(super) unsafe fn is_protected(_device: *mut c_void) -> bool {
