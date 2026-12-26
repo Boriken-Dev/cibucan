@@ -28,6 +28,8 @@ struct Route {
     to: (usize, u32),
     held: Option<Unit>,
     described: bool,
+    /// The giver's changes of description already told to the taker.
+    seen: u64,
     ended: bool,
 }
 
@@ -144,6 +146,7 @@ impl Pipeline {
                 to: (at, 0),
                 held: None,
                 described: false,
+                seen: 0,
                 ended: false,
             });
         }
@@ -157,6 +160,7 @@ impl Pipeline {
                     to: (last, 1),
                     held: None,
                     described: false,
+                    seen: 0,
                     ended: false,
                 });
             } else {
@@ -236,6 +240,7 @@ impl Pipeline {
                     if let Some(described) = giver.describe(output) {
                         taker.described(input, &described)?;
                         route.described = true;
+                        route.seen = giver.changes(output);
                         moved_now = true;
                     } else if !route.ended && giver.ended(output) {
                         taker.end(input)?;
@@ -249,10 +254,21 @@ impl Pipeline {
                 loop {
                     let unit = match route.held.take() {
                         Some(unit) => unit,
-                        None => match giver.take(output)? {
-                            Some(unit) => unit,
-                            None => break,
-                        },
+                        None => {
+                            // A change is told to the taker before the first unit read by it, as the runner does.
+                            let changes = giver.changes(output);
+                            let Some(unit) = giver.take(output)? else {
+                                break;
+                            };
+                            if changes != route.seen {
+                                route.seen = changes;
+                                let described = giver.describe(output).ok_or_else(|| {
+                                    cibucan::error::internal("a change without a description")
+                                })?;
+                                taker.described(input, &described)?;
+                            }
+                            unit
+                        }
                     };
                     match taker.put(input, unit)? {
                         None => moved_now = true,

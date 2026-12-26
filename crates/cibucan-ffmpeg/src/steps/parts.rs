@@ -1378,7 +1378,7 @@ impl Part for Decode {
 pub(crate) struct Download {
     out: VecDeque<Unit>,
     ended: bool,
-    description: Option<Map>,
+    telling: Telling,
     input: Option<PictureDescription>,
     timing: Timing,
 }
@@ -1388,7 +1388,7 @@ impl Download {
         Download {
             out: VecDeque::with_capacity(ROOM),
             ended: false,
-            description: None,
+            telling: Telling::default(),
             input: None,
             timing: Timing::new("copy"),
         }
@@ -1399,13 +1399,8 @@ impl Part for Download {
     fn described(&mut self, _input: u32, description: &Map) -> Result<(), ProviderError> {
         let mut picture = PictureDescription::of(description)
             .ok_or_else(|| cibucan::error::bad_value("a copy off a device takes pictures"))?;
-        if let Some(now) = &self.input
-            && !same_pictures(&now.to_map(), description)
-        {
-            return Err(cibucan::error::unsupported(
-                "a copy off a device takes pictures of one size",
-            ));
-        }
+        // Each picture is copied by the description it came under: a new one is taken at once, and told in its
+        // place.
         self.input = Some(picture.clone());
         // In memory the picture is what is shown, and is no device's.
         let (width, height) = shown(&picture);
@@ -1416,7 +1411,7 @@ impl Part for Download {
         picture.device = None;
         picture.readers = None;
         picture.held = None;
-        self.description = Some(picture.to_map());
+        self.telling.say(picture.to_map(), false);
         Ok(())
     }
 
@@ -1431,6 +1426,7 @@ impl Part for Download {
         };
         if unit.buffer() != cibucan::unit::buffer::SURFACE {
             self.out.push_back(unit);
+            self.telling.made();
             return Ok(None);
         }
         let format = pixel_of(&input.layout).unwrap_or(format::Pixel::NV12);
@@ -1444,6 +1440,7 @@ impl Part for Download {
         let unit = raw::picture_unit(&mut memory)
             .ok_or_else(|| cibucan::error::internal("a copied picture does not fit a unit"))?;
         self.out.push_back(unit);
+        self.telling.made();
         Ok(None)
     }
 
@@ -1453,7 +1450,11 @@ impl Part for Download {
     }
 
     fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
-        Ok(self.out.pop_front())
+        let unit = self.out.pop_front();
+        if unit.is_some() {
+            self.telling.taken();
+        }
+        Ok(unit)
     }
 
     fn ended(&self, _output: u32) -> bool {
@@ -1461,7 +1462,11 @@ impl Part for Download {
     }
 
     fn describe(&self, _output: u32) -> Option<Map> {
-        self.description.clone()
+        self.telling.describe()
+    }
+
+    fn changes(&self, _output: u32) -> u64 {
+        self.telling.changes()
     }
 
     fn timings(&self) -> Vec<Timing> {
