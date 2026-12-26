@@ -81,6 +81,8 @@ All notable changes to this project are documented here. The format is based on
   `--device`, `--engine`, `--force`) over the plugin libraries beside it, written beside the target and renamed when
   whole, with exit codes and words.
 - `cibucan-ffmpeg`: `steps::sample::plain_mp4` writes a stream again as a plain MP4, its `moov` first or last.
+- `cibucan-ffmpeg`: byte sessions on a device run on the libraries, in the worker, on each device they proved; the
+  `ffmpeg` program is needed for none of them. `FfmpegConfig::quiet_ms` says how long one may be silent.
 
 ### Changed
 
@@ -91,9 +93,17 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: the speed bench runs each way three times and keeps the median, makes 4K inputs of 40
   pictures, and keeps busy 1080p pictures off a device that cannot take them; its numbers are in the crate's
   `benches/README.md`.
+- `cibucan-ffmpeg`: a byte session runs on the same parts as the steps. An encoded picture is made upright and scaled
+  in the shape it is shown in; a size that changes opens the encoder anew in a transport stream, and ends an MP4 in
+  words; limits only lower; only pictures marked interlaced are deinterlaced; a track of which nothing decodes, and
+  an encoder that gives nothing, fail the session.
 
 ### Fixed
 
+- `cibucan-ffmpeg`: a session told where its output begins places the input's first frame there, not the first a
+  decoder gave, and an encoder's priming packet no longer moves a transport stream's times by 21 ms.
+- `cibucan-ffmpeg`: sound of more than four channels kept a container's clock in its description and counted samples
+  in its times; both are the container's.
 - `cibucan-ffmpeg`: the speed bench counted the processor time of its own watcher of memory against the steps run
   in its process, a third of a core on Windows; it looks seldom there, and its looks' cost is taken off.
 - `cibucan`: a change of an output's description in mid-stream was told to nobody; it now passes through the chain.

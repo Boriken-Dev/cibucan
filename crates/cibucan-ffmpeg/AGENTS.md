@@ -27,20 +27,23 @@ pub struct FfmpegConfig {
     sound_tracks: String = "first" /* | "all" */, max_sessions: Option<u32>,
     hardware: String = "automatic" /* | "off" | a device id */, devices: Vec<DeviceBound>,
     mode: Option<String> /* worker | library | command */, worker: Option<String>, command: bool = false,
+    quiet_ms: Option<u32> /* the kit's QUIET when not said */,
 }
 pub struct DeviceBound { device: String, at_once: Option<u32> }
 pub const SOFTWARE: &str = "software";
 ```
 
 - `abilities()`: on first call asks the build (`-version`, `-hwaccels`, `-encoders`, `-decoders`, or the libraries
-  when there is no program) and proves each candidate device with a second of a test picture per codec; failures go
-  to `Abilities::failed` and are kept. No FFmpeg: no ability, `why` says so; `open` is `not found`.
+  when there is no program). In the modes `worker` and `library` the devices are those `Library::found()` proved, the
+  default one of each `Api`; the command, when allowed, proves the other candidates with a second of a test picture
+  per codec. Failures go to `Abilities::failed` and are kept. No FFmpeg: no ability, `why` says so; `open` is `not found`.
 - Abilities: `video/*` to `video/mp2t`, `video/mp4`, `video/x-matroska`, lossless and converting (every well-known
   limit), and sound alone to `audio/mpeg` and `audio/aac`. `seek` is `by_input`: a `Spec::range` is refused; give
   the input from the time and say where with `StreamSpec::starts_at_ms`.
 - `open`: a converted picture runs on the asked device, else on each proven device for its codec in turn, then the
   processor, through `cibucan_kit::Fallback`; a device at its `at_once` is passed over; a device that fails
-  is not offered again. `Spec::device = "software"` keeps it off devices and off the system codecs.
+  is not offered again, nor one that was quiet for `quiet_ms`. A device the libraries proved converts on them, in
+  the worker in both modes where there is one. `Spec::device = "software"` keeps it off devices and off the system codecs.
 - Device ids: `cuda:N`, `vaapi:<render node>`, `qsv:<render node or adapter>`, `videotoolbox`, `mf`, `mediacodec`.
 
 ## Steps on the libraries (feature `library`)
@@ -156,7 +159,8 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - `Pipeline::reporting(sink)` records per call nanoseconds of each part (`Timing`); `steps::sample::make` makes a
   test input with what the build has: a size, rate, busyness, pictures interlaced, of 10 bits or at uneven times,
   B pictures, sound (its encoder, channels, tracks), subtitles, and seconds of sound before the first picture
-  (`sound_lead`). `steps::sample::probe` reads a container back: each track's medium, codec, count and times;
+  (`sound_lead`), pixels not square, a turn, and a second size (`then`). `steps::sample::probe` reads a container
+  back: each track's medium, codec, count, times, sizes, shape and turn;
   `steps::sample::plain_mp4` writes one again as a plain MP4, its `moov` first or last.
 - An encoder that took units and gave no packet by its end, or fewer than half as many packets as it took
   pictures, fails the run in words (at its end, or when `give_held` or a new description ends it): never `Finished`.
@@ -166,6 +170,20 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - Two designs looked equal for where a chain's description comes from at run time: a slot to describe a run's input
   late, or opening whole chains. The second needs nothing new in the core's kinds and is simpler to bind from a
   second language, so it is the one here.
+
+## Byte sessions on the steps
+
+`library::Conversion` is what a session asks, and the worker's words for it. `steps::conversion::run` makes it: a
+`Split` over the input with a reader thread of its own, the parts between by hand-made routes, a `Join`, and the
+output written on the caller's thread, which waits on a `Bell` the parts ring. What a part does holds for a session:
+
+- An encoded picture is held to `rotation` 0, 4:2:0 of 8 bits (`nv12` for a device's encoder) and the limits, by
+  `filter.picture`; one handed on keeps its turn and shape. Only pictures marked interlaced are deinterlaced.
+- Only a transport stream has its setup in the stream, so only there an encoder opens anew at a new size.
+- `Encoding::device` (`OnDevice`; the words `device=`, `decoder=`, `which=`) names the one encoder tried and where the
+  picture is decoded; the filters work in memory. Black pictures made for sound are the processor's.
+- A track is left out when it shows nothing for `PATIENCE`; one of which nothing decodes fails the session.
+- The join is `prompt`: it holds little, so an output nobody reads stops the input soon.
 
 ## Functions
 

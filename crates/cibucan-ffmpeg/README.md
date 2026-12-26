@@ -16,10 +16,10 @@ this one, behind the same kind.
 
 - **Three ways to run a conversion**: `worker`, FFmpeg's libraries in a program of their own started for each
   conversion, so a decoder that crashes on a damaged stream ends that conversion alone; `library`, a thread of the
-  host (Unix); `command`, one `ffmpeg` process. Not said, it is the worker where its program is found, else the
+  host; `command`, one `ffmpeg` process. Not said, it is the worker where its program is found, else the
   libraries in the host, else nothing. **The `ffmpeg` program runs only when the host asks** (`mode = "command"`, or
-  `command = true` beside another mode); then anything on a device, and anything the libraries do not make here (a
-  sound mixed down or resampled, a constant quality), is the command's. Without it such a conversion is refused.
+  `command = true` beside another mode); then what the libraries do not make here (a device they did not prove, sound
+  resampled, a constant quality) is the command's. Without it such a conversion is refused.
 - **A step of the core**: `FfmpegStep` offers the engine as the core's `cibucan_converter` through the kit's
   `ByteStep`, an edge per ability, with a `program` need when the command is allowed.
 - **Abilities**: a transport stream, fragmented MP4 and Matroska, repackaged losslessly or converted, and sound
@@ -28,17 +28,21 @@ this one, behind the same kind.
   `max_frame_rate`, `max_rate_kbps` (with a buffer of twice the rate; a new rate is a new session), `max_channels`,
   `max_sample_rate` and `quality` (a constant rate factor on the processor's encoders).
 - **Hardware**: NVIDIA (NVDEC and NVENC through CUDA), Intel Quick Sync, VA-API, VideoToolbox, Media Foundation and
-  MediaCodec, by the command. A device is offered only once it has encoded a second of a test picture for each
-  codec; what fails is in `Abilities::failed` with FFmpeg's words. With CUDA, Quick Sync, VA-API and VideoToolbox
-  frames stay on the device from the decoder through the filters to the encoder; Media Foundation and MediaCodec
-  take frames from memory. Pictures encoded as H.264 are made 8-bit 4:2:0 on the device or the processor.
-  A device full (its `at_once`) or failing part of the way gives way to the next, then to the processor, from the
+  MediaCodec. A device is offered only once it has encoded test pictures for each codec; what fails is in
+  `Abilities::failed` with FFmpeg's words. On the libraries a device decodes and encodes, the pictures filtered in
+  memory between, and the conversion runs in the worker wherever there is one, so a driver that blocks for good
+  blocks no host. By the command, with CUDA, Quick Sync, VA-API and VideoToolbox, frames stay on the device from
+  the decoder through the filters to the encoder. Pictures encoded are made 8-bit 4:2:0.
+  A device full (its `at_once`), failing part of the way or silent for `quiet_ms` gives way to the next, then to the processor, from the
   same time (through `cibucan-kit`'s `Fallback`). On the libraries, the system's own encoders and decoders
   (MediaCodec, VideoToolbox, Media Foundation, NVENC and NVDEC, Quick Sync) are tried before FFmpeg's.
 - **The item's clock**: with `keep_clock` and `starts_at_ms`, the output is stamped on the item's clock whatever
   the input's own times are, in any container, and its pictures a decoder can begin at are the first of every two
   seconds of that clock. With `keep_clock` alone the input's own times are kept (transport stream and fragmented
   MP4).
+- **Pictures as they are shown**: an encoded picture is upright, and scaled in the shape it is shown in; one handed
+  on keeps its marks. A size that changes in the stream goes on in a transport stream; an MP4, which said its size
+  once, ends in words.
 - **Tracks**: a picture and a sound track by number, or every sound track in a transport stream; sound mixed down
   to stereo by ITU-R BS.775.
 - **Pace**: a conversion runs as fast as it can and no faster than whoever reads it: an output nobody reads stops
@@ -106,6 +110,7 @@ assert!(abilities.why.unwrap().contains("/nonexistent/ffmpeg"));
 | `preset` | `veryfast` | x264 and x265's speed for size |
 | `audio_kbps` | 160 | the rate sound is encoded at |
 | `sound_tracks` | `first` | `first` or `all`, when a spec does not say |
+| `quiet_ms` | 30000 | how long a conversion on a device may neither take its input nor give anything before the next goes on |
 
 ## Development
 
