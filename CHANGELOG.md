@@ -104,6 +104,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: a stream handed on with its own clock kept lost its first pictures when they are decoded before
+  zero and shown after it (B pictures).
 - `cibucan-kit`: a transport stream's table packet whose adaptation field leaves no payload ended the tracker with a
   panic, and an MP4 box's long length cut in two made it give up on the stream.
 - `cibucan-kit`, `cibucan-ffmpeg`: a line on standard error that is not UTF-8 ended the reading of what a process

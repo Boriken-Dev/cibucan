@@ -171,3 +171,24 @@ fn pictures_encoded_are_cut_on_the_clock() {
         the_same_from_anywhere(&file, (from, STREAM), &segments_of(10_000), false, false);
     });
 }
+
+#[test]
+fn b_pictures_are_in_step_with_their_sound_when_the_conversion_begins_a_segment_earlier() {
+    cibucan::testing::within(600, || {
+        // A picture shown after others that follow it in the file is written before the sound of up to those pictures'
+        // time: that sound belongs to its segment, and the file has it before the place the picture is at.
+        let sample = Sample {
+            b_frames: Some(2),
+            ..film("ac3", 2, Some("mpeg2video"))
+        };
+        let file = sample::cued_matroska(&made(&sample)).expect("written");
+        let places = slice::places(Cursor::new(&file)).expect("places");
+        let listed = segments_at(&places.begins_ms, 10_000);
+        assert!(listed.len() > 3, "{places:?}");
+        let formats = (
+            "video/x-matroska; codecs=\"mp4v.61, ac-3\"",
+            "video/mp2t; codecs=\"mp4v.61, mp4a.40.2\"",
+        );
+        the_same_from_anywhere(&file, formats, &listed, true, true);
+    });
+}

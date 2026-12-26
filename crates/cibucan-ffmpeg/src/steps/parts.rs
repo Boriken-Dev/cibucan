@@ -4349,9 +4349,13 @@ impl Join {
         };
         track.timed = true;
         // An encoder's first sound is before the sound begins: before zero, where a clock that is kept begins
-        // there. A fragment's time has no sign, and it would be written as the end of time.
+        // there. A fragment's time has no sign, and it would be written as the end of time. The first pictures of a
+        // film with B pictures are decoded before zero and shown after it: those are written, decoded at zero.
         if self.writing.keeps_clock && placed < 0 {
-            return Ok(());
+            if packet.pts().is_none_or(|shown| shown < 0) {
+                return Ok(());
+            }
+            packet.set_dts(Some(0));
         }
         // What is written goes forward, whatever the input did.
         if let Some(last) = track.last

@@ -202,7 +202,8 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 
 - With `keep_clock` and `starts_at_ms` the command gets `-output_ts_offset` and no `-copyts`: FFmpeg counts the input
   from its first frame, so any input container comes out on the item's clock. With `keep_clock` alone the input's
-  times are kept (`-copyts`), in a transport stream or fragmented MP4 only (`Refusal::Clock` otherwise).
+  times are kept (`-copyts`), in a transport stream or fragmented MP4 only (`Refusal::Clock` otherwise). A picture
+  decoded before zero and shown at or after it is written as decoded at zero; what is shown before zero is left out.
 - `max_rate_kbps` is the whole output's: the picture gets it less `audio_kbps` (at least 200), with a buffer twice
   that. Changing it means a new session.
 - Sound mixed to stereo or held to fewer channels is done on the libraries as well; a lower sample rate and a
