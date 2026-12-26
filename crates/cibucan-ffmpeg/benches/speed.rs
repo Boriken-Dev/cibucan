@@ -85,6 +85,11 @@ struct Cost {
 
 /// Watches process `pid` until `done`: its processor time and its largest memory, looked at every 20 ms.
 fn watch(pid: u32, done: Arc<AtomicBool>) -> std::thread::JoinHandle<(u64, u64)> {
+    watch_every(pid, done, Duration::from_millis(20))
+}
+
+/// Watches as [`watch`] does, every `every`.
+fn watch_every(pid: u32, done: Arc<AtomicBool>, every: Duration) -> std::thread::JoinHandle<(u64, u64)> {
     std::thread::spawn(move || {
         let pid = Pid::from_u32(pid);
         let mut system = System::new();
@@ -103,9 +108,33 @@ fn watch(pid: u32, done: Arc<AtomicBool>) -> std::thread::JoinHandle<(u64, u64)>
             if finished {
                 return (cpu, peak);
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(every);
         }
     })
+}
+
+/// How often the watcher looks at this process: each look costs this process milliseconds of its own time on
+/// Windows, where the system lists every process to find one.
+const LOOK_HERE: Duration = Duration::from_millis(250);
+
+/// The processor time, in microseconds, one look of the watcher costs this process: measured over 20 looks.
+fn look_costs(pid: u32) -> u64 {
+    let mut system = System::new();
+    let own = |system: &mut System| {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
+        system
+            .process(Pid::from_u32(pid))
+            .map_or(0, |process| process.accumulated_cpu_time())
+    };
+    let before = own(&mut system);
+    for _ in 0..20 {
+        own(&mut system);
+    }
+    own(&mut system).saturating_sub(before) * 1000 / 21
 }
 
 fn open(edges: &[&str], holds: Vec<Limit>) -> Open {
@@ -190,18 +219,23 @@ fn measured_here(work: impl FnOnce()) -> Cost {
                 (process.accumulated_cpu_time(), process.memory())
             })
     };
+    // The watcher runs in this process, so its own time is counted here: it looks seldom, and what its looks
+    // cost, measured first, is taken off.
+    let look = look_costs(pid);
     let (cpu_before, memory_before) = refresh(&mut system);
     let done = Arc::new(AtomicBool::new(false));
-    let watcher = watch(pid, Arc::clone(&done));
+    let watcher = watch_every(pid, Arc::clone(&done), LOOK_HERE);
     let began = Instant::now();
     work();
     let wall = began.elapsed();
     done.store(true, Ordering::SeqCst);
     let (_, peak) = watcher.join().expect("watched");
     let (cpu_after, _) = refresh(&mut system);
+    let looks = wall.as_millis() as u64 / LOOK_HERE.as_millis() as u64 + 3;
+    let watching = Duration::from_micros(look * looks);
     Cost {
         wall,
-        cpu: Duration::from_millis(cpu_after.saturating_sub(cpu_before)),
+        cpu: Duration::from_millis(cpu_after.saturating_sub(cpu_before)).saturating_sub(watching),
         peak_mb: peak.saturating_sub(memory_before) as f64 / 1_048_576.0,
         bytes: 0,
     }
