@@ -21,9 +21,10 @@ share, so that neither writes it twice.
 - **Following an output** (`track`, `mpegts`, `mp4`, `fmp4`): whole packets or fragments out, the tables or opening
   boxes a joiner needs first, the places it can be cut and their times; a fragmented MP4 taken apart by track.
 - **`segment`**: an output cut on the two-second clock of the item, so outputs begun at different times or sizes are
-  cut at the same pictures, and a whole item's segments can be listed before anything is converted.
+  cut at the same pictures, and a whole item's segments can be listed before anything is converted; or cut at the
+  places a file's own pictures can be begun at, when they are handed on.
 - **`slice`**: a Matroska or MP4 file read as a valid stream from a time (an MP4 as a fragmented one), with the time
-  it begins at.
+  it begins at; and every time it can be begun at, read from the file's index alone.
 
 ## Installation
 
@@ -53,8 +54,8 @@ assert!(cutter.push(&[]).is_empty());
 | `ProcessSession`, `PipedSession`, `ReaderSession`, `beside` | sessions over a process, a thread, a reader; a program installed beside this one |
 | `Fallback` | a session that goes on on the next candidate |
 | `Tracker`, `Tracked`, `Cut` | an output followed by its format |
-| `segment::{Cutter, Segment, segments_of, stretch, GRID_MS}` | the two-second clock |
-| `slice::{open, matroska, Slice, SliceError}` | a file from a time on |
+| `segment::{Cutter, Segment, segments_of, segments_at, stretch, GRID_MS}` | the two-second clock |
+| `slice::{open, places, matroska, Places, Slice, SliceError}` | a file from a time on, and the times it can be begun at |
 | `mpegts`, `mp4`, `fmp4` | the formats themselves |
 
 The shipped `AGENTS.md` beside this file is the full reference.

@@ -55,16 +55,29 @@ wakes the caller's signal when it passes.
   `due(began, here)`, `on_the_clock(t)`, `segments_of(duration_ms) -> Vec<(time, length)>`.
   `Cutter::for_format(format)`, `push(bytes) -> Vec<Segment>`, `finish() -> Option<Segment>`, `preamble()`;
   `Segment { number, time_ms, duration_ms, whole, bytes }`.
+  `segments_at(begins_ms, duration_ms) -> Vec<(time, length)>`: for pictures handed on, cut at the first place at or
+  after two seconds since the last; `Cutter::cutting_at(times)` cuts at exactly those (within `NEAR_MS = 10`),
+  numbered by their place among them. The first segment begins at 0 with whatever comes before the first place.
+- A conversion begun at any segment gives the segments one begun at 0 gives. Pictures encoded: `keep_clock` and
+  `starts_at_ms: slice.begins_at_ms()`, cut on the grid; the first segment is dropped when not `whole`. Pictures
+  handed on: `keep_clock` alone, `cutting_at`. Where pictures are shown in another order than they are decoded in, the
+  sound of a segment's first moments lies before its place in the file: begin a segment earlier and drop that one.
 
 ## Slice
 
 `slice::open(file: impl Read + Seek, at_ms) -> Result<Slice<R>, SliceError>`; `Slice::begins_at_ms()` and `Read`.
 `slice::moov_last(&mut file) -> Result<bool, SliceError>`: an MP4 whose `moov` comes after its `mdat`, which a
 reader of a stream cannot place until its end, so it is read through `open` at 0.
+`slice::places(file: impl Read + Seek) -> Result<Places, SliceError>`: `Places { duration_ms: Option<u64>, begins_ms:
+Vec<u64> }`, each a time `open` begins at exactly when given it. Matroska: the picture track's cues (none:
+`begins_ms` empty; the file is never searched). MP4: `stss` through `stts`, `ctts` and the edit list; fragmented: the
+`moof`s. Sound alone: empty, since it begins anywhere.
 
 - Matroska (`slice::matroska`): the EBML header, the Segment with an unknown size, Info and Tracks, then everything
   from the cluster at or before `at_ms` (by the cues, preferring the picture track's; without cues by a search on the
-  clusters' times, preferring one that begins with a keyframe) to the end. Timestamps are the file's own.
+  clusters' times, preferring one that begins with a keyframe) to the end. Timestamps are the file's own. A cue that
+  names a picture inside a cluster is begun at that picture: the cluster is written again from it, the other tracks
+  from its time on.
 - MP4 (`slice::mp4`, and `open` when the file begins with an MP4's box): a fragmented MP4 from the last sync
   picture shown at or before `at_ms` (sound alone: its last sample). `ftyp`, then a `moov` with each track as it is
   (`stsd` entries, `tkhd`, `mdhd`, the other boxes of `minf`), its tables empty, no `edts`, and `mvex`; then `moof`

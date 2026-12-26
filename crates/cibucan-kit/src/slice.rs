@@ -14,6 +14,9 @@
 //! The samples keep their times on the item's clock, edit lists counted in. A file already fragmented is copied from
 //! the fragment at or before the time.
 //!
+//! [`places`] says beforehand every time a stream of the file can begin at exactly with its picture, from its cues or its
+//! tables, without reading the film.
+//!
 //! `matroska-demuxer` reads the tracks, the scale of the clock and the duration; where the elements lie in the file,
 //! which it does not say, is read here by walking them.
 
@@ -57,6 +60,8 @@ const LOOK_BYTES: u64 = 8 * 1024 * 1024;
 const GUESSES: u32 = 48;
 /// How many clusters are walked forward from the last guess.
 const WALKED: u32 = 4096;
+/// How many elements of a cluster are looked at for the picture its cue names.
+const CLUSTER_ELEMENTS: usize = 65_536;
 
 /// Why a file is not sliced.
 #[derive(Debug)]
@@ -170,119 +175,203 @@ pub fn mp4<R: Read + Seek>(file: R, at_ms: u64) -> Result<Slice<R>, SliceError> 
     Ok(Slice { begins_at_ms, body })
 }
 
-/// Opens a Matroska `file` as a stream from the cluster at or before `at_ms`.
+/// Every time a stream of a file can begin at exactly, and how long the file is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Places {
+    /// How long it lasts in milliseconds, when it says.
+    pub duration_ms: Option<u64>,
+    /// The times of its picture a decoder can begin at, in milliseconds on the item's clock, in order, each once:
+    /// given one, [`open`] begins there exactly. Empty for a file without a picture, whose sound can begin anywhere,
+    /// and for one that does not say where they are (a Matroska file without cues).
+    pub begins_ms: Vec<u64>,
+}
+
+/// Where `file` can be begun exactly: a Matroska file by its cues, an MP4 by its tables or its fragments' heads. The
+/// film itself is not read.
+///
+/// # Errors
+///
+/// [`SliceError`], as [`open`].
+pub fn places<R: Read + Seek>(mut file: R) -> Result<Places, SliceError> {
+    let mut head = [0u8; 12];
+    file.seek(SeekFrom::Start(0))?;
+    let got = read_up_to(&mut file, &mut head)?;
+    let mut found = if mp4::looks_like(&head[..got]) {
+        mp4::places(&mut file)?
+    } else {
+        let head = Head::of(&mut file)?;
+        let picture = head.picture;
+        Places {
+            duration_ms: head.duration.map(|units| head.millis(units)),
+            begins_ms: head
+                .cues
+                .iter()
+                .filter(|point| Some(point.track) == picture)
+                .map(|point| head.millis(point.time))
+                .collect(),
+        }
+    };
+    found.begins_ms.sort_unstable();
+    found.begins_ms.dedup();
+    Ok(found)
+}
+
+/// What a Matroska file says before its clusters, and its cues.
+struct Head {
+    /// The bytes a stream from any cluster begins with.
+    prologue: Vec<u8>,
+    /// Nanoseconds in a unit of its clock.
+    scale: u64,
+    /// How long it is, in units of its clock.
+    duration: Option<u64>,
+    /// The number of its first picture track.
+    picture: Option<u64>,
+    length: u64,
+    /// Where the segment's data begins and ends.
+    data: u64,
+    end: u64,
+    first_cluster: u64,
+    /// In the order of their times.
+    cues: Vec<CuePoint>,
+}
+
+impl Head {
+    fn of<R: Read + Seek>(file: &mut R) -> Result<Head, SliceError> {
+        file.seek(SeekFrom::Start(0))?;
+        let (scale, duration, picture) = {
+            let read = MatroskaFile::open(&mut *file)
+                .map_err(|why| SliceError::NotMatroska(alloc::format!("{why}")))?;
+            let picture = read
+                .tracks()
+                .iter()
+                .find(|track| track.track_type() == TrackType::Video)
+                .map(|track| track.track_number().get());
+            (
+                read.info().timestamp_scale().get(),
+                read.info().duration(),
+                picture,
+            )
+        };
+        let length = file.seek(SeekFrom::End(0))?;
+        let mut walk = Walk { file, length };
+
+        let mut prologue = Vec::new();
+        let ebml = walk.element(0)?;
+        if ebml.id != EBML {
+            return Err(SliceError::NotMatroska(
+                "it does not begin with an EBML header".into(),
+            ));
+        }
+        prologue.extend(walk.bytes(0, ebml.end())?);
+        let segment = walk.element(ebml.end())?;
+        if segment.id != SEGMENT {
+            return Err(SliceError::NotMatroska(
+                "no segment follows its header".into(),
+            ));
+        }
+        let data = segment.data;
+        let end = if segment.size == UNKNOWN_SIZE {
+            length
+        } else {
+            data.saturating_add(segment.size).min(length)
+        };
+        prologue.extend(id_bytes(SEGMENT));
+        prologue.extend(UNKNOWN_SIZE_BYTES);
+
+        let mut cues_at = None;
+        let mut cues = None;
+        let mut first_cluster = None;
+        let mut at = data;
+        while at < end {
+            let element = walk.element(at)?;
+            match element.id {
+                INFO | TRACKS => prologue.extend(walk.bytes(at, element.end())?),
+                SEEK_HEAD => {
+                    cues_at = cues_at.or(walk
+                        .cues_position(&element)?
+                        .map(|relative| data.saturating_add(relative)))
+                }
+                CUES => cues = Some(walk.cues(&element)?),
+                CLUSTER => {
+                    first_cluster = Some(at);
+                    break;
+                }
+                _ => {}
+            }
+            if element.size == UNKNOWN_SIZE {
+                return Err(SliceError::NotMatroska(
+                    "an element before the clusters has no size".into(),
+                ));
+            }
+            at = element.end();
+        }
+        let first_cluster = first_cluster.ok_or(SliceError::NoCluster)?;
+        if cues.is_none()
+            && let Some(position) = cues_at
+            && position < end
+        {
+            let element = walk.element(position)?;
+            if element.id == CUES {
+                cues = Some(walk.cues(&element)?);
+            }
+        }
+        Ok(Head {
+            prologue,
+            scale,
+            duration: duration.map(|units| units as u64),
+            picture,
+            length,
+            data,
+            end,
+            first_cluster,
+            cues: cues.unwrap_or_default(),
+        })
+    }
+
+    /// `units` of the file's clock in milliseconds.
+    fn millis(&self, units: u64) -> u64 {
+        u64::try_from(u128::from(units) * u128::from(self.scale) / 1_000_000).unwrap_or(u64::MAX)
+    }
+
+    /// The cue to begin at for `at_ms`: the last at or before it, of the picture's where it has any.
+    fn cue_at(&self, at_ms: u64) -> Option<CuePoint> {
+        let of_picture = |point: &&CuePoint| self.picture.is_none_or(|track| point.track == track);
+        let any = !self.cues.iter().any(|point| of_picture(&point));
+        let mut usable = self.cues.iter().filter(|point| any || of_picture(point));
+        let first = usable.clone().next();
+        usable
+            .rfind(|point| self.millis(point.time) <= at_ms)
+            .or(first)
+            .copied()
+    }
+}
+
+/// Opens a Matroska `file` as a stream from the picture the cue at or before `at_ms` names, or without cues from the
+/// cluster at or before it. Where other blocks come before that picture in its cluster, the stream begins with the
+/// picture all the same: what came before it is left out but for what the other tracks have from its time on.
 ///
 /// # Errors
 ///
 /// [`SliceError`].
 pub fn matroska<R: Read + Seek>(mut file: R, at_ms: u64) -> Result<Slice<R>, SliceError> {
-    file.seek(SeekFrom::Start(0))?;
-    let (scale, duration, picture) = {
-        let read = MatroskaFile::open(&mut file)
-            .map_err(|why| SliceError::NotMatroska(alloc::format!("{why}")))?;
-        let picture = read
-            .tracks()
-            .iter()
-            .find(|track| track.track_type() == TrackType::Video)
-            .map(|track| track.track_number().get());
-        (
-            read.info().timestamp_scale().get(),
-            read.info().duration(),
-            picture,
-        )
-    };
-    let length = file.seek(SeekFrom::End(0))?;
+    let mut head = Head::of(&mut file)?;
+    let cue = head.cue_at(at_ms);
     let mut walk = Walk {
         file: &mut file,
-        length,
+        length: head.length,
     };
-
-    let mut prologue = Vec::new();
-    let ebml = walk.element(0)?;
-    if ebml.id != EBML {
-        return Err(SliceError::NotMatroska(
-            "it does not begin with an EBML header".into(),
-        ));
-    }
-    prologue.extend(walk.bytes(0, ebml.end())?);
-    let segment = walk.element(ebml.end())?;
-    if segment.id != SEGMENT {
-        return Err(SliceError::NotMatroska(
-            "no segment follows its header".into(),
-        ));
-    }
-    let data = segment.data;
-    let segment_end = if segment.size == UNKNOWN_SIZE {
-        length
-    } else {
-        (data + segment.size).min(length)
-    };
-    prologue.extend(id_bytes(SEGMENT));
-    prologue.extend(UNKNOWN_SIZE_BYTES);
-
-    let mut cues_at = None;
-    let mut cues = None;
-    let mut first_cluster = None;
-    let mut at = data;
-    while at < segment_end {
-        let element = walk.element(at)?;
-        match element.id {
-            INFO | TRACKS => prologue.extend(walk.bytes(at, element.end())?),
-            SEEK_HEAD => {
-                cues_at = cues_at.or(walk
-                    .cues_position(&element)?
-                    .map(|relative| data + relative))
-            }
-            CUES => cues = Some(walk.cues(&element)?),
-            CLUSTER => {
-                first_cluster = Some(at);
-                break;
-            }
-            _ => {}
-        }
-        if element.size == UNKNOWN_SIZE {
-            return Err(SliceError::NotMatroska(
-                "an element before the clusters has no size".into(),
-            ));
-        }
-        at = element.end();
-    }
-    let first_cluster = first_cluster.ok_or(SliceError::NoCluster)?;
-    if cues.is_none()
-        && let Some(position) = cues_at
-        && position < segment_end
-    {
-        let element = walk.element(position)?;
-        if element.id == CUES {
-            cues = Some(walk.cues(&element)?);
-        }
-    }
-
-    let target = at_ms.saturating_mul(1_000_000) / scale;
-    let chosen = match cues.filter(|points| !points.is_empty()) {
-        Some(points) => {
-            let of_picture: Vec<&CuePoint> = points
-                .iter()
-                .filter(|point| picture.is_none_or(|track| point.track == track))
-                .collect();
-            let usable = if of_picture.is_empty() {
-                points.iter().collect()
-            } else {
-                of_picture
-            };
-            let point = usable
-                .iter()
-                .rev()
-                .find(|point| point.time <= target)
-                .or(usable.first());
-            match point {
-                Some(point) => data + point.cluster,
-                None => first_cluster,
-            }
-        }
+    let chosen = match cue {
+        Some(point) => head.data.saturating_add(point.cluster),
         None => {
-            let duration = duration.map(|units| units as u64);
-            walk.search(first_cluster, segment_end, target, duration, picture)?
+            let target = u128::from(at_ms) * 1_000_000 / u128::from(head.scale);
+            let target = u64::try_from(target).unwrap_or(u64::MAX);
+            walk.search(
+                head.first_cluster,
+                head.end,
+                target,
+                head.duration,
+                head.picture,
+            )?
         }
     };
     let cluster = walk.element(chosen)?;
@@ -292,15 +381,49 @@ pub fn matroska<R: Read + Seek>(mut file: R, at_ms: u64) -> Result<Slice<R>, Sli
         ));
     }
     let time = walk.cluster_time(&cluster)?.ok_or(SliceError::NoCluster)?;
-    let begins_at_ms = (u128::from(time) * u128::from(scale) / 1_000_000) as u64;
-    file.seek(SeekFrom::Start(chosen))?;
+    let named = match (cue, head.picture) {
+        (Some(point), Some(track)) if point.track == track => {
+            walk.named(&cluster, time, track, point.time)?
+        }
+        _ => None,
+    };
+    let (time, from) = match named {
+        // The picture is where the cue says: the stream begins with it.
+        Some(named) => {
+            let from = match named.first {
+                true => chosen,
+                false => {
+                    let after = named.block.end();
+                    head.prologue
+                        .extend(walk.cluster_from(&cluster, time, &named)?);
+                    after
+                }
+            };
+            (named.time, from)
+        }
+        None => (time, chosen),
+    };
+    let begins_at_ms = head.millis(time);
+    file.seek(SeekFrom::Start(from))?;
     Ok(Slice {
         begins_at_ms,
         body: Body::Copy {
-            prologue: Cursor::new(prologue),
-            rest: file.take(segment_end - chosen),
+            prologue: Cursor::new(head.prologue),
+            rest: file.take(head.end.saturating_sub(from)),
         },
     })
+}
+
+/// The picture a cue names, in its cluster.
+struct Named {
+    /// Its block, or the group its block is in.
+    block: Element,
+    /// Its time, in units of the file's clock.
+    time: u64,
+    /// Whether it is the cluster's first block.
+    first: bool,
+    /// The other tracks' blocks before it in the cluster, of its time or later.
+    beside: Vec<Element>,
 }
 
 /// A segment of unknown size's size field.
@@ -462,7 +585,19 @@ impl<R: Read + Seek> Walk<'_, R> {
         Ok(None)
     }
 
+    /// The cues, read from the file once: there are thousands, of a few bytes each.
     fn cues(&mut self, cues: &Element) -> Result<Vec<CuePoint>, SliceError> {
+        let bytes = self.bytes(cues.start, cues.end())?;
+        let length = bytes.len() as u64;
+        let mut kept = Walk {
+            file: &mut Cursor::new(bytes),
+            length,
+        };
+        let cues = kept.element(0)?;
+        kept.cue_points(&cues)
+    }
+
+    fn cue_points(&mut self, cues: &Element) -> Result<Vec<CuePoint>, SliceError> {
         let mut points = Vec::new();
         for point in self.children(cues)? {
             if point.id != CUE_POINT {
@@ -515,6 +650,108 @@ impl<R: Read + Seek> Walk<'_, R> {
         Ok(None)
     }
 
+    /// The block of `element` (a simple block, or a group's): its track, its time after its cluster's, and whether a
+    /// decoder can begin at it. `None` for a group without one.
+    fn block(&mut self, element: &Element) -> Result<Option<(u64, i16, bool)>, SliceError> {
+        let (at, whole) = match element.id {
+            SIMPLE_BLOCK => (element.data, None),
+            _ => {
+                let fields = self.children(element)?;
+                let Some(block) = fields.iter().find(|field| field.id == BLOCK) else {
+                    return Ok(None);
+                };
+                let whole = !fields.iter().any(|field| field.id == REFERENCE_BLOCK);
+                (block.data, Some(whole))
+            }
+        };
+        self.file.seek(SeekFrom::Start(at))?;
+        let (track, _) = self.vint(false)?;
+        let mut rest = [0u8; 3];
+        self.file.read_exact(&mut rest)?;
+        let after = i16::from_be_bytes([rest[0], rest[1]]);
+        Ok(Some((track, after, whole.unwrap_or(rest[2] & 0x80 != 0))))
+    }
+
+    /// The picture of `track` at `time` a decoder can begin at, in `cluster`, whose own time is `cluster_time`; `None`
+    /// when the cluster has none there.
+    fn named(
+        &mut self,
+        cluster: &Element,
+        cluster_time: u64,
+        track: u64,
+        time: u64,
+    ) -> Result<Option<Named>, SliceError> {
+        let end = match cluster.size {
+            UNKNOWN_SIZE => self.length,
+            _ => cluster.end().min(self.length),
+        };
+        let mut beside = Vec::new();
+        let mut first = true;
+        let mut at = cluster.data;
+        for _ in 0..CLUSTER_ELEMENTS {
+            if at >= end {
+                break;
+            }
+            let element = self.element(at)?;
+            // A cluster of unknown size ends where something that is none of its own comes.
+            if element.size == UNKNOWN_SIZE || matches!(element.id, CLUSTER | CUES) {
+                break;
+            }
+            at = element.end();
+            if !matches!(element.id, SIMPLE_BLOCK | BLOCK_GROUP) {
+                continue;
+            }
+            let Some((of, after, key)) = self.block(&element)? else {
+                continue;
+            };
+            let here = cluster_time.saturating_add_signed(i64::from(after));
+            if of == track && here == time && key {
+                return Ok(Some(Named {
+                    block: element,
+                    time,
+                    first,
+                    beside,
+                }));
+            }
+            first = false;
+            if of != track && here >= time {
+                beside.push(element);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The beginning of a cluster of time `cluster_time` that begins with `named` and what is beside it: the rest of
+    /// `cluster` follows it.
+    fn cluster_from(
+        &mut self,
+        cluster: &Element,
+        cluster_time: u64,
+        named: &Named,
+    ) -> Result<Vec<u8>, SliceError> {
+        let mut body = id_bytes(TIMESTAMP);
+        body.push(0x88);
+        body.extend(cluster_time.to_be_bytes());
+        for block in core::iter::once(&named.block).chain(&named.beside) {
+            body.extend(self.bytes(block.start, block.end())?);
+            if body.len() as u64 > KEPT_BYTES {
+                return Err(SliceError::NotMatroska(
+                    "more before a picture than is kept".into(),
+                ));
+            }
+        }
+        let mut bytes = id_bytes(CLUSTER);
+        match cluster.size {
+            UNKNOWN_SIZE => bytes.extend(UNKNOWN_SIZE_BYTES),
+            _ => {
+                let size = body.len() as u64 + cluster.end().saturating_sub(named.block.end());
+                bytes.extend((size | 1 << 56).to_be_bytes());
+            }
+        }
+        bytes.extend(body);
+        Ok(bytes)
+    }
+
     /// Whether the first block of `track` in a cluster is one a decoder can begin at; `None` when it cannot be told
     /// within the cluster's first elements.
     fn begins_with_key(
@@ -529,26 +766,12 @@ impl<R: Read + Seek> Walk<'_, R> {
             }
             let child = self.element(at)?;
             match child.id {
-                SIMPLE_BLOCK => {
-                    self.file.seek(SeekFrom::Start(child.data))?;
-                    let (number, length) = self.vint(false)?;
-                    if number == track {
-                        self.file.seek(SeekFrom::Start(child.data + length + 2))?;
-                        let mut flags = [0u8; 1];
-                        self.file.read_exact(&mut flags)?;
-                        return Ok(Some(flags[0] & 0x80 != 0));
-                    }
-                }
-                BLOCK_GROUP => {
-                    let fields = self.children(&child)?;
-                    if let Some(block) = fields.iter().find(|field| field.id == BLOCK) {
-                        self.file.seek(SeekFrom::Start(block.data))?;
-                        let (number, _) = self.vint(false)?;
-                        if number == track {
-                            return Ok(Some(
-                                !fields.iter().any(|field| field.id == REFERENCE_BLOCK),
-                            ));
-                        }
+                SIMPLE_BLOCK | BLOCK_GROUP => {
+                    if let Some((_, _, key)) = self
+                        .block(&child)?
+                        .filter(|(number, _, _)| *number == track)
+                    {
+                        return Ok(Some(key));
                     }
                 }
                 CLUSTER => return Ok(None),

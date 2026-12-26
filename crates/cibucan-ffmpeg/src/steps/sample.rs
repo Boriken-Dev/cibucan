@@ -656,6 +656,21 @@ pub fn probe(bytes: &[u8]) -> Result<Vec<Probed>, String> {
 ///
 /// A container the libraries cannot read or write as MP4, in words.
 pub fn plain_mp4(bytes: &[u8], moov_first: bool) -> Result<Vec<u8>, String> {
+    written_again(bytes, "mp4", moov_first)
+}
+
+/// `bytes`, a container of any kind, written again as a Matroska file with cues, which a stream made by [`make`] cannot
+/// have: they are written once its end is known.
+///
+/// # Errors
+///
+/// A container the libraries cannot read or write as Matroska, in words.
+pub fn cued_matroska(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    written_again(bytes, "matroska", false)
+}
+
+/// `bytes` written again as `container`, through files, since its writer goes back in what it wrote.
+fn written_again(bytes: &[u8], container: &str, moov_first: bool) -> Result<Vec<u8>, String> {
     use core::sync::atomic::{AtomicU32, Ordering};
     static MADE: AtomicU32 = AtomicU32::new(0);
     let name = format!(
@@ -664,9 +679,9 @@ pub fn plain_mp4(bytes: &[u8], moov_first: bool) -> Result<Vec<u8>, String> {
         MADE.fetch_add(1, Ordering::Relaxed)
     );
     let from = std::env::temp_dir().join(format!("{name}.in"));
-    let to = std::env::temp_dir().join(format!("{name}.mp4"));
+    let to = std::env::temp_dir().join(format!("{name}.out"));
     std::fs::write(&from, bytes).map_err(|why| why.to_string())?;
-    let written = write_plain(&from, &to, moov_first)
+    let written = write_plain(&from, &to, container, moov_first)
         .and_then(|()| std::fs::read(&to).map_err(|why| why.to_string()));
     let _ = std::fs::remove_file(&from);
     let _ = std::fs::remove_file(&to);
@@ -676,11 +691,12 @@ pub fn plain_mp4(bytes: &[u8], moov_first: bool) -> Result<Vec<u8>, String> {
 fn write_plain(
     from: &std::path::Path,
     to: &std::path::Path,
+    container: &str,
     moov_first: bool,
 ) -> Result<(), String> {
     let said = |why: ffmpeg::Error| why.to_string();
     let mut input = format::input(&from).map_err(said)?;
-    let mut output = format::output_as(&to, "mp4").map_err(said)?;
+    let mut output = format::output_as(&to, container).map_err(said)?;
     let mut map = Vec::new();
     for stream in input.streams() {
         let kind = stream.parameters().medium();

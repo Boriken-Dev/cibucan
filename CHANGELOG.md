@@ -83,6 +83,10 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: `steps::sample::plain_mp4` writes a stream again as a plain MP4, its `moov` first or last.
 - `cibucan-ffmpeg`: byte sessions on a device run on the libraries, in the worker, on each device they proved; the
   `ffmpeg` program is needed for none of them. `FfmpegConfig::quiet_ms` says how long one may be silent.
+- `cibucan-kit`: `slice::places`, every time a Matroska or MP4 file can be begun at exactly, from its index alone;
+  `segment::segments_at` lists the segments of an item whose pictures are handed on, and `Cutter::cutting_at` cuts
+  there. `slice::open` begins a Matroska file at the picture a cue names, inside a cluster too.
+- `cibucan-ffmpeg`: `steps::sample::cued_matroska` writes a stream again as a Matroska file with cues.
 
 ### Changed
 

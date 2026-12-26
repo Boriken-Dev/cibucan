@@ -747,61 +747,140 @@ pub(super) fn moov_after_media<R: Read + Seek>(file: &mut R) -> Result<bool, Sli
     })
 }
 
+/// What the boxes at the top of an MP4 say of it: its `moov`, read whole.
+struct Movie {
+    length: u64,
+    tops: Vec<Top>,
+    moov: Vec<u8>,
+    mvhd: Inner,
+    scale: u32,
+    traks: Vec<Inner>,
+    /// Where `mvex` is: the file is in fragments.
+    extends: Option<Inner>,
+}
+
+impl Movie {
+    fn of<R: Read + Seek>(file: &mut R) -> Result<Movie, SliceError> {
+        let length = file.seek(SeekFrom::End(0))?;
+        let tops = walk(file, length)?;
+        let top = tops
+            .iter()
+            .find(|top| &top.kind == b"moov")
+            .ok_or_else(|| bad("it has no `moov`"))?;
+        let moov = read_box(file, top)?;
+        let body = (top.body - top.start) as usize..moov.len();
+        let mvhd =
+            child(&moov, body.clone(), b"mvhd").ok_or_else(|| bad("it has no movie header"))?;
+        let scale = movie_timescale(&moov, &mvhd.body).unwrap_or(1000);
+        let traks = children(&moov, body.clone())
+            .into_iter()
+            .filter(|inner| &inner.kind == b"trak")
+            .collect();
+        let extends = child(&moov, body, b"mvex");
+        Ok(Movie {
+            length,
+            tops,
+            moov,
+            mvhd,
+            scale,
+            traks,
+            extends,
+        })
+    }
+
+    /// The tracks a slice carries, by their tables.
+    fn tracks(&self) -> Result<Vec<Track>, SliceError> {
+        let mut tracks = Vec::new();
+        for trak in &self.traks {
+            if let Some(track) = track_of(&self.moov, trak, self.scale)?
+                && track.samples > 0
+                && CARRIED.contains(&&track.handler)
+            {
+                tracks.push(track);
+            }
+        }
+        if tracks.is_empty() {
+            return Err(bad("it has no track with samples"));
+        }
+        Ok(tracks)
+    }
+
+    /// How long it says it is, in milliseconds: the movie's header, or for fragments what `mehd` adds to it.
+    fn duration_ms(&self) -> Option<u64> {
+        let said = |body: &Range<usize>, short: usize, long: usize| match version(&self.moov, body)
+        {
+            1 => be64(&self.moov, body.start + long),
+            _ => be32(&self.moov, body.start + short)
+                .filter(|ticks| *ticks != u32::MAX)
+                .map(u64::from),
+        };
+        let whole = self
+            .extends
+            .as_ref()
+            .and_then(|extends| child(&self.moov, extends.body.clone(), b"mehd"))
+            .and_then(|mehd| said(&mehd.body, 4, 4));
+        let ticks = whole
+            .or_else(|| said(&self.mvhd.body, 16, 24))
+            .filter(|ticks| *ticks > 0 && *ticks != u64::MAX)?;
+        u64::try_from(u128::from(ticks) * 1000 / u128::from(self.scale.max(1))).ok()
+    }
+}
+
+/// Where the picture of a plain or fragmented MP4 can be begun, in milliseconds, and how long the file says it is.
+pub(super) fn places<R: Read + Seek>(file: &mut R) -> Result<super::Places, SliceError> {
+    let movie = Movie::of(file)?;
+    let duration_ms = movie.duration_ms();
+    let mut begins_ms = Vec::new();
+    if movie.extends.is_some() {
+        let leader = Leader::of(&movie)?;
+        if leader.picture {
+            for top in movie.tops.iter().filter(|top| &top.kind == b"moof") {
+                if let Some((shown, true)) = leader.begins(&read_box(file, top)?) {
+                    begins_ms.push(millis(shown, leader.scale));
+                }
+            }
+        }
+    } else if let Some(track) = movie.tracks()?.iter().find(|track| track.picture) {
+        let mut walk = Walk::default();
+        while let Some(sample) = walk.next(track, &movie.moov, movie.length)? {
+            if sample.sync {
+                begins_ms.push(millis(shown_at(track, &sample), track.timescale));
+            }
+        }
+    }
+    Ok(super::Places {
+        duration_ms,
+        begins_ms,
+    })
+}
+
 /// Opens a plain or fragmented MP4 `file` as a fragmented one from `at_ms`.
 pub(super) fn open<R: Read + Seek>(
     mut file: R,
     at_ms: u64,
 ) -> Result<(u64, super::Body<R>), SliceError> {
-    let length = file.seek(SeekFrom::End(0))?;
-    let tops = walk(&mut file, length)?;
-    let ftyp = tops.iter().find(|top| &top.kind == b"ftyp");
-    let moov = tops
-        .iter()
-        .find(|top| &top.kind == b"moov")
-        .ok_or_else(|| bad("it has no `moov`"))?;
-    let mut prologue = match ftyp {
+    let movie = Movie::of(&mut file)?;
+    let mut prologue = match movie.tops.iter().find(|top| &top.kind == b"ftyp") {
         Some(ftyp) => read_box(&mut file, ftyp)?,
         None => Vec::new(),
     };
-    let moov_bytes = read_box(&mut file, moov)?;
-    let moov_body = (moov.body - moov.start) as usize..moov_bytes.len();
-    let mvhd = child(&moov_bytes, moov_body.clone(), b"mvhd")
-        .ok_or_else(|| bad("it has no movie header"))?;
-    let movie_scale = movie_timescale(&moov_bytes, &mvhd.body).unwrap_or(1000);
-    let traks: Vec<Inner> = children(&moov_bytes, moov_body.clone())
-        .into_iter()
-        .filter(|inner| &inner.kind == b"trak")
-        .collect();
-    if child(&moov_bytes, moov_body.clone(), b"mvex").is_some() {
-        return fragmented(
-            file,
-            &tops,
-            &moov_bytes,
-            &traks,
-            movie_scale,
-            prologue,
-            at_ms,
-        );
+    if movie.extends.is_some() {
+        return fragmented(file, &movie, prologue, at_ms);
     }
-    let mut tracks = Vec::new();
-    for trak in &traks {
-        if let Some(track) = track_of(&moov_bytes, trak, movie_scale)?
-            && track.samples > 0
-            && CARRIED.contains(&&track.handler)
-        {
-            tracks.push(track);
-        }
-    }
-    if tracks.is_empty() {
-        return Err(bad("it has no track with samples"));
-    }
+    let tracks = movie.tracks()?;
+    let Movie {
+        length,
+        moov: moov_bytes,
+        mvhd,
+        ..
+    } = movie;
     // The picture leads: its last sample a decoder can begin at, shown at or before the time.
     let leader = tracks.iter().position(|track| track.picture).unwrap_or(0);
     let mut walks = alloc::vec![Walk::default(); tracks.len()];
     let begin = {
         let track = &tracks[leader];
-        let target = i64::try_from(u128::from(at_ms) * u128::from(track.timescale) / 1000)
-            .unwrap_or(i64::MAX);
+        // Compared in milliseconds: a time said in them is of the sample it was read from, whatever its timescale.
+        let by_then = |sample: &Sample| millis(shown_at(track, sample), track.timescale) <= at_ms;
         let mut walk = Walk::default();
         let mut chosen: Option<(Walk, Sample)> = None;
         loop {
@@ -809,10 +888,10 @@ pub(super) fn open<R: Read + Seek>(
             let Some(sample) = walk.next(track, &moov_bytes, length)? else {
                 break;
             };
-            if sample.sync && (chosen.is_none() || shown_at(track, &sample) <= target) {
+            if sample.sync && (chosen.is_none() || by_then(&sample)) {
                 chosen = Some((before, sample));
             }
-            if shown_at(track, &sample) > target && chosen.is_some() && sample.sync {
+            if sample.sync && !by_then(&sample) {
                 break;
             }
         }
@@ -825,8 +904,12 @@ pub(super) fn open<R: Read + Seek>(
     let mut begins_at_ms = millis(begins, tracks[leader].timescale);
     // The other tracks from their sample shown when the picture begins; when it begins after the time, from the
     // time, and the slice begins with the earliest of them.
-    let asked = i128::from(at_ms) * i128::from(tracks[leader].timescale) / 1000;
-    let from = i128::from(begins).min(asked);
+    let late = begins_at_ms > at_ms;
+    let from = if late {
+        i128::from(at_ms) * i128::from(tracks[leader].timescale) / 1000
+    } else {
+        i128::from(begins)
+    };
     // Where each text track's first sample is written, in its timescale: the slice's beginning.
     let mut text_from: Vec<Option<i64>> = alloc::vec![None; tracks.len()];
     for (at, track) in tracks.iter().enumerate() {
@@ -850,14 +933,12 @@ pub(super) fn open<R: Read + Seek>(
         let text = TEXT.contains(&&track.handler);
         if text {
             text_from[at] = Some(i64::try_from(target.max(0)).unwrap_or(i64::MAX));
-        } else if i128::from(begins) > asked
-            && let Some(shown) = chosen.1
-        {
+        } else if late && let Some(shown) = chosen.1 {
             begins_at_ms = begins_at_ms.min(millis(shown, track.timescale));
         }
         walks[at] = chosen.0;
     }
-    prologue.extend(movie(&moov_bytes, &mvhd.whole, &tracks));
+    prologue.extend(movie_box(&moov_bytes, &mvhd.whole, &tracks));
     let mut fragments = Fragments {
         file,
         length,
@@ -902,7 +983,7 @@ fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
 }
 
 /// The `moov` of the fragmented stream: each track as it is with tables of nothing, and `mvex`.
-fn movie(moov: &[u8], mvhd: &Range<usize>, tracks: &[Track]) -> Vec<u8> {
+fn movie_box(moov: &[u8], mvhd: &Range<usize>, tracks: &[Track]) -> Vec<u8> {
     let mut body = moov[mvhd.clone()].to_vec();
     let mut extends = Vec::new();
     for track in tracks {
@@ -1118,101 +1199,122 @@ impl<R: Read + Seek> Read for Fragments<R> {
     }
 }
 
+/// The track a file in fragments is begun by: its picture, else its first.
+#[derive(Debug, Clone, Copy)]
+struct Leader {
+    id: u32,
+    scale: u32,
+    picture: bool,
+    /// What its edit list moves it by: later by `delay`, earlier by `shift`.
+    delay: u64,
+    shift: i64,
+}
+
+impl Leader {
+    fn of(movie: &Movie) -> Result<Leader, SliceError> {
+        let moov = movie.moov.as_slice();
+        let mut tracks: Vec<Leader> = Vec::new();
+        for trak in &movie.traks {
+            let Some(tkhd) = child(moov, trak.body.clone(), b"tkhd") else {
+                continue;
+            };
+            let Some(id) = be32(
+                moov,
+                tkhd.body.start
+                    + if version(moov, &tkhd.body) == 1 {
+                        20
+                    } else {
+                        12
+                    },
+            ) else {
+                continue;
+            };
+            let Some(mdia) = child(moov, trak.body.clone(), b"mdia") else {
+                continue;
+            };
+            let (Some(mdhd), Some(hdlr)) = (
+                child(moov, mdia.body.clone(), b"mdhd"),
+                child(moov, mdia.body.clone(), b"hdlr"),
+            ) else {
+                continue;
+            };
+            let Some(scale) = be32(
+                moov,
+                mdhd.body.start
+                    + if version(moov, &mdhd.body) == 1 {
+                        20
+                    } else {
+                        12
+                    },
+            )
+            .filter(|scale| *scale > 0) else {
+                continue;
+            };
+            let picture = moov.get(hdlr.body.start + 8..hdlr.body.start + 12) == Some(b"vide");
+            let (delay, shift) = match child(moov, trak.body.clone(), b"edts")
+                .and_then(|edts| child(moov, edts.body.clone(), b"elst"))
+            {
+                Some(elst) => edits(moov, &elst.body, movie.scale, scale)?,
+                None => (0, 0),
+            };
+            tracks.push(Leader {
+                id,
+                scale,
+                picture,
+                delay,
+                shift,
+            });
+        }
+        tracks
+            .iter()
+            .find(|track| track.picture)
+            .or(tracks.first())
+            .copied()
+            .ok_or_else(|| bad("it has no track"))
+    }
+
+    /// When the track's first sample in `moof` is shown, in its timescale, its edits honoured, and whether a decoder
+    /// can begin at it. `None` when the fragment has none of it.
+    fn begins(&self, moof: &[u8]) -> Option<(i64, bool)> {
+        let (decoded, after, sync) = leading(moof, self.id)?;
+        let shown = i64::try_from(decoded)
+            .unwrap_or(i64::MAX)
+            .saturating_add(after)
+            .saturating_sub(self.shift)
+            .saturating_add(i64::try_from(self.delay).unwrap_or(0));
+        Some((shown, sync))
+    }
+}
+
 /// An MP4 already in fragments: its `ftyp` and `moov`, then everything from the `moof` at or before `at_ms` whose
 /// picture a decoder can begin at.
 fn fragmented<R: Read + Seek>(
     mut file: R,
-    tops: &[Top],
-    moov: &[u8],
-    traks: &[Inner],
-    movie_scale: u32,
+    movie: &Movie,
     mut prologue: Vec<u8>,
     at_ms: u64,
 ) -> Result<(u64, super::Body<R>), SliceError> {
-    // Each track's id, timescale, whether a picture, and edits.
-    let mut tracks: Vec<(u32, u32, bool, u64, i64)> = Vec::new();
-    for trak in traks {
-        let Some(tkhd) = child(moov, trak.body.clone(), b"tkhd") else {
+    let leader = Leader::of(movie)?;
+    let mut chosen: Option<(u64, u64)> = None;
+    for top in movie.tops.iter().filter(|top| &top.kind == b"moof") {
+        let Some((shown, sync)) = leader.begins(&read_box(&mut file, top)?) else {
             continue;
         };
-        let Some(id) = be32(
-            moov,
-            tkhd.body.start
-                + if version(moov, &tkhd.body) == 1 {
-                    20
-                } else {
-                    12
-                },
-        ) else {
-            continue;
-        };
-        let Some(mdia) = child(moov, trak.body.clone(), b"mdia") else {
-            continue;
-        };
-        let (Some(mdhd), Some(hdlr)) = (
-            child(moov, mdia.body.clone(), b"mdhd"),
-            child(moov, mdia.body.clone(), b"hdlr"),
-        ) else {
-            continue;
-        };
-        let Some(scale) = be32(
-            moov,
-            mdhd.body.start
-                + if version(moov, &mdhd.body) == 1 {
-                    20
-                } else {
-                    12
-                },
-        )
-        .filter(|scale| *scale > 0) else {
-            continue;
-        };
-        let picture = moov.get(hdlr.body.start + 8..hdlr.body.start + 12) == Some(b"vide");
-        let (delay, shift) = match child(moov, trak.body.clone(), b"edts")
-            .and_then(|edts| child(moov, edts.body.clone(), b"elst"))
-        {
-            Some(elst) => edits(moov, &elst.body, movie_scale, scale)?,
-            None => (0, 0),
-        };
-        tracks.push((id, scale, picture, delay, shift));
-    }
-    let leader = tracks
-        .iter()
-        .find(|track| track.2)
-        .or(tracks.first())
-        .copied()
-        .ok_or_else(|| bad("it has no track"))?;
-    let (id, scale, _, delay, shift) = leader;
-    let target = i128::from(at_ms) * i128::from(scale) / 1000;
-    let mut chosen: Option<(u64, i64)> = None;
-    for top in tops.iter().filter(|top| &top.kind == b"moof") {
-        let bytes = read_box(&mut file, top)?;
-        let Some((time, sync)) = leading(&bytes, id) else {
-            continue;
-        };
-        let shown = i64::try_from(time)
-            .unwrap_or(i64::MAX)
-            .saturating_sub(shift)
-            .saturating_add(i64::try_from(delay).unwrap_or(0));
-        if sync && (chosen.is_none() || i128::from(shown) <= target) {
+        let shown = millis(shown, leader.scale);
+        if sync && (chosen.is_none() || shown <= at_ms) {
             chosen = Some((top.start, shown));
         }
-        if i128::from(shown) > target && chosen.is_some() {
+        if shown > at_ms && chosen.is_some() {
             break;
         }
     }
-    let (start, shown) =
+    let (start, begins_at_ms) =
         chosen.ok_or_else(|| bad("no fragment begins with a picture a decoder can begin at"))?;
-    file.seek(SeekFrom::Start(0))?;
-    let moov_top = tops
-        .iter()
-        .find(|top| &top.kind == b"moov")
-        .ok_or_else(|| bad("it has no `moov`"))?;
-    prologue.extend(read_box(&mut file, moov_top)?);
-    let length = tops.last().map_or(start, |top| top.end);
+    prologue.extend_from_slice(&movie.moov);
+    let length = movie.tops.last().map_or(start, |top| top.end);
     file.seek(SeekFrom::Start(start))?;
     Ok((
-        millis(shown, scale),
+        begins_at_ms,
         super::Body::Copy {
             prologue: Cursor::new(prologue),
             rest: file.take(length - start),
@@ -1220,8 +1322,9 @@ fn fragmented<R: Read + Seek>(
     ))
 }
 
-/// The decoding time a `moof` gives track `id`, and whether its first sample is one a decoder can begin at.
-fn leading(moof: &[u8], id: u32) -> Option<(u64, bool)> {
+/// The decoding time a `moof` gives track `id`, how long after it its first sample is shown, and whether that is one a
+/// decoder can begin at.
+fn leading(moof: &[u8], id: u32) -> Option<(u64, i64, bool)> {
     let whole = children(moof, 0..moof.len()).into_iter().next()?;
     for traf in children(moof, whole.body.clone())
         .into_iter()
@@ -1251,21 +1354,23 @@ fn leading(moof: &[u8], id: u32) -> Option<(u64, bool)> {
         }
         let trun = child(moof, traf.body.clone(), b"trun")?;
         let trun_flags = be32(moof, trun.body.start)? & 0x00FF_FFFF;
-        let first = if trun_flags & 0x4 != 0 {
-            let at = trun.body.start + 8 + if trun_flags & 0x1 != 0 { 4 } else { 0 };
-            be32(moof, at)
-        } else if trun_flags & 0x400 != 0 {
-            let at = trun.body.start
-                + 8
-                + if trun_flags & 0x1 != 0 { 4 } else { 0 }
-                + if trun_flags & 0x100 != 0 { 4 } else { 0 }
-                + if trun_flags & 0x200 != 0 { 4 } else { 0 };
-            be32(moof, at)
-        } else {
-            default
+        let field_of = |flag: u32| {
+            // The run's own fields come before its first sample's, each there or not.
+            let before = [(0x1, 4), (0x4, 4), (0x100, 4), (0x200, 4), (0x400, 4)];
+            let skipped: usize = before
+                .iter()
+                .filter(|(named, _)| *named < flag && trun_flags & named != 0)
+                .map(|(_, size)| size)
+                .sum();
+            (trun_flags & flag != 0)
+                .then(|| be32(moof, trun.body.start + 8 + skipped))
+                .flatten()
         };
+        let first = field_of(0x4).or(field_of(0x400)).or(default);
+        // Offsets before the decoding time are written in either version of the box.
+        let after = field_of(0x800).map_or(0, |after| i64::from(after as i32));
         let sync = first.is_none_or(|flags| flags & 0x0001_0000 == 0);
-        return Some((time, sync));
+        return Some((time, after, sync));
     }
     None
 }

@@ -201,3 +201,137 @@ fn an_mp4_without_a_movie_is_refused_and_so_is_what_is_not_matroska() {
         Err(SliceError::NotMatroska(_))
     ));
 }
+
+/// A file whose clusters begin with a picture that is no keyframe and a sound, the keyframe the cue names coming after
+/// them: what a muxer that fills its clusters by size writes. Two clusters of four seconds, the keyframe a second in.
+fn keyed_within(track_of_cues: u64) -> Vec<u8> {
+    let plain = film(1, false, &[]);
+    // The header, the info and the tracks of a film as they are: everything before its one cluster.
+    let marker = [0x1F, 0x43, 0xB6, 0x75];
+    let cluster_at = plain
+        .windows(4)
+        .position(|bytes| bytes == marker)
+        .expect("a cluster");
+    let segment_at = plain
+        .windows(4)
+        .position(|bytes| bytes == [0x18, 0x53, 0x80, 0x67])
+        .expect("a segment");
+    let lead = &plain[segment_at + 12..cluster_at];
+    let sound = |relative_ms: i16| {
+        let mut body = vec![0x82];
+        body.extend_from_slice(&relative_ms.to_be_bytes());
+        body.push(0x80);
+        body.extend_from_slice(b"sound");
+        element(0xA3, &body)
+    };
+    // The keyframe in a group: one that refers to no other picture.
+    let keyframe = {
+        let mut block = vec![0x81];
+        block.extend_from_slice(&1000i16.to_be_bytes());
+        block.push(0);
+        block.extend_from_slice(b"keyframe");
+        element(0xA0, &element(0xA1, &block))
+    };
+    let mut clusters = Vec::new();
+    for n in 0..2u64 {
+        clusters.extend(element(
+            0x1F43_B675,
+            &[
+                unsigned(0xE7, n * 4000),
+                simple_block(0, false),
+                sound(0),
+                sound(1010),
+                keyframe.clone(),
+                sound(1500),
+                simple_block(2000, false),
+            ]
+            .concat(),
+        ));
+    }
+    // Cues before the clusters are found without a seek head; their size moves every cluster by as much.
+    let size = clusters.len() as u64 / 2;
+    let cues = |before: u64| {
+        let points: Vec<Vec<u8>> = (0..2u64)
+            .map(|n| {
+                let at = lead.len() as u64 + before + n * size;
+                let place = [unsigned(0xF7, track_of_cues), unsigned(0xF1, at)].concat();
+                element(
+                    0xBB,
+                    &[unsigned(0xB3, n * 4000 + 1000), element(0xB7, &place)].concat(),
+                )
+            })
+            .collect();
+        element(0x1C53_BB6B, &points.concat())
+    };
+    let mut segment = lead.to_vec();
+    segment.extend(cues(cues(0).len() as u64));
+    segment.extend(clusters);
+    [plain[..segment_at].to_vec(), element(0x1853_8067, &segment)].concat()
+}
+
+#[test]
+fn a_keyframe_in_the_middle_of_its_cluster_is_what_the_slice_begins_with() {
+    let file = keyed_within(1);
+    let places = slice::places(Cursor::new(&file)).expect("places");
+    assert_eq!(places.begins_ms, [1_000, 5_000]);
+    let (begins, stream) = sliced(file, 5_000);
+    assert_eq!(begins, 5_000);
+    // The keyframe first, then the sound of its time that came before it, then the rest; nothing older.
+    assert_eq!(
+        frames(stream)
+            .iter()
+            .map(|(time, _)| *time)
+            .collect::<Vec<_>>(),
+        [5_000, 5_010, 5_500, 6_000]
+    );
+}
+
+#[test]
+fn a_file_is_begun_exactly_at_each_of_its_places() {
+    let file = film(10, true, &[]);
+    let places = slice::places(Cursor::new(&file)).expect("places");
+    assert_eq!(places.duration_ms, Some(20_000));
+    assert_eq!(
+        places.begins_ms,
+        (0..10).map(|n| n * 2_000).collect::<Vec<u64>>()
+    );
+    for at in places.begins_ms {
+        assert_eq!(sliced(file.clone(), at).0, at);
+    }
+}
+
+#[test]
+fn a_file_without_cues_of_its_picture_has_no_places_and_is_not_scanned_for_them() {
+    let file = film(400, false, &[]);
+    let mut counted = Counted {
+        file: Cursor::new(file),
+        read: 0,
+    };
+    let places = slice::places(&mut counted).expect("places");
+    assert!(places.begins_ms.is_empty());
+    assert_eq!(places.duration_ms, Some(800_000));
+    assert!(counted.read < 16 * 1024, "{} bytes read", counted.read);
+    // Cues of another track say nothing of the picture.
+    let places = slice::places(Cursor::new(keyed_within(2))).expect("places");
+    assert!(places.begins_ms.is_empty());
+}
+
+/// A file that counts what is read of it.
+struct Counted {
+    file: Cursor<Vec<u8>>,
+    read: usize,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.file.read(buffer)?;
+        self.read += got;
+        Ok(got)
+    }
+}
+
+impl std::io::Seek for Counted {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}

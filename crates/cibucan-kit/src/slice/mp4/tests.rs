@@ -2,7 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use super::super::{Slice, SliceError, mp4 as slice_mp4, open as open_any};
+use super::super::{Slice, SliceError, mp4 as slice_mp4, open as open_any, places};
 use super::{be32, be64, boxed, children, full};
 
 /// One sample as written by a test: its size, how long it lasts, how far after its decoding it is shown, whether a
@@ -902,4 +902,37 @@ fn a_chapter_shown_when_the_slice_begins_is_written_there_with_what_is_left_of_i
     assert_eq!((text[1].index, text[1].dts), (2, 120_000));
     assert_eq!(of(&samples, 1)[0].dts, 90_000);
     assert!(of(&samples, 3).is_empty());
+}
+
+#[test]
+fn an_mp4_plain_or_in_fragments_is_begun_exactly_at_each_of_its_places() {
+    // Pictures of 1001/30000 s with one of a picture's time between decoding and showing, an edit list that takes it
+    // back, a sync one every 45: times that no millisecond is exact for.
+    let mut picture = pictures(300, 45);
+    picture.scale = 30_000;
+    for sample in &mut picture.samples {
+        sample.duration = 1001;
+        sample.offset = 1001;
+    }
+    picture.edits = Some((0, 1001));
+    let plain = mp4(&[picture, sound(480)], false);
+    let found = places(Cursor::new(&plain)).expect("places");
+    let expected: Vec<u64> = (0..7).map(|n| n * 45 * 1001 * 1000 / 30_000).collect();
+    assert_eq!(found.begins_ms, expected);
+    let (_, fragmented) = sliced(plain.clone(), 0);
+    let within = places(Cursor::new(&fragmented)).expect("places");
+    // A fragment begins every two seconds: those whose first picture is a sync one are places.
+    assert!(within.begins_ms.contains(&0));
+    assert!(within.begins_ms.iter().all(|at| expected.contains(at)));
+    for (file, times) in [(plain, found.begins_ms), (fragmented, within.begins_ms)] {
+        for at in times {
+            assert_eq!(sliced(file.clone(), at).0, at);
+        }
+    }
+}
+
+#[test]
+fn sound_alone_has_no_places_since_it_begins_anywhere() {
+    let found = places(Cursor::new(mp4(&[sound(100)], true))).expect("places");
+    assert!(found.begins_ms.is_empty());
 }
