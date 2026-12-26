@@ -146,7 +146,11 @@ fn film(sound: &str, channels: u32, encoder: Option<&str>) -> Sample {
 #[test]
 fn pictures_handed_on_are_cut_where_the_file_can_be_begun() {
     cibucan::testing::within(600, || {
-        let stream = made(&film("ac3", 6, None));
+        let sample = Sample {
+            b_frames: Some(0),
+            ..film("ac3", 6, None)
+        };
+        let stream = made(&sample);
         let matroska = sample::cued_matroska(&stream).expect("written");
         let mp4 = sample::plain_mp4(&stream, false).expect("written");
         for (file, from) in [
@@ -160,6 +164,18 @@ fn pictures_handed_on_are_cut_where_the_file_can_be_begun() {
             let listed = segments_at(&places.begins_ms, 10_000);
             the_same_from_anywhere(&file, (from, STREAM), &listed, true, false);
         }
+    });
+}
+
+#[test]
+fn h264_as_its_encoder_orders_it_is_the_same_when_the_conversion_begins_a_segment_earlier() {
+    cibucan::testing::within(600, || {
+        let file = sample::cued_matroska(&made(&film("ac3", 2, None))).expect("written");
+        let places = slice::places(Cursor::new(&file)).expect("places");
+        let listed = segments_at(&places.begins_ms, 10_000);
+        assert!(listed.len() > 3, "{places:?}");
+        let formats = ("video/x-matroska; codecs=\"avc1, ac-3\"", STREAM);
+        the_same_from_anywhere(&file, formats, &listed, true, true);
     });
 }
 

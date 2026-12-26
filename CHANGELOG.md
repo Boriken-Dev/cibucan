@@ -110,6 +110,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: x264 and x265 made groups whose first picture is not IDR, so a segment cut there needed the one
+  before it.
 - `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture
   that is not IDR, as many films' do: a segment cut there could not be decoded by itself.
 - `cibucan-ffmpeg`: a stream handed on with its own clock kept lost its first pictures when they are decoded before

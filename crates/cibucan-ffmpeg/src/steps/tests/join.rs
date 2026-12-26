@@ -220,11 +220,10 @@ fn a_transport_stream_has_the_parameter_sets_wherever_it_can_be_joined() {
     // Films begin groups with pictures that are not IDR: a stream joined there shows nothing without the sets.
     let film = Sample {
         pictures: 150,
-        ..Sample::new("video/mp2t", 320, 180)
+        ..Sample::new("video/x-matroska", 320, 180)
     };
     let bytes = sample::make(library(), &film).expect("made");
-    let file = sample::plain_mp4(&bytes, true).expect("written");
-    let (picture, pictures) = tracks_of(&file).swap_remove(0);
+    let (picture, pictures) = tracks_of(&bytes).swap_remove(0);
     let mut places = 0;
     let units: Vec<Unit> = pictures
         .iter()

@@ -611,6 +611,33 @@ fn an_encoder_codes_a_picture_by_itself_when_asked() {
 }
 
 #[test]
+fn every_picture_marked_as_one_to_begin_at_forgets_what_came_before() {
+    cibucan::testing::within(600, || {
+        let name = h264_encoder();
+        let mut encode = Encode::new(&name, true, asked(0, true));
+        encode
+            .described(0, &super::test_description(320, 180))
+            .expect("described");
+        let pictures = (0..60).filter_map(|at| super::test_picture(320, 180, at));
+        let packets = put_all(&mut encode, pictures.collect(), &mut |part, at| {
+            if at % 20 == 10 {
+                part.ask(0, request::KEY_FRAME, &Value::null())
+                    .expect("a picture encoder knows it");
+            }
+        });
+        assert!(key_frames(&packets).len() >= 4, "{name}");
+        for packet in &packets {
+            let bytes = packet.bytes(0).expect("in memory");
+            let idr = bytes
+                .windows(4)
+                .any(|at| at[..3] == [0, 0, 1] && at[3] & 0x1f == 5);
+            let begins = packet.flags() & cibucan::unit::flags::BEGINS != 0;
+            assert_eq!(idr, begins, "{name} at {}", packet.start());
+        }
+    });
+}
+
+#[test]
 fn a_bit_rate_held_while_it_runs_opens_the_encoder_anew_and_tells_the_change() {
     cibucan::testing::within(600, || {
         let mut encode = Encode::new("mpeg2video", true, asked(0, false));

@@ -3063,6 +3063,11 @@ impl Encode {
         if self.asked.global_header {
             flags |= codec::flag::Flags::GLOBAL_HEADER;
         }
+        // A picture marked as one to begin at needs nothing before it. It is these encoders' own default, which flags
+        // set here replace.
+        if matches!(self.name.as_str(), "libx264" | "libx265") {
+            flags |= codec::flag::Flags::CLOSED_GOP;
+        }
         // Pictures of two fields are coded as fields, as they came.
         if raw::is_interlaced(frame) {
             flags |= codec::flag::Flags::INTERLACED_DCT | codec::flag::Flags::INTERLACED_ME;
