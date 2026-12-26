@@ -173,3 +173,5 @@ All notable changes to this project are documented here. The format is based on
   gives its first picture its packets are kept, and FFmpeg's own decoder goes on with them.
 - `cibucan-ffmpeg`: a broadcast joined where pictures sent after the first key frame are shown before it gave those
   pictures, which cannot be decoded, at times before the clock's beginning. They are not given.
+- `cibucan-ffmpeg`: with FFmpeg 7 a picture of two fields, and a key frame, were not known as such once handed from one
+  step to the next: interlaced pictures were coded as whole ones. Both are read by the flags every FFmpeg keeps.

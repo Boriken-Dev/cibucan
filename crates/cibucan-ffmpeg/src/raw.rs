@@ -1906,6 +1906,19 @@ fn ratio_of((width, height): (u32, u32)) -> ffi::AVRational {
     }
 }
 
+/// Whether `frame` is two fields. The bindings read a field of its own for this with FFmpeg 7, which only the
+/// libraries' decoders keep beside the flag.
+pub(crate) fn is_interlaced(frame: &frame::Video) -> bool {
+    // SAFETY: a plain read of the frame's field.
+    unsafe { (*frame.as_ptr()).flags & ffi::AV_FRAME_FLAG_INTERLACED != 0 }
+}
+
+/// Whether `frame` is a key frame, by its flag as [`is_interlaced`].
+pub(crate) fn is_key(frame: &frame::Video) -> bool {
+    // SAFETY: a plain read of the frame's field.
+    unsafe { (*frame.as_ptr()).flags & ffi::AV_FRAME_FLAG_KEY != 0 }
+}
+
 /// Says `frame` is two fields, the top one first.
 pub(crate) fn set_interlaced(frame: &mut frame::Video) {
     // SAFETY: a plain write of a field of the frame borrowed mutably.

@@ -417,7 +417,7 @@ fn picture_description(
     surface: Option<&str>,
 ) -> Map {
     let layout = raw::surface_layout(frame).unwrap_or(frame.format());
-    let interlaced = frame.is_interlaced();
+    let interlaced = raw::is_interlaced(frame);
     let surface = surface.filter(|_| raw::on_device(frame));
     let facts = surface.and_then(|_| raw::surface_facts(frame, SPARE));
     let (width, height) = (frame.width(), frame.height());
@@ -1739,7 +1739,7 @@ impl Decode {
                 {
                     raw::set_frame_pixel_aspect(&mut self.picture, (aspect.width, aspect.height));
                 }
-                let interlaced = self.interlaced || self.picture.is_interlaced();
+                let interlaced = self.interlaced || raw::is_interlaced(&self.picture);
                 let key = (raw::picture_key(&self.picture), interlaced);
                 if self.key != Some(key) {
                     self.key = Some(key);
@@ -3063,7 +3063,7 @@ impl Encode {
             flags |= codec::flag::Flags::GLOBAL_HEADER;
         }
         // Pictures of two fields are coded as fields, as they came.
-        if frame.is_interlaced() {
+        if raw::is_interlaced(frame) {
             flags |= codec::flag::Flags::INTERLACED_DCT | codec::flag::Flags::INTERLACED_ME;
         }
         made.set_flags(flags);
@@ -3687,7 +3687,7 @@ impl Part for Encode {
             // A rule marks which pictures are coded by themselves, by their time and whether the source's was.
             if let Some(marks) = self.marks.as_mut()
                 && let Some(at) = frame.pts()
-                && marks.marks(at.rescale(self.time_base, NANOSECONDS), frame.is_key())
+                && marks.marks(at.rescale(self.time_base, NANOSECONDS), raw::is_key(&frame))
             {
                 self.key_next = true;
             }
