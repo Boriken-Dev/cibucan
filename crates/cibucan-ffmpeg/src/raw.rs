@@ -952,7 +952,7 @@ impl Device {
                 return None;
             }
             d3d11::enter(multithread);
-            lock_seen::RECEIVER_INSIDE.store(true, Ordering::SeqCst);
+            lock_seen::HELD.store(multithread, Ordering::SeqCst);
             #[allow(clippy::cast_precision_loss)]
             let mine = [round as f32, 1.0, 16.0, 16.0, 0.0, 1.0];
             let before = d3d11::viewport(context);
@@ -963,7 +963,7 @@ impl Device {
             }
             let found = d3d11::viewport(context);
             d3d11::set_viewport(context, &before);
-            lock_seen::RECEIVER_INSIDE.store(false, Ordering::SeqCst);
+            lock_seen::HELD.store(core::ptr::null_mut(), Ordering::SeqCst);
             d3d11::leave(multithread);
             Some(found == mine)
         }
@@ -1039,14 +1039,16 @@ struct D3d11Device {
     lock_ctx: *mut c_void,
 }
 
-/// What a test sees of the one lock of a D3D11 device: the times FFmpeg took it, whether a receiver of the test's
-/// holds it now, and the times FFmpeg took it while a receiver held it (none, when it is one lock).
+/// What a test sees of the one lock of a D3D11 device: the times FFmpeg took one, the one a receiver of the test's
+/// holds now, and the times FFmpeg took that one while the receiver held it (none, when it is one lock). Other tests
+/// have devices of their own, whose locks are others.
 #[cfg(test)]
 pub(crate) mod lock_seen {
-    use core::sync::atomic::{AtomicBool, AtomicU64};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicPtr, AtomicU64};
 
     pub(crate) static TAKEN: AtomicU64 = AtomicU64::new(0);
-    pub(crate) static RECEIVER_INSIDE: AtomicBool = AtomicBool::new(false);
+    pub(crate) static HELD: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
     pub(crate) static OVERLAPS: AtomicU64 = AtomicU64::new(0);
 }
 
@@ -1062,7 +1064,7 @@ unsafe extern "C" fn d3d11_enter(lock_ctx: *mut c_void) {
     {
         use core::sync::atomic::Ordering;
         lock_seen::TAKEN.fetch_add(1, Ordering::SeqCst);
-        if lock_seen::RECEIVER_INSIDE.load(Ordering::SeqCst) {
+        if lock_seen::HELD.load(Ordering::SeqCst) == lock_ctx {
             lock_seen::OVERLAPS.fetch_add(1, Ordering::SeqCst);
         }
     }
