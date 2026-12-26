@@ -90,6 +90,8 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-media`: `edges::abilities_of` reads an engine's abilities back from its edges and `edges::open_of` opens a
   planned way, for a host that loaded the engine as a plugin; an open's options `to` and `device` say the codecs and
   the device, which an edge alone could not.
+- `cibucan-media`: `codec` names DTS, TrueHD, PCM, Vorbis, VC-1, VP8, MPEG-1 and MPEG-4 Part 2, so a plan converts
+  them rather than taking the track for absent.
 - `cibucan`: `testing::Folder`, a test's own temporary folder, removed when the test ends.
 
 ### Changed

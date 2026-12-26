@@ -52,6 +52,14 @@ pub mod codec {
     pub const AV1: &str = "av1";
     /// VP9.
     pub const VP9: &str = "vp9";
+    /// VP8.
+    pub const VP8: &str = "vp8";
+    /// MPEG-1 video.
+    pub const MPEG1: &str = "mpeg1video";
+    /// MPEG-4 Part 2.
+    pub const MPEG4: &str = "mpeg4";
+    /// VC-1.
+    pub const VC1: &str = "vc1";
     /// AAC.
     pub const AAC: &str = "aac";
     /// Dolby Digital.
@@ -68,6 +76,14 @@ pub mod codec {
     pub const OPUS: &str = "opus";
     /// FLAC.
     pub const FLAC: &str = "flac";
+    /// DTS, with or without its lossless part.
+    pub const DTS: &str = "dts";
+    /// Dolby TrueHD.
+    pub const TRUEHD: &str = "truehd";
+    /// Sound as its samples, of any width.
+    pub const PCM: &str = "pcm";
+    /// Vorbis.
+    pub const VORBIS: &str = "vorbis";
 }
 
 /// What a codec codes, or a limit applies to.
@@ -79,12 +95,16 @@ pub mod medium {
 }
 
 /// The codecs of pictures, by [`codec`]'s names.
-const PICTURE_CODECS: [&str; 5] = [
+const PICTURE_CODECS: [&str; 9] = [
     codec::MPEG2,
     codec::H264,
     codec::HEVC,
     codec::AV1,
     codec::VP9,
+    codec::VP8,
+    codec::MPEG1,
+    codec::MPEG4,
+    codec::VC1,
 ];
 
 /// The medium a codec named as in [`codec`] codes: `picture` or `sound`, or `None` for one this build does not know.
@@ -92,7 +112,7 @@ pub fn medium_of(family: &str) -> Option<&'static str> {
     if PICTURE_CODECS.contains(&family) {
         return Some(medium::PICTURE);
     }
-    const SOUND: [&str; 8] = [
+    const SOUND: [&str; 12] = [
         codec::AAC,
         codec::AC3,
         codec::EAC3,
@@ -101,6 +121,10 @@ pub fn medium_of(family: &str) -> Option<&'static str> {
         codec::MP3,
         codec::OPUS,
         codec::FLAC,
+        codec::DTS,
+        codec::TRUEHD,
+        codec::PCM,
+        codec::VORBIS,
     ];
     SOUND.contains(&family).then_some(medium::SOUND)
 }
@@ -121,6 +145,12 @@ pub fn family_of(entry: &str) -> String {
         "mp2v" | "mpeg2video" => codec::MPEG2,
         // MPEG-4 Systems object types: 0x60 to 0x65 are MPEG-2 video.
         "mp4v" if matches!(rest, "60" | "61" | "62" | "63" | "64" | "65") => codec::MPEG2,
+        "mp4v" if rest.eq_ignore_ascii_case("6a") => codec::MPEG1,
+        "mp4v" if rest.split('.').next() == Some("20") => codec::MPEG4,
+        "vp08" | "vp8" => codec::VP8,
+        "vc-1" | "vc1" => codec::VC1,
+        "dtsc" | "dtsh" | "dtsl" | "dtse" | "dtsx" | "dts" => codec::DTS,
+        "mlpa" | "truehd" => codec::TRUEHD,
         "mp4a" => match rest.split('.').next().unwrap_or_default() {
             "40" | "66" | "67" | "68" => codec::AAC,
             "6b" | "69" => codec::MP3,
@@ -154,6 +184,11 @@ pub fn tag_of(family: &str) -> String {
         codec::EAC3 => "ec-3",
         codec::AC4 => "ac-4",
         codec::MP2 => "mp2",
+        codec::MPEG1 => "mp4v.6a",
+        codec::MPEG4 => "mp4v.20",
+        codec::VC1 => "vc-1",
+        codec::DTS => "dtsc",
+        codec::TRUEHD => "mlpa",
         codec::OPUS => "opus",
         codec::FLAC => "flac",
         other => other,
@@ -441,6 +476,21 @@ mod tests {
         assert_eq!(family_of("ec-3"), "eac3");
         assert_eq!(family_of("mp4v.61"), "mpeg2video");
         assert_eq!(family_of("x-unknown.1"), "x-unknown.1");
+        assert_eq!(family_of("dtsh"), "dts");
+        assert_eq!(family_of("mp4v.20.9"), "mpeg4");
+        for family in [
+            codec::VP8,
+            codec::MPEG1,
+            codec::MPEG4,
+            codec::VC1,
+            codec::DTS,
+            codec::TRUEHD,
+            codec::PCM,
+            codec::VORBIS,
+        ] {
+            assert_eq!(family_of(&tag_of(family)), family);
+            assert!(medium_of(family).is_some(), "{family}");
+        }
         assert_eq!(tag_of(codec::H264), "avc1");
     }
 

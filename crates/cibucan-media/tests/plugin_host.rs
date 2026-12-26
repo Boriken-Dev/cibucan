@@ -82,3 +82,29 @@ fn a_format_the_edge_does_not_make_is_refused() {
     let why = spec_of(&open_of(1, &spec), &known()).expect_err("refused");
     assert!(why.contains("hvc1"), "{why}");
 }
+
+#[test]
+fn sound_no_browser_has_is_converted_and_its_picture_handed_on() {
+    for (picture, sound) in [("avc1", "dtsc"), ("avc1", "mlpa"), ("avc1", "pcm")] {
+        let ways = plan::plan(&plan::Request {
+            input: Media {
+                format: format!("video/x-matroska; codecs=\"{picture}, {sound}\""),
+                properties: Limits::new(),
+            },
+            accepts: vec![plan::Accept {
+                format: "video/mp2t; codecs=\"avc1, mp4a.40.2\"".to_string(),
+                limits: Limits::new(),
+            }],
+            limits: Limits::new(),
+            engines: vec![known()],
+        })
+        .expect("planned");
+        let way = plan::first_conversion(&ways).expect("a conversion");
+        let changed: Vec<&str> = way
+            .changes
+            .iter()
+            .map(|change| change.what.as_str())
+            .collect();
+        assert_eq!(changed, ["format", "sound"], "{sound}");
+    }
+}
