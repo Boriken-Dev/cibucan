@@ -233,6 +233,9 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - The command writes a picture kept in two fields (input said not interlaced) as whole pictures; the libraries mark
   the fields.
 - The command takes a stream that returns after 10 s for a jump of the input's clock.
+- Not handled, FFmpeg's: a PID whose codec changes keeps the codec first listed (nothing more of it comes out); an
+  MP4 with negative composition offsets is read with its pictures late by the depth of their reordering. An ignored
+  test shows each of these, and two of the command's: the captions, and the stream that returns.
 - `CIBUCAN_FFMPEG_WATCH=<seconds>` prints every so often what each thread of the steps is doing (`steps::doing`),
   for a run that stops.
 - Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in
