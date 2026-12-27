@@ -141,6 +141,9 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: a picture kept in two fields was scaled as one, the fields running into each other.
 - `cibucan-ffmpeg`: the command made MPEG-2 at 200 kbit/s whatever the picture when no rate was asked for; it is made
   to a quality.
+- `cibucan-ffmpeg`: captions that came faster than the few pictures of a frame rate limit carry were ever later; the
+  oldest are dropped after five seconds. The padding a broadcast sends between its captions took their room, so an
+  ordinary one's were late at any limit; it is left out.
 - `cibucan-ffmpeg`: x264 and x265 made groups whose first picture is not IDR, so a segment cut there needed the one
   before it.
 - `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture

@@ -196,6 +196,8 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - `Encoding::device` (`OnDevice`; the words `device=`, `decoder=`, `which=`) names the one encoder tried and where the
   picture is decoded; the filters work in memory. Black pictures made for sound are the processor's.
 - A track is left out when it shows nothing for `PATIENCE`; one of which nothing decodes fails the session.
+- Captions of pictures a `frame_rate` limit drops go on the next ones given, 31 pairs to a picture, without
+  their padding. Those that waited 5 s are dropped, a picture's pairs together.
 - The join is `prompt`: it holds little, so an output nobody reads stops the input soon.
 
 ## Functions

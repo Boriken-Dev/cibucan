@@ -2630,16 +2630,41 @@ const MICROSECONDS: Rational = Rational(1, 1_000_000);
 /// The most bytes of captions one picture carries: 31 pairs of three.
 const MOST_CAPTIONS: usize = 93;
 
+/// How long captions wait for a picture with room for them, in microseconds. A second of the fullest there are, 600
+/// pairs, is carried by five pictures a second in four seconds, so a burst comes out whole; longer, and words come
+/// under pictures they have nothing to do with.
+const LONGEST_WAIT: i64 = 5_000_000;
+
+/// The pairs of a picture's `captions` that say something: one that is not valid only fills the picture's share. Of
+/// the newer captions the first of those is kept, which ends what came before it.
+fn without_padding(captions: &[u8]) -> Vec<u8> {
+    let mut ended = false;
+    let pairs = captions.as_chunks::<3>().0.iter();
+    let kept = pairs.filter(|pair| {
+        let (valid, newer) = (pair[0] & 0x04 != 0, pair[0] & 0x02 != 0);
+        let ends = !valid && newer && !ended;
+        if newer {
+            ended = !valid;
+        }
+        valid || ends
+    });
+    kept.flatten().copied().collect()
+}
+
 /// Puts on `picture` the captions of those of `waiting` before `until`, in microseconds, as many as it can carry.
+/// Those that waited [`LONGEST_WAIT`] are dropped, all the pairs of a picture together.
 fn carry_captions(waiting: &mut VecDeque<(i64, Vec<u8>)>, until: i64, picture: &mut frame::Video) {
+    while let Some((when, _)) = waiting.front()
+        && *when < until - LONGEST_WAIT
+    {
+        waiting.pop_front();
+    }
     let mut due = Vec::new();
     while let Some((when, captions)) = waiting.front() {
         if *when >= until || due.len() + captions.len() > MOST_CAPTIONS {
             break;
         }
-        // A pair of the older captions that is not valid only fills a picture's share.
-        let pairs = captions.as_chunks::<3>().0.iter();
-        due.extend(pairs.filter(|pair| pair[0] & 0x06 != 0).flatten());
+        due.extend(captions);
         waiting.pop_front();
     }
     if !due.is_empty() {
@@ -2730,7 +2755,7 @@ impl Part for Filter {
                 && let Some(captions) = raw::take_captions(&mut frame)
             {
                 let at = frame.pts().unwrap_or(0).rescale(time_base, MICROSECONDS);
-                self.captions.push_back((at, captions));
+                self.captions.push_back((at, without_padding(&captions)));
             }
             if self.graph.is_none() {
                 self.graph = Some(

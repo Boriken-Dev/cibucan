@@ -11,7 +11,7 @@ use crate::broadcast;
 use crate::runs::{X264, engine, made_by, made_codecs, mapped};
 
 /// Puts an ATSC A/53 block of caption pairs into an MPEG-2 picture, as user data before its first slice.
-fn captioned(picture: &mut Vec<u8>, triples: &[[u8; 3]]) {
+pub fn captioned(picture: &mut Vec<u8>, triples: &[[u8; 3]]) {
     let slice = picture
         .windows(4)
         .position(|found| found[..3] == [0, 0, 1] && (0x01..=0xaf).contains(&found[3]))
