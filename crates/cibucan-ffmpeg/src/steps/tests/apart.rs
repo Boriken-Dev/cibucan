@@ -197,3 +197,41 @@ fn who_feeds_a_part_on_its_own_thread_never_waits_for_it() {
     drop(go);
     drop(part);
 }
+
+#[test]
+fn a_unit_made_after_its_changes_were_asked_waits_for_the_next_asking() {
+    let (go, waits): (Sender<()>, _) = channel();
+    let (woken, wakes) = channel();
+    let wake = Arc::new(move || {
+        let _ = woken.send(());
+    });
+    let doubles = Doubles {
+        go: Some(waits),
+        ..Doubles::new(At9::Goes)
+    };
+    let mut part = Apart::new(doubles, wake).expect("a thread");
+    let out = |part: &Apart, count: usize| {
+        while !part.state().contains(&format!("out {count} ")) {
+            wakes
+                .recv_timeout(Duration::from_secs(30))
+                .expect("it works on");
+        }
+    };
+    for byte in [0, 4] {
+        let unit = unit_of_vec(alloc::vec![byte]);
+        assert!(part.put(0, unit).expect("put").is_none());
+    }
+    go.send(()).expect("it waits");
+    out(&part, 2);
+    for _ in 0..2 {
+        assert_eq!(part.changes(0), 0);
+        assert!(part.take(0).expect("taken").is_some());
+    }
+    // Asked while there is none, and answered: the unit that comes now is the first of another description.
+    assert_eq!(part.changes(0), 0);
+    go.send(()).expect("it waits");
+    out(&part, 2);
+    assert!(part.take(0).expect("not yet").is_none());
+    assert_eq!(part.changes(0), 1);
+    assert!(part.take(0).expect("taken").is_some());
+}
