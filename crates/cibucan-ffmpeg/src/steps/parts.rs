@@ -2479,7 +2479,7 @@ impl Filter {
             time_base.numerator(),
             time_base.denominator().max(1)
         );
-        graph_of("buffer", &args, "buffersink", &spec)
+        graph_of("buffer", &args, "buffersink", &by_fields(&spec))
     }
 
     fn graph_for_sound(
@@ -2660,6 +2660,18 @@ fn graph_of(
     graph.output("in", 0)?.input("out", 0)?.parse(spec)?;
     graph.validate()?;
     Ok(graph)
+}
+
+/// `spec` with every scale in it taking the two fields of a picture that says it has them each by itself.
+fn by_fields(spec: &str) -> String {
+    let steps = spec.split(',').map(|step| {
+        if step.starts_with("scale=") {
+            format!("{step}:interl=-1")
+        } else {
+            step.to_string()
+        }
+    });
+    steps.collect::<Vec<_>>().join(",")
 }
 
 impl Part for Filter {
