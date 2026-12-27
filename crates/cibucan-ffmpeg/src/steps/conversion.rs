@@ -363,8 +363,8 @@ pub(crate) fn run(
             let bytes = unit.bytes(0).unwrap_or(&[]);
             written |= !bytes.is_empty();
             output.write_all(bytes).map_err(unwritten)?;
+            output.flush().map_err(unwritten)?;
         }
-        output.flush().map_err(unwritten)?;
         if pipeline.over() {
             break;
         }

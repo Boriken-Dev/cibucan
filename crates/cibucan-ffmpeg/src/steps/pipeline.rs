@@ -239,13 +239,14 @@ impl Pipeline {
         }
     }
 
-    /// The next unit of its first output, when it has one now.
+    /// The next unit of its first output, when it has one now. It is given as soon as it is made: no more is done
+    /// before than it takes.
     ///
     /// # Errors
     ///
     /// Why the run failed.
     pub(crate) fn next_unit(&mut self) -> Result<Option<Unit>, ProviderError> {
-        self.pump()?;
+        self.pump_until(true)?;
         // Nobody of a run of parts feeds it from outside: what its parts ask is heard by them alone.
         self.asks.clear();
         let unit = self.ready.first_mut().and_then(VecDeque::pop_front);
@@ -285,12 +286,25 @@ impl Pipeline {
         self.parts.len() - 1
     }
 
+    /// Whether its first output has a unit to be taken.
+    fn has_one(&self) -> bool {
+        self.ready.first().is_some_and(|ready| !ready.is_empty())
+    }
+
     /// Moves what can move between parts and into the run's outputs. Answers whether anything moved.
     fn pump(&mut self) -> Result<bool, ProviderError> {
+        self.pump_until(false)
+    }
+
+    /// The same, but only until its first output has a unit, when `first` says so.
+    fn pump_until(&mut self, first: bool) -> Result<bool, ProviderError> {
         if let Some(error) = &self.failed {
             return Err(ProviderError::new(error.status, error.message()));
         }
-        let outcome = self.pump_inner();
+        if first && self.has_one() {
+            return Ok(false);
+        }
+        let outcome = self.pump_inner(first);
         self.watched.set(|| self.state());
         if let Err(error) = &outcome {
             self.failed = Some(ProviderError::new(error.status, error.message()));
@@ -298,7 +312,7 @@ impl Pipeline {
         outcome
     }
 
-    fn pump_inner(&mut self) -> Result<bool, ProviderError> {
+    fn pump_inner(&mut self, first: bool) -> Result<bool, ProviderError> {
         let mut any = false;
         loop {
             for part in &self.parts {
@@ -457,6 +471,9 @@ impl Pipeline {
                 return Ok(any);
             }
             any = true;
+            if first && self.has_one() {
+                return Ok(any);
+            }
         }
     }
 }
@@ -742,4 +759,91 @@ pub(crate) fn part_of(
         return Ok(Box::new(Join::new(essence, 1, wake)?));
     }
     Err(unknown())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use cibucan::unit::unit_of_vec;
+
+    use super::*;
+
+    /// A part with no end of units, each counted as it is made.
+    struct Endless(Arc<AtomicU32>);
+
+    impl Part for Endless {
+        fn described(&mut self, _input: u32, _description: &Map) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+            Ok(Some(unit))
+        }
+        fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
+            let made = self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(unit_of_vec(alloc::vec![made as u8])))
+        }
+        fn ended(&self, _output: u32) -> bool {
+            false
+        }
+        fn describe(&self, _output: u32) -> Option<Map> {
+            Some(Map::new())
+        }
+    }
+
+    /// A part that hands units on, one at a time.
+    struct HandsOn(Option<Unit>);
+
+    impl Part for HandsOn {
+        fn described(&mut self, _input: u32, _description: &Map) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
+            if self.0.is_some() {
+                return Ok(Some(unit));
+            }
+            self.0 = Some(unit);
+            Ok(None)
+        }
+        fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
+            Ok(self.0.take())
+        }
+        fn ended(&self, _output: u32) -> bool {
+            false
+        }
+        fn describe(&self, _output: u32) -> Option<Map> {
+            Some(Map::new())
+        }
+    }
+
+    #[test]
+    fn a_unit_is_given_before_more_is_made_than_it_takes() {
+        let made = Arc::new(AtomicU32::new(0));
+        let mut run = Pipeline::of_parts(
+            alloc::vec![
+                Box::new(Endless(Arc::clone(&made))),
+                Box::new(HandsOn(None)),
+            ],
+            alloc::vec!["endless".to_string(), "hands on".to_string()],
+            &[((0, 0), (1, 0))],
+            Arc::new(|| {}),
+        );
+        for at in 0..100u32 {
+            let unit = run.next_unit().expect("it runs").expect("a unit");
+            assert_eq!(unit.bytes(0), Some(&[at as u8][..]));
+            // One is in the hand of the part after it, one waits for its turn.
+            let ahead = made.load(Ordering::SeqCst) - (at + 1);
+            assert!(
+                ahead <= 2,
+                "{ahead} more were made before unit {at} was given"
+            );
+        }
+    }
 }
