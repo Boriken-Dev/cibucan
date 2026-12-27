@@ -186,7 +186,9 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 
 - An encoded picture is held to `rotation` 0, 4:2:0 of 8 bits (`nv12` for a device's encoder) and the limits, by
   `filter.picture`; one handed on keeps its turn and shape. Only pictures marked interlaced are deinterlaced.
-- Only a transport stream has its setup in the stream, so only there an encoder opens anew at a new size.
+- Only a transport stream has its setup in the stream, so only there an encoder opens anew at a new size. MP4 and
+  Matroska keep the size and pixel shape of the first pictures: later ones are fitted into it, whole, with black
+  beside or above.
 - A transport stream of several sounds waits 2 s for one that is quiet, not the muxer's 10.
 - A track that was away is placed where the others are when it comes back.
 - `Encoding::device` (`OnDevice`; the words `device=`, `decoder=`, `which=`) names the one encoder tried and where the

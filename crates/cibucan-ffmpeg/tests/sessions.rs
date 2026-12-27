@@ -4,6 +4,7 @@
 #![cfg(feature = "library")]
 
 use core::time::Duration;
+use std::io::Write as _;
 
 use cibucan_ffmpeg::steps::Library;
 use cibucan_ffmpeg::steps::sample::{self, Probed, Sample};
@@ -134,7 +135,16 @@ fn a_picture_marked_to_be_turned_is_upright_when_encoded_and_keeps_its_mark_when
 }
 
 #[test]
-fn a_size_that_changes_goes_on_in_a_transport_stream_and_ends_an_mp4_in_words() {
+fn a_size_that_changes_goes_on_in_a_transport_stream_and_in_an_mp4_at_its_first_size() {
+    let h264 = ["libx264", "libopenh264"];
+    if h264
+        .iter()
+        .all(|name| ffmpeg_next::encoder::find_by_name(name).is_none())
+    {
+        // Written to the error stream itself, which is not held back from a test that passes.
+        let _ = writeln!(std::io::stderr(), "not run: there is no {h264:?} here");
+        return;
+    }
     let input = made(&silent(Sample {
         then: Some((160, 120)),
         ..Sample::new(TS, 320, 240)
@@ -149,11 +159,11 @@ fn a_size_that_changes_goes_on_in_a_transport_stream_and_ends_an_mp4_in_words() 
     assert_eq!(tracks[0].sizes, changes);
     assert_eq!(tracks[0].count, 50);
 
-    for mode in ["library", "worker"] {
-        let to_mp4 = spec(&from, &typed(MP4, "avc1"), limits());
-        let why = session(&engine(mode, "off"), to_mp4, &input).expect_err("ended");
-        assert!(why.contains("takes no other size"), "{mode}: {why}");
-    }
+    // An MP4 says its size once: the later pictures are fitted into the first.
+    let to_mp4 = spec(&from, &typed(MP4, "avc1"), limits());
+    let tracks = converted(&to_mp4, &input);
+    assert_eq!(tracks[0].sizes, [(320, 240)]);
+    assert_eq!(tracks[0].count, 50);
 }
 
 #[test]

@@ -2312,6 +2312,42 @@ pub(crate) fn sound_graph(holds: &[Limit], rate: u32, channels: u32) -> String {
     }
 }
 
+/// The size and pixel shape of the first pictures a filter gave.
+#[derive(Debug, Clone, Copy)]
+struct Size {
+    width: u32,
+    height: u32,
+    aspect: Option<(u32, u32)>,
+}
+
+/// The steps that bring pictures of `width` by `height`, their pixels `aspect`, into `kept`: whole and in the shape
+/// they are shown in, with black beside or above what that does not fill.
+fn fitted_into(kept: Size, (width, height): (u32, u32), aspect: Option<(u32, u32)>) -> String {
+    let (across, down) = aspect.unwrap_or((1, 1));
+    let (kept_across, kept_down) = kept.aspect.unwrap_or((1, 1));
+    // How wide the picture is for its height, in pixels of the kept shape, as a fraction.
+    let wide = u128::from(width) * u128::from(across) * u128::from(kept_down);
+    let high = u128::from(height) * u128::from(down.max(1)) * u128::from(kept_across.max(1));
+    let (most_wide, most_high) = (u128::from(kept.width), u128::from(kept.height));
+    let (inner_wide, inner_high) = if most_high * wide <= most_wide * high.max(1) {
+        (most_high * wide / high.max(1), most_high)
+    } else {
+        (most_wide, most_wide * high / wide.max(1))
+    };
+    let inner_wide = ((inner_wide + 1) & !1).clamp(2, most_wide.max(2));
+    // The black above is a multiple of four lines, so that each field stays the field it was.
+    let inner_high = most_high - (most_high.saturating_sub(inner_high) / 8) * 8;
+    format!(
+        "scale={inner_wide}:{inner_high},pad={}:{}:{}:{},setsar={}",
+        kept.width,
+        kept.height,
+        ((most_wide - inner_wide) / 2) & !1,
+        (most_high - inner_high) / 2,
+        kept.aspect
+            .map_or_else(|| "0".to_string(), |(a, d)| format!("{a}/{d}"))
+    )
+}
+
 /// Pictures or sound through a graph of filters.
 pub(crate) struct Filter {
     picture: bool,
@@ -2320,6 +2356,9 @@ pub(crate) struct Filter {
     fallback: Colour,
     /// What a picture's sides are made whole multiples of, for an encoder that takes no other.
     multiples: Option<u32>,
+    /// Whether pictures of a new size are brought into the size of the first.
+    keeps_size: bool,
+    first: Option<Size>,
     input: Option<Map>,
     graph: Option<filter::Graph>,
     out: VecDeque<Unit>,
@@ -2343,6 +2382,8 @@ impl Filter {
             holds,
             fallback,
             multiples: None,
+            keeps_size: false,
+            first: None,
             input: None,
             graph: None,
             out: VecDeque::with_capacity(ROOM),
@@ -2362,6 +2403,13 @@ impl Filter {
     /// edge, and a picture made smaller is made the nearest multiples.
     pub(crate) fn in_multiples(mut self, of: u32) -> Filter {
         self.multiples = Some(of);
+        self
+    }
+
+    /// The same filter, which goes on giving pictures of the size and pixel shape of its first, whatever comes: for
+    /// an encoder whose setup is said once.
+    pub(crate) fn in_its_first_size(mut self) -> Filter {
+        self.keeps_size = true;
         self
     }
 
@@ -2386,15 +2434,37 @@ impl Filter {
         frame: &frame::Video,
         time_base: Rational,
     ) -> Result<filter::Graph, ffmpeg::Error> {
-        let spec = picture_graph(
-            &self.holds,
+        let turn = turn_now(&self.holds, self.input_rotation());
+        let aspect = raw::frame_pixel_aspect(frame);
+        // With a size to keep, that is what sizes the picture, and no limit on it does.
+        let sized = |limit: &Limit| {
+            limit.property == picture_property::WIDTH || limit.property == picture_property::HEIGHT
+        };
+        let holds: Vec<Limit> = self
+            .holds
+            .iter()
+            .filter(|limit| self.first.is_none() || !sized(limit))
+            .cloned()
+            .collect();
+        let mut spec = picture_graph(
+            &holds,
             frame.width(),
             frame.height(),
             self.source_rate(),
-            raw::frame_pixel_aspect(frame),
-            turn_now(&self.holds, self.input_rotation()),
-            self.multiples,
+            aspect,
+            turn,
+            self.multiples.filter(|_| self.first.is_none()),
         );
+        if let Some(first) = self.first {
+            let turned = match turn {
+                90 | 270 => (
+                    (frame.height(), frame.width()),
+                    aspect.map(|(across, down)| (down, across)),
+                ),
+                _ => ((frame.width(), frame.height()), aspect),
+            };
+            spec = format!("{spec},{}", fitted_into(first, turned.0, turned.1));
+        }
         // The shape of a pixel goes in, so the filters keep the shown shape and say it of what they give.
         let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
         let args = format!(
@@ -2469,6 +2539,13 @@ impl Filter {
             }
             let time_base = sink.sink().time_base();
             let fresh = core::mem::take(&mut self.fresh);
+            if self.picture && self.keeps_size && self.first.is_none() {
+                self.first = Some(Size {
+                    width: self.picture_frame.width(),
+                    height: self.picture_frame.height(),
+                    aspect: raw::frame_pixel_aspect(&self.picture_frame),
+                });
+            }
             let unit = if self.picture {
                 if fresh {
                     let rate = self
