@@ -650,6 +650,12 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
         },
     }
     push(muxer(&container).ok_or_else(|| Refusal::Container(container.clone()))?);
+    // One of several sounds that goes quiet or away holds the others back this long, in microseconds, and not the
+    // muxer's ten seconds.
+    let every = spec.every_sound.unwrap_or(settings.every_sound);
+    if every && container == container::MPEG_TS && !blank(spec) && !pictureless(spec) {
+        push(&["-max_interleave_delta", "2000000"]);
+    }
     if container == container::MP4 {
         // Fragmented, since a plain MP4 needs to seek back to its start.
         // What says what the streams are is written first: at once when

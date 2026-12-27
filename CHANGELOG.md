@@ -130,6 +130,7 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: a live input of which nothing decodes gave nothing for ever instead of failing the session.
 - `cibucan-ffmpeg`: a system's decoder that took a live stream's packets and gave no picture was never left for
   FFmpeg's own.
+- `cibucan-ffmpeg`: one of several sounds that stopped held a transport stream back for ten seconds.
 - `cibucan-ffmpeg`: x264 and x265 made groups whose first picture is not IDR, so a segment cut there needed the one
   before it.
 - `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture

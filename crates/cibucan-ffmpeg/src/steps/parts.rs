@@ -4401,6 +4401,12 @@ impl Join {
         {
             options.set(name, &value);
         }
+        // One of several sounds that goes quiet or away holds the others back this long, in microseconds, and not
+        // the muxer's ten seconds.
+        let sounds = inputs().filter(|input| input.medium == medium::SOUND);
+        if self.container == "mpegts" && sounds.count() > 1 {
+            options.set("max_interleave_delta", "2000000");
+        }
         output
             .write_header_with(options)
             .map_err(|why| failed("the container's head could not be written", why))?;
