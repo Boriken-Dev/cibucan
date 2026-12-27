@@ -99,9 +99,12 @@ impl Timeline {
         let given = at;
         let at = at.rescale(base, self.base);
         let last = self.last[track];
+        // Ahead is measured from the furthest of all tracks: one that was away a while comes back where the others are.
+        let furthest = self.last.iter().flatten().max().copied();
         let jumped = last.is_some_and(|last| {
             let from = at + self.shift.unwrap_or(0);
-            from < last - ticks(JUMP_BACK_SECONDS) || from > last + ticks(JUMP_AHEAD_SECONDS)
+            from < last - ticks(JUMP_BACK_SECONDS)
+                || from > furthest.unwrap_or(last) + ticks(JUMP_AHEAD_SECONDS)
         });
         let placed = match (self.clock, jumped, last) {
             // A clock that is kept is the input's, and going forward is what a clock does.
@@ -376,6 +379,19 @@ mod tests {
         assert_eq!(place(PICTURE, 3_000), 99_006);
         assert_eq!(place(PICTURE, 6_003), 102_009);
         assert_eq!(place(SOUND, 1_500), 97_506);
+    }
+
+    #[test]
+    fn a_track_that_was_away_comes_back_where_the_others_are() {
+        let base = Rational(1, 90_000);
+        let mut timeline = Timeline::new(Clock::Counted, base, 2);
+        let mut place = |track, at| timeline.place(track, at, base).expect("placed");
+        assert_eq!((place(PICTURE, 0), place(SOUND, 0)), (0, 0));
+        // The sound stops, and the picture goes on for a minute.
+        for second in 1..=60 {
+            assert_eq!(place(PICTURE, second * 90_000), second * 90_000);
+        }
+        assert_eq!(place(SOUND, 60 * 90_000), 60 * 90_000);
     }
 
     #[test]

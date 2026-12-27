@@ -188,6 +188,7 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
   `filter.picture`; one handed on keeps its turn and shape. Only pictures marked interlaced are deinterlaced.
 - Only a transport stream has its setup in the stream, so only there an encoder opens anew at a new size.
 - A transport stream of several sounds waits 2 s for one that is quiet, not the muxer's 10.
+- A track that was away is placed where the others are when it comes back.
 - `Encoding::device` (`OnDevice`; the words `device=`, `decoder=`, `which=`) names the one encoder tried and where the
   picture is decoded; the filters work in memory. Black pictures made for sound are the processor's.
 - A track is left out when it shows nothing for `PATIENCE`; one of which nothing decodes fails the session.
@@ -222,6 +223,7 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - The tests that use `tests/support/broadcast.rs` (feature `library`) make broadcasts and read them back with the
   libraries alone, and convert them in the modes `library` and `worker`; `CIBUCAN_TEST_FFMPEG` adds `command`,
   `CIBUCAN_TEST_MODES` keeps some. Without `libx264` they say what they did not try.
+- The command takes a stream that returns after 10 s for a jump of the input's clock.
 - `CIBUCAN_FFMPEG_WATCH=<seconds>` prints every so often what each thread of the steps is doing (`steps::doing`),
   for a run that stops.
 - Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in
