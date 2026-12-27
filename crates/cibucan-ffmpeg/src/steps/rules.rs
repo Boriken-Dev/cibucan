@@ -227,6 +227,23 @@ pub(crate) fn rate_of(stated: Rational, times: &[i64]) -> Rational {
         })
 }
 
+/// The rate MPEG-2 writes for pictures that come at `rate`. Its stream says one of [`USUAL`], times one to four over
+/// one to thirty-two, and its encoder, which reads the rate from its time base, takes no other: `rate` where it is
+/// one, else the next usual one.
+pub(crate) fn mpeg_rate(rate: Rational) -> Rational {
+    let (of, per) = (i64::from(rate.numerator()), i64::from(rate.denominator()));
+    let said = USUAL.iter().any(|usual| {
+        let (times_of, times_per) = (i64::from(usual.numerator()), i64::from(usual.denominator()));
+        (1..=4).any(|up| (1..=32).any(|down| of * times_per * down == times_of * up * per))
+    });
+    if said {
+        return rate;
+    }
+    // A rate written short, as 29.97 is for 30000/1001, is that one.
+    let enough = |usual: &&Rational| f64::from(**usual) >= f64::from(rate) * 0.999;
+    *USUAL.iter().find(enough).unwrap_or(&USUAL[USUAL.len() - 1])
+}
+
 /// The bit rate, in kbit/s, a picture of `width` by `height` at `rate` pictures a second is given when none is
 /// asked for: three bits a second for each pixel of H.264 at thirty pictures a second (2.8 Mbit/s at 720p, 6.2 at
 /// 1080p), more for more pictures by the root of how many more, and less for the codecs that need less.
@@ -248,6 +265,17 @@ mod tests {
     /// The picture's and a sound's places among a conversion's tracks.
     const PICTURE: usize = 0;
     const SOUND: usize = 1;
+
+    #[test]
+    fn mpeg2_is_given_a_rate_its_stream_can_say() {
+        for (of, per) in [(30_000, 1001), (25, 1), (15, 1), (12, 1), (120, 1)] {
+            assert_eq!(mpeg_rate(Rational(of, per)), Rational(of, per));
+        }
+        // One it cannot is the next usual one, and a rate written short is the one it is short for.
+        assert_eq!(mpeg_rate(Rational(2997, 100)), Rational(30_000, 1001));
+        assert_eq!(mpeg_rate(Rational(17, 1)), Rational(24_000, 1001));
+        assert_eq!(mpeg_rate(Rational(90_000, 1)), USUAL[USUAL.len() - 1]);
+    }
 
     #[test]
     fn a_picture_with_no_bitrate_asked_is_given_one_for_its_size() {
