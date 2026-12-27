@@ -132,6 +132,7 @@ All notable changes to this project are documented here. The format is based on
   FFmpeg's own.
 - `cibucan-ffmpeg`: one of several sounds that stopped held a transport stream back for ten seconds.
 - `cibucan-ffmpeg`: a track back after more than ten seconds was moved to where it had left off.
+- `cibucan-ffmpeg`: a picture handed on into MP4 by the command was 60 ms off its sound when the sound was encoded.
 - `cibucan-ffmpeg`: x264 and x265 made groups whose first picture is not IDR, so a segment cut there needed the one
   before it.
 - `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture
