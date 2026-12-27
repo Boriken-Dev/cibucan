@@ -119,6 +119,8 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
     square pixels (720x576 at 64:45 to a width of 640 is 640x360); else its `pixel_aspect` is carried.
   - `decode` that passes damage over and has given nothing after 600 packets fails the run (a live input has no end
     to say it at).
+  - A system's decoder that has given nothing after 150 packets is left for FFmpeg's own, which is given the same
+    packets.
   - `mpeg2video` reads its rate from its time base and takes only those MPEG-2 writes, so `encode` counts in pictures
     of the next such rate at or above theirs and gives its packets on the pictures' clock.
   - Split says a track's `pixel_aspect` (the container's, else the stream's), `rotation` (its display matrix, to

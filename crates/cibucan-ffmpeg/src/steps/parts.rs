@@ -1330,6 +1330,10 @@ const NOTHING: u64 = 600;
 /// Packets kept since the last one a decoder can begin at, to give a decoder in memory if the device fails.
 const KEPT: usize = 600;
 
+/// Packets a decoder of the system's takes without giving a picture before FFmpeg's own is given them: more than any
+/// holds back, and fewer than are kept.
+const SYSTEM_PROVEN: usize = 150;
+
 /// Decode, in memory or on a device; on a device that fails it decodes on in memory from the last place a decoder
 /// can begin at, dropping what was already given.
 pub(crate) struct Decode {
@@ -1371,6 +1375,9 @@ pub(crate) struct Decode {
     /// A test's device that fails at this packet.
     #[cfg(test)]
     pub(crate) fail_at: Option<u64>,
+    /// A test's decoder of the system's that takes every packet and gives nothing.
+    #[cfg(test)]
+    pub(crate) mute_system: bool,
     /// Packets sent to the decoder.
     sent: u64,
     /// Whether every packet since the last place to begin at is kept.
@@ -1412,6 +1419,8 @@ impl Decode {
             kept_limit: KEPT,
             #[cfg(test)]
             fail_at: None,
+            #[cfg(test)]
+            mute_system: false,
             sent: 0,
             kept_whole: true,
             gap_next: false,
@@ -1675,6 +1684,10 @@ impl Decode {
                 }
                 None => return Ok(()),
             };
+            #[cfg(test)]
+            if self.mute_system && self.unproven && received.is_ok() {
+                continue;
+            }
             match received {
                 Ok(()) => {}
                 Err(error) if again(&error) => return Ok(()),
@@ -1889,6 +1902,11 @@ impl Part for Decode {
             }
         }
         self.drain()?;
+        // One of the system's that was given this many and gave nothing is not going to, and may never be told the
+        // end: FFmpeg's own is given what was kept for it.
+        if self.unproven && self.kept.len() >= SYSTEM_PROVEN {
+            self.fall_back(&ffmpeg::Error::Other { errno: EAGAIN })?;
+        }
         Ok(None)
     }
 

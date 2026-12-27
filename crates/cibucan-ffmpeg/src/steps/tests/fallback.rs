@@ -38,6 +38,43 @@ fn decode_on_device() -> Option<Decode> {
 }
 
 #[test]
+fn a_decoder_of_the_systems_that_gives_nothing_is_left_for_ffmpegs_own() {
+    cibucan::testing::within(600, || {
+        let made = sample::make(
+            library(),
+            &Sample {
+                pictures: 200,
+                sound: false,
+                encoder: Some("mpeg2video".to_string()),
+                ..Sample::new("video/mp2t", 320, 180)
+            },
+        )
+        .expect("a sample");
+        let (described, packets) = tracks_of(&made).into_iter().next().expect("a track");
+        // One that opens, takes every packet and gives nothing, with no end said.
+        let mut decode = Decode::trying_system(&["mpeg2video"]).over_damage();
+        decode.mute_system = true;
+        decode.described(0, &described).expect("described");
+        // A live input: its end, which would say the same, never comes.
+        let mut pictures = Vec::new();
+        for packet in packets {
+            let mut unit = Some(packet);
+            while let Some(held) = unit.take() {
+                unit = decode.put(0, held).expect("put");
+                while let Some(picture) = decode.take(0).expect("taken") {
+                    pictures.push(picture.start());
+                }
+            }
+        }
+        assert!(pictures.len() > 150, "{} pictures", pictures.len());
+        assert!(
+            pictures.windows(2).all(|pair| pair[0] < pair[1]),
+            "from the first on: {pictures:?}"
+        );
+    });
+}
+
+#[test]
 fn a_decoder_that_leaves_its_device_replays_every_packet_and_says_the_change() {
     cibucan::testing::within(600, || {
         let Some(mut decode) = decode_on_device() else {
