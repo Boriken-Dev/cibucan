@@ -2024,6 +2024,12 @@ pub(crate) fn give_captions(frame: &mut frame::Video, captions: &[u8]) {
     }
 }
 
+/// Says how long a picture is shown, in ticks of its time base.
+pub(crate) fn set_frame_lasts(frame: &mut frame::Video, lasts: i64) {
+    // SAFETY: a plain write of a field of the frame borrowed mutably.
+    unsafe { (*frame.as_mut_ptr()).duration = lasts };
+}
+
 /// The shape of a pixel a picture says.
 pub(crate) fn frame_pixel_aspect(frame: &frame::Video) -> Option<(u32, u32)> {
     // SAFETY: a plain read of the frame's field.

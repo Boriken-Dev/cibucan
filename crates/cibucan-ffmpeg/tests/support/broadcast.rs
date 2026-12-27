@@ -530,6 +530,16 @@ impl Muxer {
 /// The transport stream of `units`, whose program map lists, from each time on, the streams that `maps` says. A unit
 /// of a stream the map does not then list is left out.
 pub fn transport(maps: &[(i64, Vec<Listed>)], units: &[Unit]) -> Vec<u8> {
+    transport_moved(maps, units, |_| 0)
+}
+
+/// The same, each unit stamped as many ticks later than its own time as `moved` says, in the 33 bits a stamp has:
+/// they are sent in the order of their own times, so that a clock may jump between two of them.
+pub fn transport_moved(
+    maps: &[(i64, Vec<Listed>)],
+    units: &[Unit],
+    moved: impl Fn(&Unit) -> i64,
+) -> Vec<u8> {
     let mut units = units.to_vec();
     units.sort_by_key(|unit| unit.dts);
     let mut muxer = Muxer {
@@ -551,7 +561,13 @@ pub fn transport(maps: &[(i64, Vec<Listed>)], units: &[Unit]) -> Vec<u8> {
             tabled = unit.dts;
         }
         if let Some(stream) = streams.iter().find(|stream| stream.pid == unit.pid) {
-            muxer.unit(unit, *stream);
+            let by = moved(unit);
+            let stamped = Unit {
+                pts: unit.pts + by,
+                dts: unit.dts + by,
+                ..unit.clone()
+            };
+            muxer.unit(&stamped, *stream);
         }
     }
     muxer.out

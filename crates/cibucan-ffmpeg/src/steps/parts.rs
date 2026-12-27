@@ -28,7 +28,10 @@ use ffmpeg::{
 use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
-use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, mpeg_rate, rate_of};
+use super::rules::{
+    Clock, JUMP_AHEAD_SECONDS, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, mpeg_rate,
+    rate_of,
+};
 use super::sets::with_sets;
 use crate::arguments::{BLANK, Keyframes, fitted_to_multiples};
 use crate::library::told;
@@ -718,6 +721,9 @@ const EARLY: usize = 512;
 /// none.
 const LEADING: u32 = 600;
 
+/// How far a transport stream's clock goes before it is at zero again: the 33 bits of a stamp.
+const TURN: i64 = 1 << 33;
+
 /// Split: one input of a container's bytes; outputs, once it has read the container's head: its main picture track
 /// first, its main sound track second, then the others in the container's order. Its packets are placed on the
 /// clock `Reading::clock` says, one for all its tracks.
@@ -972,6 +978,8 @@ fn split(
     // When the picture the clock begins with is shown: one after it that is shown before it needs what came before
     // the stream was joined, and cannot be decoded.
     let mut begins_at: Option<i64> = None;
+    let stamped = input.format().name() == "mpegts";
+    let mut turn = (!stamped).then_some(0);
     {
         let mut state = shared.state();
         state.outputs = outputs;
@@ -1000,6 +1008,14 @@ fn split(
                 None => {}
             }
         }
+        // The libraries put the last minute before a stream's clock is at zero again below zero, where an output that
+        // keeps the clock has no place for it: it is put where the stream says.
+        let decoded = packet.dts().or(packet.pts());
+        turn = turn.or(decoded.map(|at| if at < -90_000 { TURN } else { 0 }));
+        if let Some(turn) = turn.filter(|turn| *turn != 0) {
+            packet.set_pts(packet.pts().map(|shown| shown + turn));
+            packet.set_dts(packet.dts().map(|decoded| decoded + turn));
+        }
         if leading && place == 0 {
             led += 1;
             if packet.is_key() || led > LEADING {
@@ -1017,7 +1033,9 @@ fn split(
                 continue;
             }
         }
-        let at = if by_shown && place == 0 {
+        // Where the clock jumps, pictures sent after the first over it are shown before it: once begun, they are placed
+        // in the order they are sent in.
+        let at = if by_shown && place == 0 && !timeline.begun() {
             packet.pts().or(packet.dts())
         } else {
             packet.dts().or(packet.pts())
@@ -2369,6 +2387,8 @@ pub(crate) struct Filter {
     /// Captions of pictures put into a graph that gives fewer of them, each with when, in microseconds: the next
     /// picture given carries those of one that was dropped.
     captions: VecDeque<(i64, Vec<u8>)>,
+    /// When the last picture put into such a graph is shown, in microseconds.
+    last_put: Option<i64>,
     /// What its output said, each from the unit it begins at.
     telling: Telling,
     /// The graph is new: its first frame says the output's description again, a change only if it differs.
@@ -2395,6 +2415,7 @@ impl Filter {
             finished: false,
             flushed: false,
             captions: VecDeque::new(),
+            last_put: None,
             telling: Telling::default(),
             fresh: true,
             timing: Timing::new("filter"),
@@ -2622,6 +2643,31 @@ impl Filter {
         self.fresh = true;
         Ok(())
     }
+
+    /// Makes way for a picture shown at `at`, in microseconds, in a graph that holds a rate. That graph gives the
+    /// last picture again for as long as none comes, and gives none where the clock went back: it is ended when the
+    /// clock jumped, or when no picture came for a second and the rate is not one to be made whatever comes. The
+    /// captions that wait have waited no longer for it.
+    fn follow(&mut self, at: i64) -> Result<(), ProviderError> {
+        let made = |limit: &Limit| {
+            limit.property == picture_property::FRAME_RATE
+                && limit.compare == cibucan::model::compare::EXACTLY
+        };
+        let ahead = if self.holds.iter().any(made) {
+            JUMP_AHEAD_SECONDS
+        } else {
+            1
+        };
+        let jumped = |last: &i64| at - last > ahead * 1_000_000 || last - at > 1_000_000;
+        let last = self.last_put.replace(at);
+        if let Some(last) = last.filter(jumped) {
+            self.retire()?;
+            for (when, _) in &mut self.captions {
+                *when += at - last;
+            }
+        }
+        Ok(())
+    }
 }
 
 const MICROSECONDS: Rational = Rational(1, 1_000_000);
@@ -2750,11 +2796,17 @@ impl Part for Filter {
                 raw::set_frame_pixel_aspect(&mut frame, (aspect.width, aspect.height));
             }
             // A graph that drops pictures drops their captions with them: they are kept here for it.
-            if held_rate(&self.holds, self.source_rate()).is_some()
-                && let Some(captions) = raw::take_captions(&mut frame)
+            if let Some(rate) = held_rate(&self.holds, self.source_rate())
+                && let Some(at) = frame.pts()
             {
-                let at = frame.pts().unwrap_or(0).rescale(time_base, MICROSECONDS);
-                self.captions.push_back((at, without_padding(&captions)));
+                // Lasting one picture of the rate, the graph's last is given once at its end, however short it was.
+                let rate = Rational(1000, i32::try_from(rate).unwrap_or(i32::MAX));
+                raw::set_frame_lasts(&mut frame, 1i64.rescale(rate, time_base).max(1));
+                let at = at.rescale(time_base, MICROSECONDS);
+                self.follow(at)?;
+                if let Some(captions) = raw::take_captions(&mut frame) {
+                    self.captions.push_back((at, without_padding(&captions)));
+                }
             }
             if self.graph.is_none() {
                 self.graph = Some(
@@ -3930,6 +3982,13 @@ impl Part for Encode {
                     .is_some_and(|last| now <= last && last - now <= LATE_SECONDS * 1_000_000_000)
                 {
                     return Ok(None);
+                }
+                if self.last_ns.is_some_and(|last| now < last) {
+                    // The clock went back, and an encoder's pictures go forward: a new one begins there.
+                    self.begin_kept()?;
+                    if self.encoder.is_some() {
+                        self.finish_encoder()?;
+                    }
                 }
                 self.last_ns = Some(now);
             }

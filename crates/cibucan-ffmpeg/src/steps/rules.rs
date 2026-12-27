@@ -20,7 +20,10 @@ const EARLY_NS: i64 = 5_000_000;
 /// How far the input's clock may go back, or forward, between one frame and the next of the same track before it
 /// is taken to have jumped, in seconds. Less than that back is frames out of order, and less forward frames lost.
 const JUMP_BACK_SECONDS: i64 = 1;
-const JUMP_AHEAD_SECONDS: i64 = 10;
+pub(crate) const JUMP_AHEAD_SECONDS: i64 = 10;
+/// How long after one track came to a jump another may still come to it, in seconds: a picture is sent ahead of the
+/// sound that goes with it.
+const APART_SECONDS: i64 = 5;
 
 /// A clock counted in nanoseconds.
 pub(crate) const NANOSECONDS: Rational = Rational(1, 1_000_000_000);
@@ -47,6 +50,8 @@ pub(crate) struct Timeline {
     pub(crate) base: Rational,
     /// What is added to a time of the input, once there has been one.
     shift: Option<i64>,
+    /// What was added on the other side of the last jump, and until when on the output's clock a track may be there.
+    across: Option<(i64, i64)>,
     /// Where the first frame is put, in ticks of `base`.
     starts: i64,
     /// The last time each track was given, in ticks of `base`.
@@ -66,6 +71,7 @@ impl Timeline {
             clock,
             base,
             shift: None,
+            across: None,
             starts,
             last: alloc::vec![None; tracks],
         }
@@ -80,6 +86,11 @@ impl Timeline {
             let at = (at + primed).max(0).rescale(base, self.base);
             self.shift = Some(self.starts - at);
         }
+    }
+
+    /// Whether the output's clock has begun, apart from the input's.
+    pub(crate) fn begun(&self) -> bool {
+        self.shift.is_some()
     }
 
     /// Where on the output's clock something of `track` is that is at `at` on the input's, both in ticks of
@@ -101,11 +112,23 @@ impl Timeline {
         let last = self.last[track];
         // Ahead is measured from the furthest of all tracks: one that was away a while comes back where the others are.
         let furthest = self.last.iter().flatten().max().copied();
-        let jumped = last.is_some_and(|last| {
-            let from = at + self.shift.unwrap_or(0);
-            from < last - ticks(JUMP_BACK_SECONDS)
-                || from > furthest.unwrap_or(last) + ticks(JUMP_AHEAD_SECONDS)
-        });
+        let jumps = |shift: i64| {
+            last.is_some_and(|last| {
+                let from = at + shift;
+                from < last - ticks(JUMP_BACK_SECONDS)
+                    || from > furthest.unwrap_or(last) + ticks(JUMP_AHEAD_SECONDS)
+            })
+        };
+        let mut jumped = jumps(self.shift.unwrap_or(0));
+        if jumped
+            && let Some((shift, until)) = self.across
+            && at + shift <= until
+            && !jumps(shift)
+        {
+            // Another track came to the jump first: until all have, each is on its own side of it.
+            self.across = self.shift.replace(shift).map(|shift| (shift, until));
+            jumped = false;
+        }
         let placed = match (self.clock, jumped, last) {
             // A clock that is kept is the input's, and going forward is what a clock does.
             (Clock::Kept, true, Some(last)) if at < last => {
@@ -115,7 +138,8 @@ impl Timeline {
             (_, true, Some(last)) => {
                 // It goes on a frame after where it was.
                 let on = last + 1i64.rescale(Rational(1, 30), self.base).max(1);
-                self.shift = Some(on - at);
+                let until = on + ticks(APART_SECONDS);
+                self.across = self.shift.replace(on - at).map(|shift| (shift, until));
                 on
             }
             (_, _, _) => at + *self.shift.get_or_insert(self.starts - at),
@@ -160,7 +184,10 @@ impl Marks {
             Keyframes::Source | Keyframes::Found { .. } => of_the_source,
             Keyframes::Counted => {
                 let due = since >= self.counted * GRID_NS;
-                self.counted += i64::from(due);
+                if due {
+                    // Two seconds without a picture want none after it.
+                    self.counted = since / GRID_NS + 1;
+                }
                 due
             }
             Keyframes::Clock { began_ms } => {
@@ -365,6 +392,17 @@ mod tests {
     }
 
     #[test]
+    fn one_key_frame_is_counted_after_a_time_without_pictures() {
+        let mut marks = Marks::new(Keyframes::Counted);
+        // A second of pictures, a minute of none, and four seconds.
+        let pictures = (0..30i64).chain(1830..1950);
+        let marked: alloc::vec::Vec<i64> = pictures
+            .filter(|picture| marks.marks(picture * 33_333_334, false))
+            .collect();
+        assert_eq!(marked, [0, 1830, 1860, 1920]);
+    }
+
+    #[test]
     fn an_output_that_does_not_keep_the_clock_counts_from_its_first_frame_across_a_jump() {
         let base = Rational(1, 90_000);
         let mut timeline = Timeline::new(Clock::Counted, base, 2);
@@ -379,6 +417,27 @@ mod tests {
         assert_eq!(place(PICTURE, 3_000), 99_006);
         assert_eq!(place(PICTURE, 6_003), 102_009);
         assert_eq!(place(SOUND, 1_500), 97_506);
+    }
+
+    #[test]
+    fn a_sound_that_comes_to_a_jump_after_the_picture_moves_neither() {
+        let base = Rational(1, 90_000);
+        for jump in [5_400_000, -5_400_000] {
+            let mut timeline = Timeline::new(Clock::Counted, base, 2);
+            // Two seconds of 25 pictures a second and of sound in frames of 32 ms: the picture jumps after half a
+            // second, and the sound half a second later.
+            let pictures = (0..50).map(|frame| (frame * 3_600, PICTURE, 45_000));
+            let sounds = (0..62).map(|frame| (frame * 2_880, SOUND, 90_000));
+            let mut sent: alloc::vec::Vec<(i64, usize, i64)> = pictures.chain(sounds).collect();
+            sent.sort_unstable();
+            for (at, track, jumps_at) in sent {
+                let jumped = if at >= jumps_at { jump } else { 0 };
+                let given = 8_000_000 + at + jumped;
+                let placed = timeline.place(track, given, base).expect("placed");
+                // The first picture over it is put a thirtieth of a second after the last, and all with it.
+                assert!((placed - at).abs() <= 600, "{jump}: {at} at {placed}");
+            }
+        }
     }
 
     #[test]

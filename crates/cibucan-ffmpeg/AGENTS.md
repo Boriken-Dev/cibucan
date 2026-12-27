@@ -117,7 +117,11 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
     turns the picture (`transpose`, or both flips) before it scales, so sizes are of the upright picture; it makes
     no other turn. A picture whose pixels are not square, scaled under a limit, is fitted in its shown shape in
     square pixels (720x576 at 64:45 to a width of 640 is 640x360); else its `pixel_aspect` is carried.
-    Where a `frame_rate` limit drops pictures, their captions (ATSC A/53) go on the next one given.
+    Where a `frame_rate` limit drops pictures, their captions (ATSC A/53) go on the next one given. Held `at_most`, a
+    second or more without a picture is given none; held `exactly`, up to ten seconds are filled with the last one.
+    A clock that goes back by more than a second: `filter.picture` goes on from there, and `encode` of pictures ends
+    its encoder and opens one anew. `split` hands on the input's times as they are, and a `join` writes forward only:
+    what comes after a clock went back is written a tick apart, unless the host moves its units.
     A picture kept in fields is scaled field by field.
   - `decode` that passes damage over and has given nothing after 600 packets fails the run (a live input has no end
     to say it at).
@@ -196,6 +200,10 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
   beside or above.
 - A transport stream of several sounds waits 2 s for one that is quiet, not the muxer's 10.
 - A track that was away is placed where the others are when it comes back.
+- A jump of the input's clock (back by over 1 s, ahead by over 10 s) is closed where the output counts for itself or
+  was told where it begins, each track on its own side of it for up to 5 s; less than that ahead is time without
+  pictures. On a kept clock (`keep_clock` alone) a jump ahead is in the output as it is, and one back ends the session
+  in words. A transport stream's clock that comes round to zero goes on, past its 33 bits.
 - Captions of pictures a `frame_rate` limit drops go on the next ones given, 31 pairs to a picture, without
   their padding. Those that waited 5 s are dropped, a picture's pairs together.
 - `Encoding::device` (`OnDevice`; the words `device=`, `decoder=`, `which=`) names the one encoder tried and where the
@@ -238,9 +246,17 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - The command writes a picture kept in two fields as whole pictures; the libraries mark the
   fields in H.264 and MPEG-2. HEVC and AV1 have whole pictures either way.
 - The command takes a stream that returns after 10 s for a jump of the input's clock.
+- The command fills a time without pictures with the last one under a `frame_rate` limit (`-fpsmax` makes a constant
+  rate, and FFmpeg refuses it with any other `-fps_mode`): on a kept clock that jumps ahead, all of the jump.
+- The command on a kept clock that goes back gives no picture and no error until the clock is again where it was; one
+  that goes back to over a minute before the stream began is taken for one that came round to zero, and goes on, by the
+  libraries as well.
+- The command on a kept clock gives nothing of the last minute before a transport stream's clock is at zero, when
+  joined in it. `-correct_ts_overflow 0` gives it, and is not asked for: with it no clock that goes back goes on.
 - Not handled, FFmpeg's: a PID whose codec changes keeps the codec first listed (nothing more of it comes out); an
   MP4 with negative composition offsets is read with its pictures late by the depth of their reordering. An ignored
-  test shows each of these, and two of the command's: the captions, and the stream that returns.
+  test shows each of these, and four of the command's: the captions, the stream that returns, and a kept clock that
+  jumps ahead or back.
 - `CIBUCAN_FFMPEG_WATCH=<seconds>` prints every so often what each thread of the steps is doing (`steps::doing`),
   for a run that stops.
 - Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in

@@ -146,6 +146,16 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: captions that came faster than the few pictures of a frame rate limit carry were ever later; the
   oldest are dropped after five seconds. The padding a broadcast sends between its captions took their room, so an
   ordinary one's were late at any limit; it is left out.
+- `cibucan-ffmpeg`: under a frame rate limit on the libraries, a time without pictures was filled with the last one: a
+  clock that is kept and jumped an hour forward cost an hour of them, encoded at once. None is given for it, and the
+  captions waiting then come on the pictures after it.
+- `cibucan-ffmpeg`: a time without pictures was followed by a key frame for each two seconds of it, one after another.
+- `cibucan-ffmpeg`: where the sound comes to a jump of the input's clock a little after the picture, as a broadcast sends
+  them, some of the pictures between were put out of their order and lost.
+- `cibucan-ffmpeg`: in a chain of steps, pictures whose clock went back were dropped by a frame rate limit, and by the
+  MPEG-2 encoder, until it was again where it had been; an encoder begins anew there.
+- `cibucan-ffmpeg`: a transport stream joined in the last minute before its clock comes round to zero gave nothing until
+  it had, on a kept clock, and began up to a minute early on the item's.
 - `cibucan-ffmpeg`: a picture kept in two fields was scaled as one, the fields running into each other.
 - `cibucan-ffmpeg`: the command deinterlaced every picture of an input said to be interlaced, the progressive ones too,
   and on a device none of an input nothing is said of; it deinterlaces those that are marked.
