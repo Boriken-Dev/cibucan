@@ -15,6 +15,7 @@ publish = false
 
 [workspace.dependencies]
 cibucan = { path = "crates/cibucan" }
+cibucan-captions = { path = "crates/cibucan-captions" }
 cibucan-media = { path = "crates/cibucan-media" }
 cibucan-kit = { path = "crates/cibucan-kit" }
 cibucan-ffmpeg = { path = "crates/cibucan-ffmpeg", default-features = false }

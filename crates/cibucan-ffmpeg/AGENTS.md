@@ -212,6 +212,9 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - Tests on a real FFmpeg: `CIBUCAN_TEST_FFMPEG=/usr/bin/ffmpeg cargo test -p cibucan-ffmpeg --test
   real_ffmpeg -- --ignored` (needs `ffprobe` beside it; `CIBUCAN_TEST_MODES=library,command` limits the modes). They
   make their inputs with what the build has, so an LGPL build passes.
+- The tests that use `tests/support/broadcast.rs` (feature `library`) make broadcasts and read them back with the
+  libraries alone, and convert them in the modes `library` and `worker`; `CIBUCAN_TEST_FFMPEG` adds `command`,
+  `CIBUCAN_TEST_MODES` keeps some. Without `libx264` they say what they did not try.
 - `CIBUCAN_FFMPEG_WATCH=<seconds>` prints every so often what each thread of the steps is doing (`steps::doing`),
   for a run that stops.
 - Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in
