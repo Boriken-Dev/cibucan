@@ -128,6 +128,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: a conversion that encodes sound, or a picture converted for its encoder, lost the memory of each
+  frame: about 14 MB for a minute of sound.
 - `cibucan-ffmpeg`: a change of the picture, in its size for one, could reach the encoder one picture late when it came
   just as the decoder's thread was asked for it.
 - `cibucan-ffmpeg`: MPEG-2 did not open on the libraries for pictures of a broadcast, whose clock is not their rate;
