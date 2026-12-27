@@ -28,7 +28,7 @@ use ffmpeg::{
 use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
-use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, rate_of};
+use super::rules::{Clock, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, mpeg_rate, rate_of};
 use super::sets::with_sets;
 use crate::arguments::{BLANK, Keyframes, fitted_to_multiples};
 use crate::library::told;
@@ -2779,12 +2779,27 @@ enum Encoder {
     Sound(encoder::audio::Encoder),
 }
 
+/// The clock of an encoder that counts in pictures of its own rate, against the pictures' own.
+#[derive(Debug, Clone, Copy)]
+struct Counted {
+    /// The encoder's time base: one picture.
+    own: Rational,
+    /// The pictures' time base.
+    base: Rational,
+    /// The time, in `base`, that `own` counts from.
+    from: i64,
+    /// The last picture given, in `own`.
+    last: Option<i64>,
+}
+
 /// What an encoder was given and gave: in all, and since it was opened.
 #[derive(Default)]
 struct Counts {
     made: u64,
     put_now: u64,
     made_now: u64,
+    /// The encoder's own clock, where it has one.
+    clock: Option<Counted>,
     /// A stand-in for an encoder that loses packets: whether the packet of this number is given.
     #[cfg(test)]
     gives: Option<fn(u64) -> bool>,
@@ -2805,6 +2820,12 @@ impl Counts {
             if self.gives.is_some_and(|gives| !gives(self.numbered - 1)) {
                 return Ok(());
             }
+        }
+        // Its packets go on with the pictures' times.
+        if let Some(clock) = self.clock {
+            packet.rescale_ts(clock.own, clock.base);
+            packet.set_pts(packet.pts().map(|at| at + clock.from));
+            packet.set_dts(packet.dts().map(|at| at + clock.from));
         }
         let unit = raw::packet_unit(packet)
             .ok_or_else(|| cibucan::error::internal("a packet does not fit a unit"))?;
@@ -3037,9 +3058,16 @@ impl Encode {
         if !on_device {
             made.set_format(format);
         }
-        made.set_time_base(self.time_base);
         let rate = self.rate_seen.or(picture.frame_rate).unwrap_or(30_000);
-        made.set_frame_rate(Some(Rational(i32::try_from(rate).unwrap_or(30_000), 1000)));
+        let said = Rational(i32::try_from(rate).unwrap_or(30_000), 1000);
+        let clock = (codec.id() == codec::Id::MPEG2VIDEO).then(|| Counted {
+            own: mpeg_rate(said).invert(),
+            base: self.time_base,
+            from: frame.pts().unwrap_or(0),
+            last: None,
+        });
+        made.set_time_base(clock.map_or(self.time_base, |clock| clock.own));
+        made.set_frame_rate(Some(clock.map_or(said, |clock| clock.own.invert())));
         let keyframe_ms = if self.asked.keyframe_ms == 0 {
             2000
         } else {
@@ -3184,6 +3212,7 @@ impl Encode {
         Colour::of_frame(frame).into_packets(&mut packets);
         self.description = Some(packets.to_map());
         self.encoder = Some(Encoder::Picture(opened));
+        self.counts.clock = clock;
         Ok(())
     }
 
@@ -3351,9 +3380,11 @@ impl Encode {
         if self.encoder.is_none() {
             self.open_picture(&first[0].0)?;
         }
-        for (frame, key) in first {
-            self.key_next = key;
-            self.give_picture(&frame)?;
+        for (mut frame, key) in first {
+            if self.on_its_clock(&mut frame) {
+                self.key_next = key;
+                self.give_picture(&frame)?;
+            }
         }
         Ok(())
     }
@@ -3413,6 +3444,21 @@ impl Encode {
         }
         self.change_at = Some(self.counts.made);
         Ok(())
+    }
+
+    /// Times `frame` on the encoder's own clock, where it has one, and answers whether it has a time there after the
+    /// last picture's: an encoder takes pictures in order, each after the last.
+    fn on_its_clock(&mut self, frame: &mut frame::Video) -> bool {
+        let (Some(clock), Some(came)) = (self.counts.clock.as_mut(), frame.pts()) else {
+            return true;
+        };
+        let at = (came - clock.from).rescale(clock.base, clock.own);
+        if clock.last.is_some_and(|last| at <= last) {
+            return false;
+        }
+        clock.last = Some(at);
+        frame.set_pts(Some(at));
+        true
     }
 
     /// Gives the encoder a picture. One of a device's or the system's may have no room until what it made is taken
@@ -3729,6 +3775,9 @@ impl Part for Encode {
             }
             if self.encoder.is_none() {
                 self.open_picture(&frame)?;
+            }
+            if !self.on_its_clock(&mut frame) {
+                return Ok(None);
             }
             self.give_picture(&frame)?;
         } else {
