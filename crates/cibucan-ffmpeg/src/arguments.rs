@@ -85,6 +85,8 @@ impl fmt::Display for Refusal {
 /// The least video is given when a total bitrate leaves less, in kilobits
 /// per second.
 pub(crate) const VIDEO_FLOOR_KBPS: u32 = 200;
+/// How coarsely `mpeg2video` quantizes when the command is told no rate, on the scale of `-q:v` (2 is finest).
+const MPEG2_QUANTIZER: &str = "6";
 /// When a picture a decoder can begin at is forced: every two seconds,
 /// which is how long a client that joins a shared stream waits for one.
 const KEYFRAMES: &str = "expr:gte(t,n_forced*2)";
@@ -560,6 +562,9 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
                     .map(String::as_str)
                     .collect::<Vec<_>>(),
             );
+        } else if encoder == "mpeg2video" && spec.max_bitrate_kbps.is_none() {
+            // Left to itself it aims at 200 kbit/s for a picture of any size, and the size is not known here.
+            push(&["-q:v", MPEG2_QUANTIZER]);
         }
         push(&["-force_key_frames", &keyframes(spec)]);
         if spec.keep_clock == Some(true) {
