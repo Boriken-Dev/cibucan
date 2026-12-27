@@ -1,6 +1,7 @@
 //! A whole conversion of one container's bytes into another's, on the engine's parts: the tracks a [`Conversion`]
 //! takes, each handed on or decoded, filtered and encoded, or a picture made for sound that has none, all to one
-//! join. Its input is read on the split's own thread; everything else, and the writing, is done on the caller's.
+//! join. Its input is read on the split's own thread and its picture decoded on another; everything else, and the
+//! writing, is done on the caller's.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -16,6 +17,7 @@ use cibucan_media::formats::medium;
 use cibucan_media::forms::{PacketDescription, layout};
 
 use super::Pipeline;
+use super::apart::Apart;
 use super::colour::Colour;
 use super::parts::{
     Asked, Blank, Decode, Download, Encode, Filter, Join, Part, Reading, Sounds, Split, Tracks,
@@ -256,6 +258,7 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                     }
                     None => {
                         let decode = Decode::trying_system(systems).over_damage();
+                        let decode = Apart::new(decode, Arc::clone(&wake)).map_err(said)?;
                         parts.after(from, "decode", decode)
                     }
                 };

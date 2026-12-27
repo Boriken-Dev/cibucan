@@ -109,6 +109,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- `cibucan-ffmpeg`: a conversion decodes its picture on a thread of its own, so decoding and encoding no longer take
+  turns. It holds a few more decoded pictures at most.
 - `cibucan-media`: the session kind gained the `signal` slot, so its table's hash changed: an engine built before
   is refused at load.
 - `cibucan`: the step and run kinds gained `open_to`, `described`, `hold`, `ask` and `asking`, and the owner table
