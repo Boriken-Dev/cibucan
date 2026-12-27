@@ -137,6 +137,8 @@ All notable changes to this project are documented here. The format is based on
   into the first size, with black where they do not fill it.
 - `cibucan-ffmpeg`: a frame rate limit on the libraries lost the captions of the pictures it dropped.
 - `cibucan-ffmpeg`: a picture kept in two fields was scaled as one, the fields running into each other.
+- `cibucan-ffmpeg`: the command made MPEG-2 at 200 kbit/s whatever the picture when no rate was asked for; it is made
+  to a quality.
 - `cibucan-ffmpeg`: x264 and x265 made groups whose first picture is not IDR, so a segment cut there needed the one
   before it.
 - `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture
