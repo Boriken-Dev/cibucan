@@ -119,9 +119,9 @@ All notable changes to this project are documented here. The format is based on
   pictures, and keeps busy 1080p pictures off a device that cannot take them; its numbers are in the crate's
   `benches/README.md`.
 - `cibucan-ffmpeg`: a byte session runs on the same parts as the steps. An encoded picture is made upright and scaled
-  in the shape it is shown in; a size that changes opens the encoder anew in a transport stream, and ends an MP4 in
-  words; limits only lower; only pictures marked interlaced are deinterlaced; a track of which nothing decodes, and
-  an encoder that gives nothing, fail the session.
+  in the shape it is shown in; a size that changes opens the encoder anew in a transport stream; limits only lower;
+  only pictures marked interlaced are deinterlaced; a track of which nothing decodes, and an encoder that gives
+  nothing, fail the session.
 
 ### Fixed
 
@@ -133,6 +133,8 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: one of several sounds that stopped held a transport stream back for ten seconds.
 - `cibucan-ffmpeg`: a track back after more than ten seconds was moved to where it had left off.
 - `cibucan-ffmpeg`: a picture handed on into MP4 by the command was 60 ms off its sound when the sound was encoded.
+- `cibucan-ffmpeg`: a change of picture size failed a conversion into MP4 or Matroska; the new pictures are fitted
+  into the first size, with black where they do not fill it.
 - `cibucan-ffmpeg`: x264 and x265 made groups whose first picture is not IDR, so a segment cut there needed the one
   before it.
 - `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture

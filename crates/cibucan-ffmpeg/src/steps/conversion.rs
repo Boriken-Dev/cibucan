@@ -262,10 +262,14 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                         parts.after(from, "decode", decode)
                     }
                 };
-                let filter = Filter::new(true, holds_of(encoding), Colour::default())
+                let mut filter = Filter::new(true, holds_of(encoding), Colour::default())
                     .in_multiples(multiples_for(&names));
-                let filtered = parts.after(decoded, "filter.picture", filter);
                 let asked = asked_of_picture(conversion, encoding, Some(&track));
+                if asked.global_header {
+                    // The container says the size once.
+                    filter = filter.in_its_first_size();
+                }
+                let filtered = parts.after(decoded, "filter.picture", filter);
                 let encode = Encode::trying(&names, true, asked);
                 #[cfg(test)]
                 let encode = tests::standing_in(encode, encoding);
