@@ -7,6 +7,7 @@
 //! only after it encoded or decoded a few pictures here ([`Library::found`]). Every edge joins with the engine's
 //! other edges (`joins = "ffmpeg"`), so neighbours the planner hands over as one stage run as one [`Pipeline`].
 
+mod apart;
 mod colour;
 pub(crate) mod conversion;
 mod parts;
