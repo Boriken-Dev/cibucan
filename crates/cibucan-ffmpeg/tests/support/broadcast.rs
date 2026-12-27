@@ -744,6 +744,34 @@ pub fn coarseness(bytes: &[u8]) -> Vec<u8> {
 /// The longest there is between one time and the next, in order of time.
 pub fn longest_gap(times_ms: &[f64]) -> f64 {
     let mut times = times_ms.to_vec();
+/// A picture's caption pairs, and when it is shown, in milliseconds.
+pub type Carried = (f64, Vec<[u8; 3]>);
+
+/// The ATSC A/53 caption pairs each picture of a result carries, as its stream has them: of pairs with no zero in
+/// them, which H.264 writes as they are.
+pub fn carried(bytes: &[u8]) -> Vec<Carried> {
+    started();
+    let file = Scratch::holding(bytes);
+    let mut input = format::input(&file.path()).expect("a result to read");
+    let picture = input.streams().best(media::Type::Video).expect("a picture");
+    let (picture, base) = (picture.index(), f64::from(picture.time_base()) * 1000.0);
+    let mut carried = Vec::new();
+    for (stream, packet) in input.packets() {
+        if stream.index() != picture {
+            continue;
+        }
+        let data = packet.data().unwrap_or_default();
+        let Some(at) = data.windows(5).position(|found| found == b"GA94\x03") else {
+            continue;
+        };
+        let count = usize::from(data[at + 5] & 0x1f);
+        let pairs = data[at + 7..].as_chunks::<3>().0;
+        let when = packet.pts().expect("a time") as f64 * base;
+        carried.push((when, pairs[..count].to_vec()));
+    }
+    carried
+}
+
     times.sort_by(f64::total_cmp);
     times
         .windows(2)
