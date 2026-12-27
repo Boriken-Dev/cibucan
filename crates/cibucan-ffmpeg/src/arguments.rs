@@ -659,10 +659,13 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
     if container == container::MP4 {
         // Fragmented, since a plain MP4 needs to seek back to its start.
         // What says what the streams are is written first: at once when
-        // every stream is known by then, and after the first fragment's
-        // frames when sound is handed on: a description is then still
-        // being moved out of them, or, for AC-3, read off the first.
-        let handed_on = moved || spec.audio_codec.is_none();
+        // every stream is encoded, and after the first fragment's frames
+        // when one is handed on. A sound's description is then still being
+        // moved out of them, or, for AC-3, read off the first; and a
+        // picture sent out of order is shown late unless the muxer has seen
+        // it before it says where the track begins.
+        let copied = recoded.is_none() && !pictureless(spec);
+        let handed_on = copied || moved || spec.audio_codec.is_none();
         let described = if handed_on {
             "delay_moov"
         } else {
