@@ -26,7 +26,8 @@ pub fn manifest(item: &Item, cuts: &Cuts) -> Result<String, ProviderError>;  // 
   which dash.js refuses.
 - Sound and text apart from the pictures are renditions of their own, named in the picture rendition's `beside`.
 - A live item: `now_unix_ms` and `zero_unix_ms` (without either: unsupported); `even_ms` for a count; `part_ms` for
-  pieces served as they are made; `clock` for `UTCTiming`.
+  pieces served as they are made; `clock` for `UTCTiming`; `aim_ms` where the host cuts at the first place it can from
+  then on, or the first pieces, often longer, are what a player's delay is planned by for as long as it plays.
 - With `part_ms`, a host answers `Piece` for the piece being made and the one after it by sending it as it is made.
 
 ## Answers
@@ -52,6 +53,8 @@ pub fn manifest(item: &Item, cuts: &Cuts) -> Result<String, ProviderError>;  // 
   is refused rather than listed as its sound.
 - A rendition counts by number when every piece is `even_ms` long, in step, and on one count with the period's
   beginning; else it has a timeline.
+- Without parts a player is told to stay behind by three pieces, or by the longest listed and one more where that is
+  more. A piece is taken to be `even_ms` long, else `aim_ms`, else the middle length of those listed.
 - A live manifest is one period from the last jump of the clock, its id the zero of that clock: a new clock is a new
   period.
 - Renditions do not begin a new clock at one moment. One whose zero is older than the newest by more than its usual

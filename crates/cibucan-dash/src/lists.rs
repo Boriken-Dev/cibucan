@@ -597,15 +597,21 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
     });
     let part = had.iter().filter_map(|(_, cut, ..)| cut.part_ms).max();
     let part = part.filter(|_| !ended);
+    // What a client plans by is the length a piece is to have, not that of a long one: it keeps the delay it began with.
     let length = had
         .iter()
         .map(|(_, cut, pieces, _)| {
-            cut.even_ms
-                .unwrap_or_else(|| pieces.iter().map(|p| p.length_ms).max().unwrap_or(0))
+            let said = cut.even_ms.or(cut.aim_ms);
+            said.unwrap_or_else(|| usual(pieces.iter()))
         })
         .max()
         .unwrap_or(0)
         .max(1000);
+    let longest = had
+        .iter()
+        .flat_map(|(_, _, pieces, _)| pieces.iter().map(|piece| piece.length_ms))
+        .max()
+        .unwrap_or(0);
 
     let mut tracks: Vec<(&str, Track<'_>)> = had
         .iter()
@@ -699,7 +705,11 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
     } else {
         length.saturating_mul(2)
     };
-    let delay = part.unwrap_or(length).saturating_mul(3);
+    // A piece is there once it is whole, so a client has to have as much as the longest takes.
+    let delay = match part {
+        Some(part) => part.saturating_mul(3),
+        None => (length.saturating_mul(3)).max(longest.saturating_add(length)),
+    };
     let window = had
         .iter()
         .filter_map(|(_, _, pieces, _)| {

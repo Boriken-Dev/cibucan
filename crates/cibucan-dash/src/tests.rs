@@ -485,6 +485,34 @@ fn pictures_and_sound_say_their_codecs_and_text_need_not() {
 }
 
 #[test]
+fn a_player_plans_by_the_length_a_piece_is_to_have_and_waits_out_a_long_one() {
+    let item = live(vec![video("main", 1280, 720, 9)]);
+    let told = |lengths: &[u64], aim_ms| {
+        let cut = Pieces {
+            aim_ms,
+            zero_unix_ms: Some(ZERO),
+            ..pieces(lengths)
+        };
+        let mpd = text(&item, &all(&item, &cut));
+        let of = |name: &str| {
+            let from = mpd.split_once(&format!(" {name}=\"PT")).expect(name).1;
+            from.split_once('S').expect("seconds").0.to_string()
+        };
+        [
+            of("minimumUpdatePeriod"),
+            of("minBufferTime"),
+            of("suggestedPresentationDelay"),
+        ]
+    };
+    // The first piece of a stream, alone and with those after it.
+    assert_eq!(told(&[2737], Some(2000)), ["2", "4", "6"]);
+    assert_eq!(told(&[2737, 2000, 2000], Some(2000)), ["2", "4", "6"]);
+    assert_eq!(told(&[2737, 2000, 2000], None), ["2", "4", "6"]);
+    // One that takes longer than the delay would be waited for.
+    assert_eq!(told(&[2000, 5000, 2000], Some(2000)), ["2", "4", "7"]);
+}
+
+#[test]
 fn a_rate_is_needed_and_a_transport_stream_is_not_taken() {
     let mut bare = video("main", 1, 1, 1);
     bare.facts = Map::new();
