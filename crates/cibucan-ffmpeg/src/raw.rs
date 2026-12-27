@@ -1947,6 +1947,47 @@ pub(crate) fn is_key(frame: &frame::Video) -> bool {
     unsafe { (*frame.as_ptr()).flags & ffi::AV_FRAME_FLAG_KEY != 0 }
 }
 
+/// Takes the next frame out of `sink`. The libraries move it into `frame` as it is, so what that held is given back
+/// first: it would be lost.
+pub(crate) fn next_frame(
+    sink: &mut ffmpeg::filter::Sink<'_>,
+    frame: &mut ffmpeg::Frame,
+) -> Result<(), ffmpeg::Error> {
+    // SAFETY: the frame is a valid one borrowed mutably; empty already, nothing is done.
+    unsafe { ffi::av_frame_unref(frame.as_mut_ptr()) };
+    sink.frame(frame)
+}
+
+/// The memory of a frame, held once more to see who else holds it.
+#[cfg(test)]
+pub(crate) struct Watched(*mut ffi::AVBufferRef);
+
+#[cfg(test)]
+impl Watched {
+    /// The first piece of memory `frame` has, if it has any.
+    pub(crate) fn of(frame: &ffmpeg::Frame) -> Option<Watched> {
+        // SAFETY: the frame is a valid one, and only a piece it has is held.
+        unsafe {
+            let held = (*frame.as_ptr()).buf[0];
+            (!held.is_null()).then(|| Watched(ffi::av_buffer_ref(held)))
+        }
+    }
+
+    /// Whether nobody else holds it.
+    pub(crate) fn is_let_go(&self) -> bool {
+        // SAFETY: a hold of our own, given back when this is dropped.
+        unsafe { ffi::av_buffer_get_ref_count(self.0) == 1 }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Watched {
+    fn drop(&mut self) {
+        // SAFETY: as in `is_let_go`; nothing uses it after.
+        unsafe { ffi::av_buffer_unref(&mut self.0) };
+    }
+}
+
 /// Says `frame` is two fields, the top one first.
 pub(crate) fn set_interlaced(frame: &mut frame::Video) {
     // SAFETY: a plain write of a field of the frame borrowed mutably.

@@ -555,8 +555,7 @@ impl Packer {
         let mut sink = graph
             .get("out")
             .ok_or_else(|| cibucan::error::internal("no way out"))?;
-        sink.sink()
-            .frame(&mut self.frame)
+        raw::next_frame(&mut sink.sink(), &mut self.frame)
             .map_err(|why| failed("sound could not be interleaved", why))?;
         // The filters count in samples; the sound stays on the clock it came with.
         let counted = sink.sink().time_base();
@@ -2526,10 +2525,10 @@ impl Filter {
             };
             let got = if self.picture {
                 self.timing
-                    .time(|| sink.sink().frame(&mut self.picture_frame))
+                    .time(|| raw::next_frame(&mut sink.sink(), &mut self.picture_frame))
             } else {
                 self.timing
-                    .time(|| sink.sink().frame(&mut self.sound_frame))
+                    .time(|| raw::next_frame(&mut sink.sink(), &mut self.sound_frame))
             };
             match got {
                 Ok(()) => {}
@@ -3600,7 +3599,7 @@ impl Encode {
             if let (Some(mut sink), Some(Encoder::Picture(encoder))) =
                 (graph.get("out"), self.encoder.as_mut())
             {
-                while sink.sink().frame(&mut self.converted_picture).is_ok() {
+                while raw::next_frame(&mut sink.sink(), &mut self.converted_picture).is_ok() {
                     encoder
                         .send_frame(&self.converted_picture)
                         .map_err(|why| failed("encoding", why))?;
@@ -3693,7 +3692,7 @@ impl Encode {
                     .get("out")
                     .ok_or_else(|| cibucan::error::internal("no way out"))?;
                 self.converting
-                    .time(|| sink.sink().frame(&mut self.converted_picture))
+                    .time(|| raw::next_frame(&mut sink.sink(), &mut self.converted_picture))
                     .map_err(|why| failed("converting", why))?;
             }
             self.converted_picture.set_kind(kind);
@@ -3747,7 +3746,7 @@ impl Encode {
             .get("out")
             .ok_or_else(|| cibucan::error::internal("no way out"))?;
         let counted = sink.sink().time_base();
-        while sink.sink().frame(&mut self.converted_sound).is_ok() {
+        while raw::next_frame(&mut sink.sink(), &mut self.converted_sound).is_ok() {
             let at = self.converted_sound.pts();
             self.converted_sound
                 .set_pts(at.map(|at| at.rescale(counted, self.time_base)));
@@ -4024,7 +4023,7 @@ impl Part for Encode {
             if let (Some(mut sink), Some(Encoder::Picture(encoder))) =
                 (graph.get("out"), self.encoder.as_mut())
             {
-                while sink.sink().frame(&mut self.converted_picture).is_ok() {
+                while raw::next_frame(&mut sink.sink(), &mut self.converted_picture).is_ok() {
                     encoder
                         .send_frame(&self.converted_picture)
                         .map_err(|why| failed("encoding", why))?;
@@ -4845,6 +4844,52 @@ mod tests {
             unframed(&[0xff, 0xf1, 0x4c, 0x00, 0x01, 0x7f, 0xfc, 0x21]),
             None
         );
+    }
+
+    /// Whether what came out of `graph` for one `frame` is given back when the next is taken.
+    fn given_back<F>(mut graph: filter::Graph, frame: &F, taken: &mut ffmpeg::Frame) -> bool
+    where
+        F: Clone + core::ops::DerefMut<Target = ffmpeg::Frame>,
+    {
+        let mut next = |at: i64, taken: &mut ffmpeg::Frame| {
+            // The way in keeps what it is given.
+            let mut frame = frame.clone();
+            frame.set_pts(Some(at * 1024));
+            let mut source = graph.get("in").expect("a way in");
+            source.source().add(&frame).expect("a frame goes in");
+            let mut sink = graph.get("out").expect("a way out");
+            raw::next_frame(&mut sink.sink(), taken).expect("a frame comes out");
+        };
+        next(0, taken);
+        let first = raw::Watched::of(taken).expect("it holds something");
+        next(1, taken);
+        first.is_let_go()
+    }
+
+    #[test]
+    fn a_frame_that_is_taken_gives_back_the_one_before_it() {
+        ffmpeg::init().expect("the libraries");
+        // Six channels made two.
+        let planar = format::Sample::F32(format::sample::Type::Planar);
+        let mut six = frame::Audio::new(planar, 1024, ffmpeg::ChannelLayout::_5POINT1_BACK);
+        six.set_rate(48_000);
+        let args = "time_base=1/48000:sample_rate=48000:sample_fmt=fltp:channel_layout=5.1";
+        let spec = "aformat=channel_layouts=stereo";
+        let graph = graph_of("abuffer", args, "abuffersink", spec).expect("a graph");
+        let mut two = frame::Audio::empty();
+        assert!(given_back(graph, &six, &mut two), "the sound is still held");
+        assert_eq!(two.channels(), 2);
+
+        // The layout a system's encoder takes.
+        let planes = frame::Video::new(format::Pixel::YUV420P, 640, 360);
+        let args = "video_size=640x360:pix_fmt=yuv420p:time_base=1/30720:pixel_aspect=1/1";
+        let graph = graph_of("buffer", args, "buffersink", "format=nv12").expect("a graph");
+        let mut paired = frame::Video::empty();
+        assert!(
+            given_back(graph, &planes, &mut paired),
+            "the picture is still held"
+        );
+        assert_eq!(paired.format(), format::Pixel::NV12);
     }
 
     /// The options of an MP4 of a picture an encoder made, with `change` made to how it is written.
