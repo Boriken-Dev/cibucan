@@ -353,11 +353,16 @@ fn a_conversion_begun_at_a_time_is_stamped_there_and_cut_like_one_begun_at_the_s
     let whole = std::fs::read(&file).expect("the file");
     let from = "video/x-matroska; codecs=\"avc1, mp4a.40.2\"";
     let to = "video/mp2t; codecs=\"avc1, mp4a.40.2\"";
-    for mode in modes() {
+    // Coded each picture as it comes, and with those that follow looked at first.
+    let ways = modes()
+        .into_iter()
+        .flat_map(|mode| [(mode, None), (mode, Some(true))]);
+    for (mode, all_there) in ways {
         let engine = engine(mode);
         let kept = |starts_at_ms| StreamSpec {
             keep_clock: Some(true),
             starts_at_ms: Some(starts_at_ms),
+            whole: all_there,
             ..StreamSpec::default()
         };
         let limits = Limits::new().with(MAX_HEIGHT, 240);

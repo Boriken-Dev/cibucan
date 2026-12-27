@@ -159,7 +159,10 @@ fn asked_of_picture(
         keyframes: Some(keyframes),
         rate_from_times: track.is_some(),
         preset: Some(encoding.preset.clone()),
-        low_latency: true,
+        low_latency: !encoding.ahead,
+        // Shown in the order they are coded, looked ahead at or not: a place to cut has no picture after it that is shown
+        // before it.
+        b_frames: encoding.ahead.then_some(0),
         to_quality: true,
         language: track.and_then(|track| track.language.clone()),
         ..Asked::default()

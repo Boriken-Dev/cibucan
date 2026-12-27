@@ -170,6 +170,9 @@ pub struct Encoding {
     pub kbps: Option<u32>,
     /// The speed-for-size preset of the encoders that have one.
     pub preset: String,
+    /// Whether the encoder may hold pictures back to look ahead at those
+    /// that follow; else each is coded as it comes.
+    pub ahead: bool,
     /// Which pictures are keyframes.
     pub keyframes: Keyframes,
     /// Whether the system's own encoder and decoder are tried before
@@ -298,6 +301,7 @@ impl Conversion {
                         .max(VIDEO_FLOOR_KBPS)
                 }),
                 preset: settings.preset.clone(),
+                ahead: spec.whole,
                 keyframes,
                 system: settings.system,
             })
@@ -426,6 +430,7 @@ impl Conversion {
         if let Some(encoding) = encoding {
             let number = |value: Option<u32>| value.map(|value| value.to_string());
             say("preset", Some(encoding.preset.clone()));
+            say("ahead", encoding.ahead.then(|| "yes".to_string()));
             say("width", number(encoding.max_width));
             say("height", number(encoding.max_height));
             say("fps", number(encoding.max_fps_milli));
@@ -498,6 +503,7 @@ impl Conversion {
             max_fps_milli: None,
             kbps: None,
             preset: Settings::default().preset,
+            ahead: false,
             keyframes: Keyframes::Counted,
             system: false,
             device: None,
@@ -555,6 +561,7 @@ impl Conversion {
                     };
                 }
                 "deinterlace" => encoding.deinterlace = true,
+                "ahead" => encoding.ahead = true,
                 "codecs" if value == "system" => encoding.system = true,
                 "codecs" => return Err(format!("`{word}` names no codecs there are")),
                 "device" => device.encoder = value.to_string(),
@@ -699,6 +706,7 @@ mod tests {
             max_fps_milli: None,
             kbps: Some(3000 - settings.audio_kbps),
             preset: settings.preset,
+            ahead: false,
             keyframes: Keyframes::Counted,
             system: true,
             device: None,
@@ -1035,6 +1043,7 @@ mod tests {
                 max_width: Some(1280),
                 max_fps_milli: Some(29_970),
                 deinterlace: false,
+                ahead: true,
                 keyframes: Keyframes::Clock {
                     began_ms: 8_000_000_123,
                 },
