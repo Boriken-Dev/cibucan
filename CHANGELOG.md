@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- `cibucan`: a status of its own for a conversion that stopped because the input's clock went back where the output
+  keeps it (`error::CLOCK_WENT_BACK`, `clock_went_back`, `is_clock_went_back`). FFmpeg's libraries answer it from a
+  byte session, its step, a device and the worker, once everything read from before the jump is written and the
+  container finished; a `Chain` gives its drains all of it before it ends. `cibucan-kit`:
+  `ProcessSession::failing_as` and `PipedSession::spawn_failing` carry a status, and `Fallback` passes this one on
+  without blaming the device.
 - `cibucan`: flows of units with open forms. A `repr(C)` unit of up to four parts, given back exactly once; pools,
   lent memory and surfaces with a readiness poll or a fence; batches as `&mut [u8]` behind `Batch`. The step kind
   `cibucan_converter` (edges with limits, needs, cost, seek, streams and joins; `open` to a `Run` that is offered,

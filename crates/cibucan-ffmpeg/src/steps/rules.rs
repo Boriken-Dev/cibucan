@@ -23,7 +23,7 @@ const JUMP_BACK_SECONDS: i64 = 1;
 pub(crate) const JUMP_AHEAD_SECONDS: i64 = 10;
 /// How long after one track came to a jump another may still come to it, in seconds: a picture is sent ahead of the
 /// sound that goes with it.
-const APART_SECONDS: i64 = 5;
+pub(crate) const APART_SECONDS: i64 = 5;
 
 /// A clock counted in nanoseconds.
 pub(crate) const NANOSECONDS: Rational = Rational(1, 1_000_000_000);
@@ -40,6 +40,91 @@ pub(crate) enum Clock {
     Counted,
     /// As `Counted`, the first frame at this many milliseconds on the item's clock.
     Began(u64),
+}
+
+/// The input's clock went back far, and the clock is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WentBack;
+
+/// What is done with a packet read once a kept clock has gone back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// Of before the jump: given.
+    Before,
+    /// Of after it: not given.
+    Over,
+    /// Nothing of before it is still to come: the input is read no further.
+    Read,
+}
+
+/// A jump back of a kept clock that has been met: each track still gives what it has of before it, and no more.
+#[derive(Debug)]
+pub(crate) struct Jump {
+    /// The first time over it, and the furthest any track had got before it, in ticks of the clock.
+    over: i64,
+    before: i64,
+    /// Which tracks have come to it.
+    came: Vec<bool>,
+    /// [`APART_SECONDS`], how far a track that has come to it goes back at least, and how far one that never gave
+    /// anything must be behind to be over it, in ticks.
+    apart: i64,
+    slack: i64,
+    back: i64,
+}
+
+impl Jump {
+    /// Met on `track` at `over`, where `gave` is what each track was last given at, in ticks of `base`.
+    pub(crate) fn new(track: usize, over: i64, gave: &[Option<i64>], base: Rational) -> Jump {
+        let ticks = |seconds: i64| seconds.rescale(Rational(1, 1), base);
+        let mut came = alloc::vec![false; gave.len().max(track + 1)];
+        came[track] = true;
+        Jump {
+            over,
+            before: gave.iter().flatten().max().copied().unwrap_or(over),
+            came,
+            apart: ticks(APART_SECONDS),
+            slack: ticks(1) / 10,
+            back: ticks(JUMP_BACK_SECONDS),
+        }
+    }
+
+    /// Whether every track has come to it.
+    pub(crate) fn all_came(&self) -> bool {
+        self.came.iter().all(|came| *came)
+    }
+
+    /// What is done with a packet of `track` at `at`, the track last given at `last`. A track's own times go forward,
+    /// so one that goes back at all after another did has come to the jump too.
+    pub(crate) fn side(&mut self, track: usize, at: Option<i64>, last: Option<i64>) -> Side {
+        let came = self.came.get(track).copied().unwrap_or(true);
+        let Some(at) = at else {
+            return if came { Side::Over } else { Side::Before };
+        };
+        if came {
+            return if at >= self.over.saturating_add(self.apart) {
+                Side::Read
+            } else {
+                Side::Over
+            };
+        }
+        let back = match last {
+            Some(last) => at < last - self.slack,
+            None => at < self.before - self.back,
+        };
+        if back {
+            self.came[track] = true;
+            if self.all_came() {
+                Side::Read
+            } else {
+                Side::Over
+            }
+        } else if at > self.before.saturating_add(self.apart) {
+            // It has run on past where the others jumped: it is not coming to it.
+            Side::Read
+        } else {
+            Side::Before
+        }
+    }
 }
 
 /// Where the output's clock is against the input's, for every track of one conversion.
@@ -99,7 +184,7 @@ impl Timeline {
     /// # Errors
     ///
     /// The input's clock went back far, and the clock is kept.
-    pub(crate) fn place(&mut self, track: usize, at: i64, base: Rational) -> Result<i64, String> {
+    pub(crate) fn place(&mut self, track: usize, at: i64, base: Rational) -> Result<i64, WentBack> {
         if self.clock == Clock::AsIs {
             return Ok(at);
         }
@@ -132,7 +217,7 @@ impl Timeline {
         let placed = match (self.clock, jumped, last) {
             // A clock that is kept is the input's, and going forward is what a clock does.
             (Clock::Kept, true, Some(last)) if at < last => {
-                return Err("the input's clock went back, and the output keeps it".to_string());
+                return Err(WentBack);
             }
             (Clock::Kept, _, _) => at,
             (_, true, Some(last)) => {
@@ -152,8 +237,6 @@ impl Timeline {
         Ok(given + self.shift.unwrap_or(0).rescale(self.base, base))
     }
 }
-
-use alloc::string::{String, ToString};
 
 /// Which pictures are marked as key frames by a rule.
 #[derive(Debug, Clone)]
@@ -295,6 +378,28 @@ mod tests {
     /// The picture's and a sound's places among a conversion's tracks.
     const PICTURE: usize = 0;
     const SOUND: usize = 1;
+
+    #[test]
+    fn after_a_jump_each_track_gives_what_it_has_of_before_it() {
+        let base = Rational(1, 1000);
+        // The picture jumps back a minute from 100 s; the sound is 300 ms behind, and there is a third track.
+        let gave = [Some(100_000), Some(99_700), None];
+        let mut jump = Jump::new(PICTURE, 40_033, &gave, base);
+        assert_eq!(jump.side(PICTURE, Some(40_066), gave[0]), Side::Over);
+        assert_eq!(jump.side(SOUND, Some(99_732), gave[1]), Side::Before);
+        assert_eq!(jump.side(SOUND, Some(99_764), Some(99_732)), Side::Before);
+        // One that gave nothing before and is a jump behind is over it.
+        assert_eq!(jump.side(2, Some(40_100), None), Side::Over);
+        assert!(!jump.all_came());
+        // The last to come to it: nothing more is to be read.
+        assert_eq!(jump.side(SOUND, Some(39_800), Some(99_764)), Side::Read);
+
+        // A track that never comes to it is followed only so far, and neither is the other side.
+        let mut jump = Jump::new(PICTURE, 40_033, &gave[..2], base);
+        assert_eq!(jump.side(SOUND, Some(104_000), gave[1]), Side::Before);
+        assert_eq!(jump.side(SOUND, Some(105_100), gave[1]), Side::Read);
+        assert_eq!(jump.side(PICTURE, Some(45_100), gave[0]), Side::Read);
+    }
 
     #[test]
     fn mpeg2_is_given_a_rate_its_stream_can_say() {
@@ -493,10 +598,7 @@ mod tests {
         // In another track's time base, it is still its own time.
         let samples = Rational(1, 48_000);
         assert_eq!(timeline.place(SOUND, 52_314_667, samples), Ok(52_314_667));
-        assert_eq!(
-            timeline.place(PICTURE, 3_000, base),
-            Err("the input's clock went back, and the output keeps it".to_string())
-        );
+        assert_eq!(timeline.place(PICTURE, 3_000, base), Err(WentBack));
         // As it is, nothing is placed.
         let mut as_is = Timeline::new(Clock::AsIs, base, 2);
         assert_eq!(as_is.place(PICTURE, 3_000, base), Ok(3_000));

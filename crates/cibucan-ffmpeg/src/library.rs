@@ -26,6 +26,7 @@ use crate::arguments::{
     system_encoders, video_encoder,
 };
 use crate::steps;
+use crate::steps::conversion::Stopped;
 
 /// The worker's program, by the name it is installed with.
 pub const WORKER: &str = "cibucan-ffmpeg-worker";
@@ -637,9 +638,13 @@ impl Conversion {
         input: impl std::io::Read + Send + 'static,
         output: impl std::io::Write + Send + 'static,
     ) -> Result<(), String> {
-        steps::conversion::run(self, input, output)
+        Ok(steps::conversion::run(self, input, output)?)
     }
 }
+
+/// How the worker ends when the input's clock went back where the output keeps it, for who started it to know by
+/// more than its words.
+pub(crate) const WENT_BACK_EXIT: u8 = 86;
 
 /// What the worker program does: the conversion `words` describe, from
 /// standard input to standard output. Why it could not is said on
@@ -650,12 +655,18 @@ where
 {
     say(Said::Errors);
     let went = Conversion::from_words(words)
-        .and_then(|conversion| conversion.run(std::io::stdin(), std::io::stdout()));
+        .map_err(Stopped::Failed)
+        .and_then(|conversion| {
+            steps::conversion::run(&conversion, std::io::stdin(), std::io::stdout())
+        });
     match went {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("{why}");
-            std::process::ExitCode::FAILURE
+            match why {
+                Stopped::WentBack => std::process::ExitCode::from(WENT_BACK_EXIT),
+                Stopped::Failed(_) => std::process::ExitCode::FAILURE,
+            }
         }
     }
 }

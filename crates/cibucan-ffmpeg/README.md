@@ -39,7 +39,8 @@ this one, behind the same kind.
 - **The item's clock**: with `keep_clock` and `starts_at_ms`, the output is stamped on the item's clock whatever
   the input's own times are, in any container, and its pictures a decoder can begin at are the first of every two
   seconds of that clock. With `keep_clock` alone the input's own times are kept (transport stream and fragmented
-  MP4). In `command` mode, sound that lies ahead of the first picture makes it late by as much, a frame or two.
+  MP4), and on the libraries a clock that goes back ends the conversion with a status of its own (below). In
+  `command` mode, sound that lies ahead of the first picture makes it late by as much, a frame or two.
 - **Pictures as they are shown**: an encoded picture is upright, and scaled in the shape it is shown in; one handed
   on keeps its marks. A size that changes in the stream goes on in a transport stream; an MP4, which said its size
   once, ends in words.
@@ -95,6 +96,35 @@ assert!(abilities.why.unwrap().contains("/nonexistent/ffmpeg"));
 | `Hardware`, `Api` | a device by id, and what each API says on a command line, with its proof |
 | `Ffmpeg` | asking a build what it has, and proving a device |
 | `library::Conversion` (feature `library`) | one conversion on the libraries, and the worker's words for it |
+
+### A live input on its own clock
+
+A host that keeps the input's clock and cuts the output into pieces sees a clock that went back by the error's status,
+never its words. By then everything the session read from before the jump has been read from it, in a finished
+container, and nothing from after it; end the piece there, and open a new session at the next key frame.
+
+```rust
+use cibucan::error::is_clock_went_back;
+use cibucan::guatiao::library::ProviderError;
+use cibucan_media::{Session, readiness};
+
+/// Reads `session` to its end. `true`: the input's clock went back, and what follows needs a new session.
+fn read_to_the_end(session: &mut dyn Session, out: &mut Vec<u8>) -> Result<bool, ProviderError> {
+    let mut buffer = [0u8; 4096];
+    loop {
+        match session.poll(readiness::READABLE, 1000) {
+            Ok(state) if state & readiness::READABLE != 0 => {
+                let read = session.read(&mut buffer)?;
+                out.extend_from_slice(&buffer[..read as usize]);
+            }
+            Ok(state) if state & readiness::ENDED != 0 => return Ok(false),
+            Ok(_) => {}
+            Err(why) if is_clock_went_back(&why) => return Ok(true),
+            Err(why) => return Err(why),
+        }
+    }
+}
+```
 
 ### Configuration
 

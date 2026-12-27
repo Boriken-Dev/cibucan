@@ -189,6 +189,10 @@ drops -> Drops, hold(stage, output, limit), ask(stage, output, name, value)}` (d
 the stage's answer); `Ended::{Finished, Cancelled, Failed { stage, error, again }, Changed { stage, input,
 description }, ReaderGone}`; `Options { depth = 8, batch = 8, live }`; `Drops::{links -> Vec<Dropped { from, to:
 Taker, count }>, total}`, `Taker::{Stage { stage, input }, Drain(output)}`.
+A run or a feed that fails ends the chain at once, but for a clock that went back (`error::is_clock_went_back`):
+then what that stage had made goes on, the feeds end as at the end of their input, every stage after it finishes,
+and the chain ends `Failed` once the drains have it all. A stage that fails meanwhile ends its own outputs, the rest
+goes on, and the first failure stays the answer; a cancel or a reader gone ends it at once.
 A description travels in its queue in its place between units, never dropped; two in a row become the last. One
 source given to several (stages or drains) is a tee: each taker has its own queue of `depth`, its own unit (shared, or
 copied when the owner cannot share: memory only, else the chain fails) and every description.
@@ -204,7 +208,13 @@ alone, asking `MARK`; `TURN` changes while it runs), `HoldStep` (holds until its
 
 ## Errors
 
-`error::{unsupported, not_found, bad_value, busy, gone, internal, is_unsupported, is_busy, may_help_again}`.
+`error::{unsupported, not_found, bad_value, busy, gone, internal, is_unsupported, is_busy, may_help_again}`: a
+`ProviderError` is a status and words. The words are for people; a host reads the status.
+
+`error::{CLOCK_WENT_BACK, clock_went_back, is_clock_went_back}`: a conversion stopped because the input's clock went
+back where the output keeps it. The status is `CLOCK_WENT_BACK` (`0x4342_0001`, 1128398849), cibucan's own number in
+Guatiao's open status space, so a host in another language compares the status with it. `may_help_again` is `false`
+for it: the same input again stops there again.
 
 ## Choices made for a second language
 

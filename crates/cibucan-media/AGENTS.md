@@ -74,7 +74,8 @@ before it is refused at load.
   a time would.
 - `check_limits(&Ability, &Spec)`: `bad value` naming the first limit the ability does not hold. `unknown_limit`.
 - `ability_for(&[Ability], &Spec) -> Option<&Ability>`.
-- `error::{unsupported, not_found, bad_value, busy, gone, internal, is_unsupported, is_busy}`.
+- `error::{unsupported, not_found, bad_value, busy, gone, internal, is_unsupported, is_busy}`, and
+  `error::{CLOCK_WENT_BACK, clock_went_back, is_clock_went_back}` (the core's).
 
 ## Forms and views
 

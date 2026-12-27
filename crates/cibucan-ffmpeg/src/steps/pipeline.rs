@@ -7,6 +7,7 @@ use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use cibucan::Flow;
 use cibucan::guatiao::library::ProviderError;
@@ -73,6 +74,8 @@ pub struct Pipeline {
     edges: Vec<String>,
     /// Where its timings go when it is dropped, for a host that measures it.
     report: Option<Arc<std::sync::Mutex<Vec<Timing>>>>,
+    /// Counts up each time something moved between its parts, for whoever watches that it goes on.
+    beat: Option<Arc<AtomicU64>>,
     /// Its state after each pump, for a person watching a run that stopped.
     watched: super::watch::Doing,
 }
@@ -195,6 +198,7 @@ impl Pipeline {
             given: 0,
             edges: open.edges.clone(),
             report: None,
+            beat: None,
             watched: super::watch::doing(|| format!("a run of {:?}, opened", open.edges)),
         };
         for (at, described) in open.inputs.iter().enumerate() {
@@ -236,6 +240,7 @@ impl Pipeline {
             watched: super::watch::doing(|| format!("a run of {names:?}, opened")),
             edges: names,
             report: None,
+            beat: None,
         }
     }
 
@@ -266,6 +271,13 @@ impl Pipeline {
     #[must_use]
     pub fn reporting(mut self, report: Arc<std::sync::Mutex<Vec<Timing>>>) -> Pipeline {
         self.report = Some(report);
+        self
+    }
+
+    /// Counts in `beat` each time something moves between its parts.
+    #[must_use]
+    pub(crate) fn beating(mut self, beat: Arc<AtomicU64>) -> Pipeline {
+        self.beat = Some(beat);
         self
     }
 
@@ -471,6 +483,9 @@ impl Pipeline {
                 return Ok(any);
             }
             any = true;
+            if let Some(beat) = &self.beat {
+                beat.fetch_add(1, Ordering::Relaxed);
+            }
             if first && self.has_one() {
                 return Ok(any);
             }

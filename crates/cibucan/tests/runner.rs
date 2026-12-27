@@ -888,3 +888,167 @@ fn the_suite_passes_a_step_that_stops_while_its_units_are_held() {
         cibucan::testing::suite(&BoundedStep, &open_edge("hold"), &|| things(8)).expect("passes");
     });
 }
+
+/// A run that hands on the first `left` units it is offered and then fails with `why`, or that hands on all of them
+/// and fails with `why` when its input ends.
+struct Stops {
+    units: alloc::collections::VecDeque<Unit>,
+    left: u64,
+    ended: bool,
+    why: fn(&str) -> ProviderError,
+}
+
+impl cibucan::Flow for Stops {
+    fn poll(&mut self) -> u32 {
+        let mut bits = 0;
+        if !self.units.is_empty() || self.left == 0 || self.ended {
+            bits |= cibucan::kinds::readiness::OUTPUT;
+        }
+        if self.left > 0 && !self.ended {
+            bits |= cibucan::kinds::readiness::ROOM;
+        }
+        bits
+    }
+
+    fn offer(
+        &mut self,
+        _input: u32,
+        units: &mut cibucan::unit::Batch<'_>,
+    ) -> Result<u64, ProviderError> {
+        let mut count = 0;
+        for at in 0..units.capacity() {
+            if self.left == 0 {
+                break;
+            }
+            if let Some(unit) = units.take(at) {
+                self.units.push_back(unit);
+                self.left -= 1;
+                count += 1;
+            }
+        }
+        let full = if self.left == 0 {
+            cibucan::kinds::moved::FULL
+        } else {
+            0
+        };
+        Ok(count | full)
+    }
+
+    fn pull(
+        &mut self,
+        _output: u32,
+        units: &mut cibucan::unit::Batch<'_>,
+    ) -> Result<u64, ProviderError> {
+        if self.units.is_empty() && (self.left == 0 || self.ended) {
+            return Err((self.why)("it stops here"));
+        }
+        let mut count = 0;
+        for at in 0..units.capacity() {
+            if units.is_filled(at) {
+                continue;
+            }
+            let Some(unit) = self.units.pop_front() else {
+                break;
+            };
+            if let Err(unit) = units.put_at(at, unit) {
+                self.units.push_front(unit);
+                break;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn end(&mut self, _input: u32) -> Result<(), ProviderError> {
+        self.ended = true;
+        Ok(())
+    }
+
+    fn outputs(&mut self) -> u32 {
+        1
+    }
+
+    fn describe(&mut self, _output: u32) -> Result<Map, ProviderError> {
+        Ok(Map::new())
+    }
+
+    fn cancel(&mut self) {
+        self.units.clear();
+    }
+}
+
+fn stops(
+    after: u64,
+    why: fn(&str) -> ProviderError,
+) -> cibucan::guatiao::library::Object<dyn cibucan::Run> {
+    cibucan::into_run(Stops {
+        units: alloc::collections::VecDeque::new(),
+        left: after,
+        ended: false,
+        why,
+    })
+}
+
+#[test]
+fn what_was_made_before_a_clock_went_back_reaches_the_drain_first() {
+    within(60, || {
+        // The stage after the one that stops holds everything until its input ends; in the second round it fails at
+        // that end instead, which does not hide why the chain ends.
+        for fails_later in [false, true] {
+            let mut chain = Chain::new(Options {
+                depth: 2,
+                batch: 2,
+                live: false,
+            });
+            // A feed with no end, with buffers for every unit the second stage may hold.
+            let feed = PoolFeed::new(32, 4, u64::MAX);
+            let out = feed.out();
+            let fed = chain.feed(Box::new(feed));
+            let first = chain.stage(
+                stops(20, cibucan::error::clock_went_back),
+                vec![from_feed(fed)],
+                Waker::new(),
+            );
+            let waker = Waker::new();
+            let second = if fails_later {
+                stops(u64::MAX, cibucan::error::internal)
+            } else {
+                let hold = HoldStep {
+                    form: "acme.thing".to_string(),
+                    room: 32,
+                };
+                hold.open(open_edge("hold"), waker.signal()).expect("opens")
+            };
+            let second = chain.stage(second, vec![from_stage(first)], waker);
+            let gate = Arc::new(AtomicBool::new(false));
+            let record = Record {
+                gate: Some(Arc::clone(&gate)),
+                ..Record::default()
+            };
+            chain.drain(from_stage(second), Box::new(record.clone()), 0);
+            let running = chain.start().expect("started");
+            // A reader that is slow to begin with.
+            std::thread::sleep(core::time::Duration::from_millis(100));
+            gate.store(true, Ordering::Release);
+            match running.wait() {
+                Ended::Failed { stage, error, .. } => {
+                    assert_eq!(stage, Some(first as usize));
+                    assert!(cibucan::error::is_clock_went_back(&error), "{error:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+            let places: Vec<i64> = record
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|seen| match seen {
+                    Seen::Unit(place, _) => Some(*place),
+                    Seen::Described(_) => None,
+                })
+                .collect();
+            assert_eq!(places, (0..20).collect::<Vec<_>>());
+            assert_eq!(out(), 0, "every unit was given back");
+        }
+    });
+}

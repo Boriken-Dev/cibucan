@@ -90,12 +90,13 @@ struct Failing {
     inner: Copying,
     read: usize,
     after: usize,
+    why: fn(&str) -> ProviderError,
 }
 
 impl Session for Failing {
     fn poll(&mut self, interest: u32, timeout_ms: u32) -> Result<u32, ProviderError> {
         if self.read >= self.after {
-            return Err(error::gone("the device stopped"));
+            return Err((self.why)("the device stopped"));
         }
         self.inner.poll(interest, timeout_ms)
     }
@@ -135,6 +136,15 @@ type Told = Arc<Mutex<Vec<(String, Option<u64>)>>>;
 /// A fallback over `gpu`, which fails after `after` bytes of output, then `software`, which does not; and the opens
 /// and failures it told of.
 fn fallback(after: usize, input_again: bool) -> (Fallback, Told, Arc<Mutex<Vec<String>>>) {
+    failing_with(error::gone, after, input_again)
+}
+
+/// As [`fallback`], with the error `gpu` fails with.
+fn failing_with(
+    why: fn(&str) -> ProviderError,
+    after: usize,
+    input_again: bool,
+) -> (Fallback, Told, Arc<Mutex<Vec<String>>>) {
     let opened: Told = Arc::default();
     let failed: Arc<Mutex<Vec<String>>> = Arc::default();
     let (opens, fails) = (Arc::clone(&opened), Arc::clone(&failed));
@@ -155,6 +165,7 @@ fn fallback(after: usize, input_again: bool) -> (Fallback, Told, Arc<Mutex<Vec<S
                         inner: copying(),
                         read: 0,
                         after,
+                        why,
                     }
                     .into_object()),
                     _ => Ok(copying().into_object()),
@@ -239,6 +250,42 @@ fn a_device_that_fails_part_of_the_way_is_gone_on_from_the_same_time() {
     assert_eq!(
         begins(&output),
         (0..20_000).step_by(2000).collect::<Vec<u64>>()
+    );
+}
+
+#[test]
+fn a_clock_that_went_back_ends_the_session_and_blames_no_device() {
+    let input = stream(0, 20_000);
+    let after = input.len() / 3;
+    let (mut session, opened, failed) = failing_with(error::clock_went_back, after, true);
+    let (mut output, mut buffer) = (Vec::new(), vec![0u8; 4096]);
+    let mut written = false;
+    let why = loop {
+        match session.poll(readiness::READABLE | readiness::WRITABLE, 1000) {
+            Ok(state) if state & readiness::READABLE != 0 => {
+                let got = session.read(&mut buffer).expect("read") as usize;
+                output.extend_from_slice(&buffer[..got]);
+            }
+            Ok(state) if state & readiness::WRITABLE != 0 && !written => {
+                assert_eq!(session.write(&input).expect("taken") as usize, input.len());
+                written = true;
+            }
+            Ok(state) => assert_eq!(state & (readiness::ENDED | readiness::AGAIN), 0),
+            Err(why) => break why,
+        }
+    };
+    assert!(error::is_clock_went_back(&why), "{why:?}");
+    // All the conversion made, the piece it had not finished with it.
+    assert!(
+        output == input[..after],
+        "{} of {after} bytes",
+        output.len()
+    );
+    assert!(failed.lock().unwrap().is_empty());
+    assert_eq!(opened.lock().unwrap().len(), 2, "no other was opened");
+    assert_eq!(
+        session.poll(readiness::READABLE, 0).expect("over"),
+        readiness::ENDED
     );
 }
 

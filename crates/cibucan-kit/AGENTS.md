@@ -11,7 +11,9 @@ opens the session and runs it as a flow. A pump thread moves bytes between the f
 each, `ROOM` held) and the session. It first gives the session a signal (`Session::signal`): a session that takes it
 is polled with no timeout, and the thread waits on its own condition until the session, the run (units offered,
 taken, ended, cancelled) or the pool (a unit back) wakes it. A session that does not is waited on in its `poll`, at
-most `WAIT_MS` at a time. The thread is joined when the run is dropped. The session's output description comes from
+most `WAIT_MS` at a time. A session's error ends the run; for a clock that went back, the units already made are
+pulled first, and a `Chain` ends only once they reached its drains. The thread is joined when the run is dropped. The
+session's output description comes from
 `info()`. `converter()` gives the engine back.
 
 Every session here takes the signal: their reader and writer threads wake it when bytes come, room is made or the
@@ -23,10 +25,13 @@ stream ends. `Fallback` hands it on to each session it runs on.
   input fed by a thread from a bounded queue (a write takes 64 KiB at most), output read by another, so an output
   nobody reads stops the child;
   `holding(value)` keeps a value alive as long as the session; `id()`. `end_input` closes its standard input; `close`
-  and drop kill it.
+  and drop kill it. `failing_as(code, status)`: a process that exits with `code` is answered with `status` (any other
+  failure is internal), after its output; a write that finds it gone takes nothing.
 - `each_line(from, each)`: what a process says, line by line, to its end: no byte ends it (what is no UTF-8 is U+FFFD), and
   64 KiB of a line are kept.
 - `PipedSession::spawn(name, info, work)`: `work(PipeReader, PipeWriter) -> Result<(), String>` on a thread.
+  `spawn_failing(..)`: the same with `Result<(), ProviderError>`, whose status the session answers with. For
+  `is_clock_went_back`, a write that finds the work gone takes nothing, and the error comes after the output.
 - `ReaderSession::spawn(..)`, `Quiet`: output from a reader.
 - `beside(name) -> Option<PathBuf>`: a program installed beside the running one.
 
@@ -38,7 +43,9 @@ stream ends. `Fallback` hands it on to each session it runs on.
 silently) and hands output on in whole pieces between places a decoder can begin at. A failure before any output
 replays what was written (up to `REPLAY_BYTES`) to the next; after, with `input_again`, it asks for the input again
 (`readiness::AGAIN`) from the first piece not handed on and drops the replacement's output before that time; else it
-ends with why. `current()` is the candidate converting. A conversion that stopped answering has failed, and is gone on from in the
+ends with why. A clock that went back (`error::is_clock_went_back`) is the input's: no candidate is blamed or
+tried, what the conversion made is handed on, the piece it had not finished with it, and the session answers that error
+once, then `ENDED`. `current()` is the candidate converting. A conversion that stopped answering has failed, and is gone on from in the
 same way: one that neither takes the input offered to it nor gives output for `QUIET` (30 s; `quiet_for(Duration)`),
 or gives nothing for that time after its input ended. The time runs only while it refuses input offered to it (a
 write that took none, or not writable when asked) or its input has ended, and begins anew whenever it takes input or

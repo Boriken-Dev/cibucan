@@ -898,6 +898,10 @@ impl Inner {
             command.env("SVT_LOG", "1");
             command.args(conversion.words());
             return Ok(ProcessSession::spawn(command, info)?
+                .failing_as(
+                    i32::from(library::WENT_BACK_EXIT),
+                    error::CLOCK_WENT_BACK.into(),
+                )
                 .holding(held)
                 .into_object());
         }
@@ -954,10 +958,10 @@ fn in_process(
     held: impl core::any::Any + Send,
 ) -> Result<Object<dyn Session>, ProviderError> {
     let work = move |input: std::io::PipeReader, output: std::io::PipeWriter| {
-        conversion.run(input, output)
+        steps::conversion::run(&conversion, input, output).map_err(|why| why.error(error::internal))
     };
     Ok(
-        cibucan_kit::PipedSession::spawn("FFmpeg's libraries", info, work)?
+        cibucan_kit::PipedSession::spawn_failing("FFmpeg's libraries", info, work)?
             .holding(held)
             .into_object(),
     )

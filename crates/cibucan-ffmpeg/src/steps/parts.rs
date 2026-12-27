@@ -8,6 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Display;
+use core::time::Duration;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -29,8 +30,8 @@ use ffmpeg_next as ffmpeg;
 
 use super::colour::Colour;
 use super::rules::{
-    Clock, JUMP_AHEAD_SECONDS, Marks, NANOSECONDS, TOLD_BY, Timeline, bitrate_for, mpeg_rate,
-    rate_of,
+    APART_SECONDS, Clock, JUMP_AHEAD_SECONDS, Jump, Marks, NANOSECONDS, Side, TOLD_BY, Timeline,
+    WentBack, bitrate_for, mpeg_rate, rate_of,
 };
 use super::sets::with_sets;
 use crate::arguments::{BLANK, Keyframes, fitted_to_multiples};
@@ -174,6 +175,12 @@ pub(crate) trait Part: Send {
     #[cfg(test)]
     fn stand_in(&mut self, gives: fn(u64) -> bool) {
         let _ = gives;
+    }
+
+    /// An encoder does `first` when its input ends, and fails as that does; other parts ignore it.
+    #[cfg(test)]
+    fn stand_in_at_end(&mut self, first: fn() -> Result<(), ProviderError>) {
+        let _ = first;
     }
 }
 
@@ -605,6 +612,10 @@ struct SplitState {
     queued: usize,
     done: bool,
     failed: Option<String>,
+    /// A kept clock went back: what is given is what came before it, and the outputs then end as at the input's end.
+    went_back: bool,
+    /// Since when the input is waited for, once it went back.
+    waiting: Option<Instant>,
 }
 
 struct SplitShared {
@@ -724,6 +735,9 @@ const LEADING: u32 = 600;
 /// How far a transport stream's clock goes before it is at zero again: the 33 bits of a stamp.
 const TURN: i64 = 1 << 33;
 
+/// How long the input is waited for, in all, once a kept clock went back, for what tracks still have of before it.
+const APART: Duration = Duration::from_secs(APART_SECONDS as u64);
+
 /// Split: one input of a container's bytes; outputs, once it has read the container's head: its main picture track
 /// first, its main sound track second, then the others in the container's order. Its packets are placed on the
 /// clock `Reading::clock` says, one for all its tracks.
@@ -770,6 +784,8 @@ impl Split {
                 queued: 0,
                 done: false,
                 failed: None,
+                went_back: false,
+                waiting: None,
             }),
             changed: Condvar::new(),
             wake,
@@ -786,8 +802,10 @@ impl Split {
                 };
                 let outcome = split(reader, &read, &timed, &reading);
                 let mut state = read.state();
+                // Nothing that comes of a read after the split was done is a failure.
                 if let Err(why) = outcome
                     && !state.cancelled
+                    && !state.done
                 {
                     state.failed = Some(why);
                 }
@@ -801,6 +819,11 @@ impl Split {
             thread: (!own_reader).then_some(thread),
             timing,
         })
+    }
+
+    /// What to see of a kept clock that went back, and do about it.
+    pub(crate) fn ending(&self) -> Ending {
+        Ending(Arc::clone(&self.shared))
     }
 
     /// Whether the container's head was read: its outputs are then all there are.
@@ -821,6 +844,35 @@ impl Split {
             || !(state.done
                 && state.failed.is_none()
                 && state.outputs.iter().all(|(units, _)| units.is_empty()))
+    }
+}
+
+/// What whoever runs a split sees of a jump back of a kept clock.
+pub(crate) struct Ending(Arc<SplitShared>);
+
+impl Ending {
+    /// Whether the clock went back.
+    pub(crate) fn went_back(&self) -> bool {
+        self.0.state().went_back
+    }
+
+    /// Whether the split waits for its input, for what its tracks still have of before the jump. An input that has
+    /// given nothing for `silent` is read no further.
+    pub(crate) fn awaits(&self, silent: Duration) -> bool {
+        let mut state = self.0.state();
+        if state.done {
+            return false;
+        }
+        match state.waiting {
+            Some(since) if since.elapsed() >= silent => {
+                state.done = true;
+                drop(state);
+                self.0.changed.notify_all();
+                (self.0.wake)();
+                false
+            }
+            waiting => waiting.is_some(),
+        }
     }
 }
 
@@ -986,10 +1038,29 @@ fn split(
         state.headed = true;
     }
     (shared.wake)();
+    // When each track was last given a packet, in the clock's ticks; the jump back of a kept clock once it is met,
+    // and how long the input has been waited for since.
+    let mut gave: Vec<Option<i64>> = alloc::vec![None; order.len()];
+    let mut jump: Option<Jump> = None;
+    let mut waited = Duration::ZERO;
     loop {
         let packet = match early.pop_front() {
             Some(packet) => Some(packet),
-            None => next_packet(&mut input, shared, timing, reading.damaged)?,
+            None if jump.is_none() => next_packet(&mut input, shared, timing, reading.damaged)?,
+            None => {
+                let since = Instant::now();
+                shared.state().waiting = Some(since);
+                let packet = next_packet(&mut input, shared, timing, reading.damaged);
+                waited += since.elapsed();
+                let mut state = shared.state();
+                state.waiting = None;
+                // Read no further: it was silent, or has trickled for as long as tracks may be apart.
+                if state.done || waited >= APART {
+                    return Ok(());
+                }
+                drop(state);
+                packet?
+            }
         };
         let Some(mut packet) = packet else {
             return Ok(());
@@ -1035,14 +1106,38 @@ fn split(
         }
         // Where the clock jumps, pictures sent after the first over it are shown before it: once begun, they are placed
         // in the order they are sent in.
+        let decoded = packet.dts().or(packet.pts());
+        let decoded = decoded.map(|at| at.rescale(bases[of], base));
+        if let Some(jump) = &mut jump {
+            match jump.side(place, decoded, gave[place]) {
+                Side::Before => {}
+                Side::Over => continue,
+                Side::Read => return Ok(()),
+            }
+        }
         let at = if by_shown && place == 0 && !timeline.begun() {
             packet.pts().or(packet.dts())
         } else {
             packet.dts().or(packet.pts())
         };
-        if let Some(at) = at {
+        // What is of before a jump of a kept clock is where the input has it.
+        if jump.is_none()
+            && let Some(at) = at
+        {
             timeline.begins(at, primed[of], bases[of]);
-            let moved = timeline.place(place, at, bases[of])? - at;
+            let moved = match timeline.place(place, at, bases[of]) {
+                Ok(placed) => placed - at,
+                Err(WentBack) => {
+                    let over = decoded.unwrap_or_else(|| at.rescale(bases[of], base));
+                    let met = Jump::new(place, over, &gave, base);
+                    shared.state().went_back = true;
+                    if met.all_came() {
+                        return Ok(());
+                    }
+                    jump = Some(met);
+                    continue;
+                }
+            };
             if moved != 0 {
                 packet.set_pts(packet.pts().map(|shown| shown + moved));
                 packet.set_dts(packet.dts().map(|decoded| decoded + moved));
@@ -1052,15 +1147,16 @@ fn split(
             continue;
         };
         let mut state = shared.state();
-        while state.queued >= SPLIT_OUT && !state.cancelled {
+        while state.queued >= SPLIT_OUT && !state.cancelled && !state.done {
             state = shared
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        if state.cancelled {
+        if state.cancelled || state.done {
             return Ok(());
         }
+        gave[place] = decoded.or(gave[place]);
         state.outputs[place].0.push_back(unit);
         state.queued += 1;
         drop(state);
@@ -3046,6 +3142,8 @@ struct Counts {
     gives: Option<fn(u64) -> bool>,
     #[cfg(test)]
     numbered: u64,
+    #[cfg(test)]
+    at_end: Option<fn() -> Result<(), ProviderError>>,
 }
 
 impl Counts {
@@ -4067,6 +4165,10 @@ impl Part for Encode {
             return Ok(());
         }
         self.eof = true;
+        #[cfg(test)]
+        if let Some(first) = self.counts.at_end {
+            first()?;
+        }
         // Fewer pictures than the rate is told by: at what they said.
         self.begin_kept()?;
         if self.encoder.is_none() {
@@ -4187,6 +4289,12 @@ impl Part for Encode {
     fn stand_in(&mut self, gives: fn(u64) -> bool) {
         self.counts.gives = Some(gives);
         // Named to ask for the stand-in: no encoder's own.
+        self.asked.preset = None;
+    }
+
+    #[cfg(test)]
+    fn stand_in_at_end(&mut self, first: fn() -> Result<(), ProviderError>) {
+        self.counts.at_end = Some(first);
         self.asked.preset = None;
     }
 }

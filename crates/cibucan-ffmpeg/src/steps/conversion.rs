@@ -1,18 +1,23 @@
 //! A whole conversion of one container's bytes into another's, on the engine's parts: the tracks a [`Conversion`]
 //! takes, each handed on or decoded, filtered and encoded, or a picture made for sound that has none, all to one
 //! join. Its input is read on the split's own thread and its picture decoded on another; everything else, and the
-//! writing, is done on the caller's.
+//! writing, is done on the caller's. On a clock that is kept the parts run on a thread of their own and the caller only
+//! writes: a clock that went back ends the input there, and what came before it is finished and written first.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::io::{Read, Write};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Instant;
 
 use cibucan::guatiao::library::ProviderError;
 use cibucan::model::Limit;
+use cibucan::unit::Unit;
 use cibucan_media::formats::medium;
 use cibucan_media::forms::{PacketDescription, layout};
 
@@ -343,12 +348,65 @@ fn said(why: ProviderError) -> String {
     why.message().to_string()
 }
 
+/// Why a conversion stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// The input's clock went back far where the output keeps it, and all that came before is written: a host asks
+    /// for this case by its code.
+    WentBack,
+    /// Anything else, in words.
+    Failed(String),
+}
+
+/// The words of [`Stopped::WentBack`].
+const WENT_BACK: &str = "the input's clock went back, and the output keeps it";
+
+impl Stopped {
+    /// As an error, `otherwise` saying what any other case than a clock that went back is.
+    pub(crate) fn error(&self, otherwise: fn(&str) -> ProviderError) -> ProviderError {
+        match self {
+            Stopped::WentBack => cibucan::error::clock_went_back(WENT_BACK),
+            Stopped::Failed(why) => otherwise(why),
+        }
+    }
+}
+
+impl core::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Stopped::WentBack => WENT_BACK,
+            Stopped::Failed(why) => why,
+        })
+    }
+}
+
+impl From<String> for Stopped {
+    fn from(why: String) -> Stopped {
+        Stopped::Failed(why)
+    }
+}
+
+impl From<Stopped> for String {
+    fn from(why: Stopped) -> String {
+        why.to_string()
+    }
+}
+
+/// Once a kept clock went back: how long an input that gives nothing is still waited for, for what tracks have of
+/// before the jump.
+const SILENT: Duration = Duration::from_secs(2);
+/// Once a kept clock went back and the input is read: how long the parts may go without moving anything before they
+/// are left behind, what they held with them. Time spent writing the output is not counted.
+const FINISH_WITHIN: Duration = Duration::from_secs(10);
+/// How often a run on a kept clock is looked at.
+const TICK: Duration = Duration::from_millis(100);
+
 /// Converts `input` into `output` until the input is over. Returns then, or with why it could not go on.
 pub(crate) fn run(
     conversion: &Conversion,
     input: impl Read + Send + 'static,
     mut output: impl Write,
-) -> Result<(), String> {
+) -> Result<(), Stopped> {
     super::started()?;
     let bell = Arc::new(Bell::default());
     let wake: Wake = {
@@ -364,26 +422,120 @@ pub(crate) fn run(
         }
         bell.wait_since(seen);
     }
-    let mut pipeline = pipeline_of(conversion, split, wake)?;
-    let unwritten = |why: std::io::Error| format!("the output could not be written: {why}");
+    let unwritten =
+        |why: std::io::Error| Stopped::Failed(format!("the output could not be written: {why}"));
     let mut written = false;
-    loop {
-        let seen = bell.count();
-        while let Some(unit) = pipeline.next_unit().map_err(said)? {
-            let bytes = unit.bytes(0).unwrap_or(&[]);
-            written |= !bytes.is_empty();
-            output.write_all(bytes).map_err(unwritten)?;
-            output.flush().map_err(unwritten)?;
-        }
-        if pipeline.over() {
-            break;
-        }
-        bell.wait_since(seen);
+    let write = |unit: Unit| {
+        let bytes = unit.bytes(0).unwrap_or(&[]);
+        written |= !bytes.is_empty();
+        output.write_all(bytes).map_err(unwritten)?;
+        output.flush().map_err(unwritten)
+    };
+    // Only a clock that is kept can go back and stop the conversion.
+    if reading(conversion).clock == Clock::Kept {
+        aside(conversion, split, bell, wake, write)?;
+    } else {
+        let mut pipeline = pipeline_of(conversion, split, wake)?;
+        pump(&mut pipeline, &bell, write)?;
     }
     if written {
         Ok(())
     } else {
-        Err("the input ended before it had shown anything".to_string())
+        Err(Stopped::Failed(
+            "the input ended before it had shown anything".to_string(),
+        ))
+    }
+}
+
+/// Runs `pipeline` to its end, giving `give` each unit as soon as it is made.
+fn pump(
+    pipeline: &mut Pipeline,
+    bell: &Bell,
+    mut give: impl FnMut(Unit) -> Result<(), Stopped>,
+) -> Result<(), Stopped> {
+    loop {
+        let seen = bell.count();
+        while let Some(unit) = pipeline
+            .next_unit()
+            .map_err(|why| Stopped::Failed(said(why)))?
+        {
+            give(unit)?;
+        }
+        if pipeline.over() {
+            return Ok(());
+        }
+        bell.wait_since(seen);
+    }
+}
+
+/// What the thread that runs the parts sends.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one waits at a time, and most are units"
+)]
+enum Made {
+    Unit(Unit),
+    Over(Result<(), Stopped>),
+}
+
+/// Runs the parts of a conversion on a thread of their own and writes here, so that once the clock went back one that
+/// fails or hangs is not waited for: the answer is then the clock's, whatever became of the parts.
+fn aside(
+    conversion: &Conversion,
+    split: Split,
+    bell: Arc<Bell>,
+    wake: Wake,
+    mut write: impl FnMut(Unit) -> Result<(), Stopped>,
+) -> Result<(), Stopped> {
+    let ending = split.ending();
+    let moved = Arc::new(AtomicU64::new(0));
+    let (send, made) = sync_channel(1);
+    let (conversion, beat) = (conversion.clone(), Arc::clone(&moved));
+    std::thread::Builder::new()
+        .name("cibucan FFmpeg run".to_string())
+        .spawn(move || {
+            let went = pipeline_of(&conversion, split, wake)
+                .map_err(Stopped::Failed)
+                .and_then(|pipeline| {
+                    pump(&mut pipeline.beating(beat), &bell, |unit| {
+                        send.send(Made::Unit(unit))
+                            .map_err(|_| Stopped::Failed("nobody takes the output".to_string()))
+                    })
+                });
+            let _ = send.send(Made::Over(went));
+        })
+        .map_err(|why| Stopped::Failed(format!("no thread for the run: {why}")))?;
+    let (mut quiet, mut seen) = (Instant::now(), 0);
+    let over = |went: Result<(), Stopped>| {
+        if ending.went_back() {
+            Err(Stopped::WentBack)
+        } else {
+            went
+        }
+    };
+    loop {
+        match made.recv_timeout(TICK) {
+            Ok(Made::Unit(unit)) => {
+                write(unit)?;
+                // A reader that is slow takes its time: none of it is the parts'.
+                quiet = Instant::now();
+            }
+            Ok(Made::Over(went)) => return over(went),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return over(Err(Stopped::Failed(
+                    "a part of the run stopped".to_string(),
+                )));
+            }
+        }
+        if ending.went_back() {
+            let now = moved.load(Ordering::Relaxed);
+            if ending.awaits(SILENT) || now != seen {
+                (quiet, seen) = (Instant::now(), now);
+            } else if quiet.elapsed() >= FINISH_WITHIN {
+                return Err(Stopped::WentBack);
+            }
+        }
     }
 }
 
@@ -391,9 +543,10 @@ pub(crate) fn run(
 mod tests {
     use alloc::string::ToString;
 
+    use cibucan::guatiao::library::ProviderError;
     use cibucan_media::limits::{Limits, MAX_HEIGHT};
     use cibucan_media::testing::drive;
-    use cibucan_media::{ByteConverter, Spec};
+    use cibucan_media::{ByteConverter, Spec, StreamSpec, readiness};
 
     use super::super::parts::{Encode, Part};
     use super::super::sample::{self, Sample};
@@ -403,12 +556,98 @@ mod tests {
     /// The preset whose encoder takes every picture and gives nothing.
     const GIVES_NOTHING: &str = "gives nothing";
 
-    /// `encode`, which gives nothing where `encoding` says that preset.
+    /// The presets whose encoder fails, or never comes back, when its input ends.
+    const FAILS_AT_ITS_END: &str = "fails at its end";
+    const HANGS_AT_ITS_END: &str = "hangs at its end";
+
+    /// `encode`, which gives nothing, or fails or hangs at its end, where `encoding` says that preset.
     pub(super) fn standing_in(mut encode: Encode, encoding: &Encoding) -> Encode {
-        if encoding.preset == GIVES_NOTHING {
-            encode.stand_in(|_| false);
+        match encoding.preset.as_str() {
+            GIVES_NOTHING => encode.stand_in(|_| false),
+            FAILS_AT_ITS_END => {
+                encode.stand_in_at_end(|| Err(cibucan::error::internal("it fails at its end")));
+            }
+            HANGS_AT_ITS_END => encode.stand_in_at_end(|| {
+                loop {
+                    std::thread::park();
+                }
+            }),
+            _ => {}
         }
         encode
+    }
+
+    /// Why a session of `spec` given all of `input` stopped.
+    fn stopped_by(engine: &FfmpegConverter, spec: Spec, input: &[u8]) -> ProviderError {
+        let mut session = engine.open(spec).expect("a session");
+        let mut buffer = alloc::vec![0u8; 64 * 1024];
+        let mut written = 0;
+        loop {
+            let offering = if written < input.len() {
+                readiness::WRITABLE
+            } else {
+                0
+            };
+            let state = match session.poll(readiness::READABLE | offering, 100) {
+                Ok(state) => state,
+                Err(why) => return why,
+            };
+            if state & offering != 0 {
+                match session.write(&input[written..]) {
+                    Ok(taken) => written += usize::try_from(taken).expect("what was taken"),
+                    Err(why) => return why,
+                }
+            }
+            if state & readiness::READABLE != 0 {
+                if let Err(why) = session.read(&mut buffer) {
+                    return why;
+                }
+            } else {
+                assert!(state & readiness::ENDED == 0, "it ended");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_that_fails_or_hangs_at_a_clock_that_went_back_neither_hides_it_nor_holds_the_session()
+    {
+        let once = sample::make(
+            super::super::tests::library(),
+            &Sample::new("video/mp2t", 320, 180),
+        )
+        .expect("made");
+        // Twice over: the second begins two seconds before the first ended.
+        let input = [once.as_slice(), once.as_slice()].concat();
+        let spec = Spec {
+            from: "video/mp2t; codecs=\"avc1, mp4a.40.2\"".to_string(),
+            to: "video/mp2t; codecs=\"avc1, mp4a.40.2\"".to_string(),
+            limits: Limits::new().with(MAX_HEIGHT, 90),
+            stream: Some(StreamSpec {
+                keep_clock: Some(true),
+                ..StreamSpec::default()
+            }),
+            ..Spec::default()
+        };
+        cibucan::testing::within(120, move || {
+            stopped_each_way(&spec, &input);
+        });
+    }
+
+    fn stopped_each_way(spec: &Spec, input: &[u8]) {
+        for preset in ["ultrafast", FAILS_AT_ITS_END, HANGS_AT_ITS_END] {
+            let engine = FfmpegConverter::try_from(FfmpegConfig {
+                mode: Some("library".to_string()),
+                hardware: "off".to_string(),
+                preset: preset.to_string(),
+                ..FfmpegConfig::default()
+            })
+            .expect("a configuration");
+            let why = stopped_by(&engine, spec.clone(), input);
+            assert!(
+                cibucan::error::is_clock_went_back(&why),
+                "{preset}: {why:?}"
+            );
+        }
     }
 
     #[test]

@@ -7,11 +7,12 @@ use core::any::Any;
 use core::time::Duration;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+use cibucan_media::guatiao::Status;
 use cibucan_media::guatiao::library::ProviderError;
 use cibucan_media::{Session, readiness};
 use cibucan_media::{SessionInfo, error};
@@ -58,6 +59,8 @@ pub struct ProcessSession {
     stderr_read: Receiver<()>,
     /// Whether the exit status was already looked at.
     judged: bool,
+    /// An exit code that means a failure of its own, and the status it is answered with.
+    coded: Option<(i32, Status)>,
     held: Option<Box<dyn Any + Send>>,
 }
 
@@ -138,6 +141,7 @@ impl ProcessSession {
                 stderr,
                 stderr_read,
                 judged: false,
+                coded: None,
                 held: None,
             }),
             Err(failed) => {
@@ -146,6 +150,13 @@ impl ProcessSession {
                 Err(failed)
             }
         }
+    }
+
+    /// Answers a process that exits with `code` with `status`, where any other failure is internal. A write that
+    /// finds it gone takes nothing, and the failure is said once its output has been read to the end.
+    pub fn failing_as(mut self, code: i32, status: Status) -> ProcessSession {
+        self.coded = Some((code, status));
+        self
     }
 
     /// Keeps `value` alive until the session is dropped.
@@ -168,32 +179,43 @@ impl ProcessSession {
             .join(" / ")
     }
 
+    /// How the process ended, waited for [`EXIT_WAIT`] at most.
+    fn exited(&mut self) -> Option<ExitStatus> {
+        let deadline = Instant::now() + EXIT_WAIT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The status of its own an exit of `ended` is answered with, if it has one.
+    fn status_of(&self, ended: ExitStatus) -> Option<Status> {
+        let (code, status) = self.coded?;
+        (ended.code() == Some(code)).then_some(status)
+    }
+
     /// Once the output has ended: an error if the process failed. A process
     /// that has not exited within [`EXIT_WAIT`] is not judged.
     fn judge(&mut self) -> Result<(), ProviderError> {
         if core::mem::replace(&mut self.judged, true) {
             return Ok(());
         }
-        let deadline = Instant::now() + EXIT_WAIT;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(status)) => {
-                    // Its last words may still be in the pipe. Bounded, in
-                    // case something it started holds the pipe open.
-                    let _ = self.stderr_read.recv_timeout(EXIT_WAIT);
-                    return Err(error::internal(&format!(
-                        "`{}` failed ({status}): {}",
-                        self.program,
-                        self.last_words()
-                    )));
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => return Ok(()),
-            }
-        }
+        let Some(ended) = self.exited().filter(|ended| !ended.success()) else {
+            return Ok(());
+        };
+        // Its last words may still be in the pipe. Bounded, in case
+        // something it started holds the pipe open.
+        let _ = self.stderr_read.recv_timeout(EXIT_WAIT);
+        let message = format!("`{}` failed ({ended}): {}", self.program, self.last_words());
+        Err(match self.status_of(ended) {
+            Some(status) => ProviderError::new(status, &message),
+            None => error::internal(&message),
+        })
     }
 }
 
@@ -234,11 +256,20 @@ impl Session for ProcessSession {
         match self.input.write(src) {
             Taken::Some(taken) => Ok(taken as i64),
             Taken::None => Ok(0),
-            Taken::Gone => Err(error::gone(&format!(
-                "`{}` stopped reading its input: {}",
-                self.program,
-                self.last_words()
-            ))),
+            Taken::Gone => {
+                if self.coded.is_some()
+                    && let Some(ended) = self.exited()
+                    && self.status_of(ended).is_some()
+                {
+                    self.input.close();
+                    return Ok(0);
+                }
+                Err(error::gone(&format!(
+                    "`{}` stopped reading its input: {}",
+                    self.program,
+                    self.last_words()
+                )))
+            }
         }
     }
 

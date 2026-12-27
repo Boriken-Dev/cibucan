@@ -202,8 +202,23 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - A track that was away is placed where the others are when it comes back.
 - A jump of the input's clock (back by over 1 s, ahead by over 10 s) is closed where the output counts for itself or
   was told where it begins, each track on its own side of it for up to 5 s; less than that ahead is time without
-  pictures. On a kept clock (`keep_clock` alone) a jump ahead is in the output as it is, and one back ends the session
-  in words. A transport stream's clock that comes round to zero goes on, past its 33 bits.
+  pictures. A transport stream's clock that comes round to zero goes on, past its 33 bits.
+- On a kept clock (`keep_clock` alone) a jump ahead is in the output as it is. One back by over 1 s ends the
+  conversion on the libraries with the status `error::CLOCK_WENT_BACK` (`error::is_clock_went_back`): a byte session,
+  its step (`ability<N>`), on a device, and in the worker, which leaves with exit status 86 to say it. Before the
+  error, everything read from before the jump is given out: decoders, filters and encoders are emptied and the
+  container is finished. Nothing from after it is, and no more input is taken. No time comes with the error. The
+  pictures shown before the key frame at the jump but sent after it are on the new clock, so they are after it. By
+  the command nothing says it (below). The steps of a chain (`split`…`join`) keep the input's times as they are and
+  never stop for this.
+- How long that ending may take: the input is read on only for what other tracks still have from before the jump,
+  until each came to it, or one is 5 s past it, or the input has been waited for 5 s in all, or has given nothing for
+  2 s. Then the parts finish. One that fails there does not change the error; when nothing has moved for 10 s (time
+  spent writing the output is not counted) they are left behind, what they held with them, and the error is answered.
+  In the worker that ends with the process; in the host's process such a thread stays. A slow reader is waited for,
+  and a session cancelled or whose reader went away answers as at any time.
+- A container's reader holds a track's last packet until the next begins. So from an input that goes silent after
+  the jump, a track that sent nothing from the other side of it may lose its last packet.
 - Captions of pictures a `frame_rate` limit drops go on the next ones given, 31 pairs to a picture, without
   their padding. Those that waited 5 s are dropped, a picture's pairs together.
 - `Encoding::device` (`OnDevice`; the words `device=`, `decoder=`, `which=`) names the one encoder tried and where the
