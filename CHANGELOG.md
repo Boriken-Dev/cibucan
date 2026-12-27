@@ -122,6 +122,9 @@ All notable changes to this project are documented here. The format is based on
   in the shape it is shown in; a size that changes opens the encoder anew in a transport stream; limits only lower;
   only pictures marked interlaced are deinterlaced; a track of which nothing decodes, and an encoder that gives
   nothing, fail the session.
+- `cibucan-ffmpeg`: pictures marked interlaced are made progressive when H.264, HEVC or AV1 is encoded, also of an
+  input said not to be interlaced: players of these want no fields. `deinterlace` = false keeps them, whatever is said
+  of the input; it was ignored. MPEG-2 of an input said not to be interlaced keeps its fields as before.
 
 ### Fixed
 
@@ -138,12 +141,14 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: a change of picture size failed a conversion into MP4 or Matroska; the new pictures are fitted
   into the first size, with black where they do not fill it.
 - `cibucan-ffmpeg`: a frame rate limit on the libraries lost the captions of the pictures it dropped.
-- `cibucan-ffmpeg`: a picture kept in two fields was scaled as one, the fields running into each other.
-- `cibucan-ffmpeg`: the command made MPEG-2 at 200 kbit/s whatever the picture when no rate was asked for; it is made
-  to a quality.
 - `cibucan-ffmpeg`: captions that came faster than the few pictures of a frame rate limit carry were ever later; the
   oldest are dropped after five seconds. The padding a broadcast sends between its captions took their room, so an
   ordinary one's were late at any limit; it is left out.
+- `cibucan-ffmpeg`: a picture kept in two fields was scaled as one, the fields running into each other.
+- `cibucan-ffmpeg`: the command deinterlaced every picture of an input said to be interlaced, the progressive ones too,
+  and on a device none of an input nothing is said of; it deinterlaces those that are marked.
+- `cibucan-ffmpeg`: the command made MPEG-2 at 200 kbit/s whatever the picture when no rate was asked for; it is made
+  to a quality.
 - `cibucan-ffmpeg`: x264 and x265 made groups whose first picture is not IDR, so a segment cut there needed the one
   before it.
 - `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture

@@ -133,7 +133,9 @@ pub struct StreamSpec {
     pub starts_at_ms: Option<u64>,
     /// The longest a fragment of a fragmented container may be, in milliseconds.
     pub fragment_ms: Option<u32>,
-    /// `Some(true)`: deinterlace the picture. An engine deinterlaces an interlaced picture it encodes anyway.
+    /// `Some(true)`: make interlaced pictures progressive. `Some(false)`: keep the fields of those that are encoded.
+    /// Not said, an engine makes those it encodes progressive wherever the codec's players want them so, whatever
+    /// `input` says of them.
     pub deinterlace: Option<bool>,
     /// `Some(false)`: leave the picture out. `Some(true)`: make a blank one for an input that has none.
     pub picture: Option<bool>,

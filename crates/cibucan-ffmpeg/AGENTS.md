@@ -187,17 +187,20 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 output written on the caller's thread, which waits on a `Bell` the parts ring. What a part does holds for a session:
 
 - An encoded picture is held to `rotation` 0, 4:2:0 of 8 bits (`nv12` for a device's encoder) and the limits, by
-  `filter.picture`; one handed on keeps its turn and shape. Only pictures marked interlaced are deinterlaced.
+  `filter.picture`; one handed on keeps its turn and shape.
+- Pictures marked interlaced are made progressive, by the command as well, and no other is touched, whatever is said of
+  the input. They keep their fields when `deinterlace` is `Some(false)`, and in MPEG-2, whose players show fields, when
+  the input is said not to be interlaced.
 - Only a transport stream has its setup in the stream, so only there an encoder opens anew at a new size. MP4 and
   Matroska keep the size and pixel shape of the first pictures: later ones are fitted into it, whole, with black
   beside or above.
 - A transport stream of several sounds waits 2 s for one that is quiet, not the muxer's 10.
 - A track that was away is placed where the others are when it comes back.
+- Captions of pictures a `frame_rate` limit drops go on the next ones given, 31 pairs to a picture, without
+  their padding. Those that waited 5 s are dropped, a picture's pairs together.
 - `Encoding::device` (`OnDevice`; the words `device=`, `decoder=`, `which=`) names the one encoder tried and where the
   picture is decoded; the filters work in memory. Black pictures made for sound are the processor's.
 - A track is left out when it shows nothing for `PATIENCE`; one of which nothing decodes fails the session.
-- Captions of pictures a `frame_rate` limit drops go on the next ones given, 31 pairs to a picture, without
-  their padding. Those that waited 5 s are dropped, a picture's pairs together.
 - The join is `prompt`: it holds little, so an output nobody reads stops the input soon.
 
 ## Functions
@@ -232,8 +235,8 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - MPEG-2 with no rate and no `quality`: the command, which does not know the size, codes it to a quantizer (`-q:v
   6`); the libraries give it a rate for its size, as any encoder with no quality of its own.
 - The command drops the captions of pictures a `frame_rate` limit drops.
-- The command writes a picture kept in two fields (input said not interlaced) as whole pictures; the libraries mark
-  the fields.
+- The command writes a picture kept in two fields as whole pictures; the libraries mark the
+  fields in H.264 and MPEG-2. HEVC and AV1 have whole pictures either way.
 - The command takes a stream that returns after 10 s for a jump of the input's clock.
 - Not handled, FFmpeg's: a PID whose codec changes keeps the codec first listed (nothing more of it comes out); an
   MP4 with negative composition offsets is read with its pictures late by the depth of their reordering. An ignored

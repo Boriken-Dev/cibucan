@@ -9,7 +9,7 @@ use std::io::Write as _;
 use std::time::Instant;
 
 use cibucan_ffmpeg::{Ffmpeg, FfmpegConfig, FfmpegConverter};
-use cibucan_media::formats::codec::{AAC, AC3, H264, MPEG2};
+use cibucan_media::formats::codec::{AAC, AC3, H264, HEVC, MPEG2};
 use cibucan_media::formats::tag_of;
 use cibucan_media::limits::MAX_HEIGHT;
 use cibucan_media::{ByteConverter, Spec, StreamSpec, readiness};
@@ -19,6 +19,7 @@ use crate::broadcast;
 /// The H.264 encoders these builds may have; the second makes no fields and writes no captions.
 pub const H264_ENCODERS: &[&str] = &["libx264", "libopenh264"];
 pub const X264: &[&str] = &["libx264"];
+pub const HEVC_ENCODERS: &[&str] = &["libx265", "libkvazaar"];
 
 /// How long a live conversion is left quiet before what it gave is judged.
 pub const QUIET: Duration = Duration::from_secs(5);
@@ -65,6 +66,20 @@ pub fn not_run(what: &str) {
 /// The picture codecs a test has `way` make. H.264 takes one of `encoders`, in the program for the command and in
 /// these libraries otherwise, and is said not to have been tried where there is none.
 pub fn made_codecs(way: &str, encoders: &[&str]) -> Vec<&'static str> {
+    if makes(way, "H.264", encoders) {
+        vec![MPEG2, H264]
+    } else {
+        vec![MPEG2]
+    }
+}
+
+/// HEVC, when `way` has an encoder of it, as [`made_codecs`] finds H.264's.
+pub fn made_hevc(way: &str) -> Option<&'static str> {
+    makes(way, "HEVC", HEVC_ENCODERS).then_some(HEVC)
+}
+
+/// Whether `way` has one of `encoders`; that `codec` was not tried is said when it has none.
+fn makes(way: &str, codec: &str, encoders: &[&str]) -> bool {
     let has = if way == "command" {
         let names = Ffmpeg::new(&program()).encoder_names();
         let names = names.expect("the program says its encoders");
@@ -72,13 +87,11 @@ pub fn made_codecs(way: &str, encoders: &[&str]) -> Vec<&'static str> {
     } else {
         broadcast::encoder_of(encoders).is_some()
     };
-    if has {
-        vec![MPEG2, H264]
-    } else {
+    if !has {
         let wanted = encoders.join(" or ");
-        not_run(&format!("{way} into H.264: there is no {wanted} here"));
-        vec![MPEG2]
+        not_run(&format!("{way} into {codec}: there is no {wanted} here"));
     }
+    has
 }
 
 /// A transport stream of a picture and a sound, as a format says it.

@@ -1,5 +1,6 @@
-//! A broadcast said not to be interlaced keeps what its pictures are: the libraries encode them as fields, each
-//! scaled by itself. The command is told nothing of them and writes them as whole pictures, so it is not held here.
+//! A broadcast asked for with `deinterlace` false, and one in MPEG-2 said not to be interlaced, keeps what its
+//! pictures are: the libraries encode them as fields, each scaled by itself. The command is told nothing of them and
+//! writes them as whole pictures, so it is not held here.
 
 #![cfg(feature = "library")]
 
@@ -32,17 +33,29 @@ fn a_picture_kept_in_fields_is_scaled_field_by_field() {
     for way in ways().into_iter().filter(|way| *way != "command") {
         let engine = engine(way, |_| {});
         for codec in made_codecs(way, X264) {
-            let in_fields = |height: Option<u64>| -> Spec {
+            let in_fields = |said, asked, height: Option<u64>| -> Spec {
                 let mut spec = into_codec(MPEG2, codec);
-                stream(&mut spec).input.interlaced = Some(false);
+                stream(&mut spec).input.interlaced = said;
+                stream(&mut spec).deinterlace = asked;
                 if let Some(height) = height {
                     spec.limits.set(MAX_HEIGHT, height);
                 }
                 spec
             };
-            for (size, height) in [("", None), (", smaller", Some(240))] {
-                let what = format!("{way}: into {codec}{size}, in fields");
-                match made_by(&engine, in_fields(height), &input) {
+            let mut cases = vec![
+                (Some(false), Some(false), None),
+                (Some(true), Some(false), None),
+                (None, Some(false), None),
+                (None, Some(false), Some(240)),
+            ];
+            if codec == MPEG2 {
+                cases.push((Some(false), None, None));
+            }
+            for (said, asked, height) in cases {
+                let what = format!(
+                    "{way}: into {codec} of {height:?} lines, said {said:?}, asked {asked:?}"
+                );
+                match made_by(&engine, in_fields(said, asked, height), &input) {
                     Err(why) => wrong.push(format!("{what}: {why}")),
                     Ok((_, read)) => {
                         let marked = read.seen.iter().filter(|seen| seen.interlaced).count();
@@ -62,7 +75,7 @@ fn a_picture_kept_in_fields_is_scaled_field_by_field() {
             }
             // Scaled as one picture, the two fields run into each other.
             let what = format!("{way}: into {codec}, its fields scaled");
-            match made_by(&engine, in_fields(Some(240)), &shaded) {
+            match made_by(&engine, in_fields(None, Some(false), Some(240)), &shaded) {
                 Err(why) => wrong.push(format!("{what}: {why}")),
                 Ok((_, read)) => {
                     let combed = read.seen.iter().map(|seen| seen.combed).sum::<f64>()
