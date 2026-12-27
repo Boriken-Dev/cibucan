@@ -36,6 +36,8 @@ ffmpeg-next = { workspace = true, optional = true }
 
 [dev-dependencies]
 cibucan = { workspace = true, features = ["testing"] }
+# Reads the captions of a broadcast converted in a test.
+cibucan-captions = { workspace = true }
 cibucan-media = { workspace = true, features = ["testing"] }
 sysinfo = { workspace = true }
 
