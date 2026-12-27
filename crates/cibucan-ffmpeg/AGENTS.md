@@ -117,6 +117,8 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
     turns the picture (`transpose`, or both flips) before it scales, so sizes are of the upright picture; it makes
     no other turn. A picture whose pixels are not square, scaled under a limit, is fitted in its shown shape in
     square pixels (720x576 at 64:45 to a width of 640 is 640x360); else its `pixel_aspect` is carried.
+  - `decode` that passes damage over and has given nothing after 600 packets fails the run (a live input has no end
+    to say it at).
   - `mpeg2video` reads its rate from its time base and takes only those MPEG-2 writes, so `encode` counts in pictures
     of the next such rate at or above theirs and gives its packets on the pictures' clock.
   - Split says a track's `pixel_aspect` (the container's, else the stream's), `rotation` (its display matrix, to

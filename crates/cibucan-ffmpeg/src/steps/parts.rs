@@ -1323,6 +1323,10 @@ enum Decoder {
     Sound(decoder::Audio),
 }
 
+/// Packets a decoder that passes damage over takes without giving anything before the run fails: a live input has no
+/// end to say it at.
+const NOTHING: u64 = 600;
+
 /// Packets kept since the last one a decoder can begin at, to give a decoder in memory if the device fails.
 const KEPT: usize = 600;
 
@@ -1454,6 +1458,16 @@ impl Decode {
         Err(cibucan::error::bad_value(&format!(
             "nothing of a track could be decoded: {why}"
         )))
+    }
+
+    /// Fails a decoder that passes damage over and has given nothing after [`NOTHING`] packets: a live input has no
+    /// end to say it at.
+    fn fail_a_silent_track(&self) -> Result<(), ProviderError> {
+        let alone = self.device.is_none() || self.fell_back.is_some();
+        if alone && !self.unproven && self.sent + self.refused.0 >= NOTHING {
+            return self.check_read();
+        }
+        Ok(())
     }
 
     /// How long the frame just decoded lasts, in ticks: a picture by the rate the stream states, sound by its
@@ -1838,6 +1852,7 @@ impl Part for Decode {
 
     fn put(&mut self, _input: u32, unit: Unit) -> Result<Option<Unit>, ProviderError> {
         self.drain()?;
+        self.fail_a_silent_track()?;
         if self.out.len() >= ROOM || self.giving {
             return Ok(Some(unit));
         }
