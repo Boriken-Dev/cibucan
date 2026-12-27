@@ -51,7 +51,7 @@ before it is refused at load.
 - `DeviceFailure { device, tried, reason }`, `Cost { cpu, ratio = 1.0, latency_ms }`.
 - `Spec { from, to, limits, range: Option<Range>, device, options, stream: Option<StreamSpec> }`.
 - `StreamSpec { input: StreamInfo, keep_clock, starts_at_ms, fragment_ms, deinterlace, picture, picture_track,
-  sound_track, every_sound, downmix, input_again }`; `StreamInfo { width, height, rate_kbps, frame_rate, interlaced,
+  sound_track, every_sound, downmix, input_again, whole }`; `StreamInfo { width, height, rate_kbps, frame_rate, interlaced,
   has_picture }`.
 - `Media { format, properties: Limits }`, `SessionInfo { output: Media, device, again: Option<Range> }`,
   `Notice { component, version, license, text }`.

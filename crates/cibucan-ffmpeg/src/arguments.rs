@@ -532,15 +532,17 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
 
         push(&["-c:v", encoder]);
         match encoder {
-            "libx264" => push(&[
-                "-preset",
-                &settings.preset,
-                "-tune",
-                "zerolatency",
-                "-pix_fmt",
-                "yuv420p",
-            ]),
-            "libx265" => push(&["-preset", &settings.preset, "-tune", "zerolatency"]),
+            "libx264" | "libx265" => {
+                push(&["-preset", &settings.preset]);
+                // Shown in the order they are coded, looked ahead at or not.
+                push(match spec.whole {
+                    true => &["-bf", "0"],
+                    false => &["-tune", "zerolatency"],
+                });
+                if encoder == "libx264" {
+                    push(&["-pix_fmt", "yuv420p"]);
+                }
+            }
             // It drops pictures to keep to its rate unless told not to.
             "libopenh264" => push(&["-allow_skip_frames", "0", "-pix_fmt", "yuv420p"]),
             // The fastest presets of SVT-AV1; real time needs them.
@@ -942,6 +944,15 @@ mod tests {
             )
         );
         assert_eq!(encoders(&h264, &Settings::default()), Ok(vec!["libx264"]));
+        // Of an input that is all there, the encoder looks ahead.
+        let whole = line(&ProcessSpec {
+            whole: true,
+            ..h264
+        });
+        assert!(
+            whole.contains(" -preset veryfast -bf 0 -pix_fmt "),
+            "{whole}"
+        );
     }
 
     #[test]

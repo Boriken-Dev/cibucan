@@ -100,6 +100,8 @@ pub struct ProcessSpec {
     pub sound_track: u32,
     /// Every sound track, where the container carries more than one.
     pub every_sound: Option<bool>,
+    /// Whether the input is all there, so an encoder may look ahead.
+    pub whole: bool,
     /// Sound mixed down to two channels by ITU-R BS.775.
     pub stereo: bool,
 }
@@ -237,6 +239,7 @@ impl ProcessSpec {
             picture_track: stream.picture_track.unwrap_or(0),
             sound_track: stream.sound_track.unwrap_or(0),
             every_sound: stream.every_sound,
+            whole: stream.whole == Some(true),
             stereo,
         };
         // Sound held to fewer channels or a lower rate is sound encoded: AAC when nothing else was asked.
