@@ -35,6 +35,9 @@ enum Told {
 struct State {
     input: VecDeque<Told>,
     output: VecDeque<Unit>,
+    /// Whether [`Part::changes`] was answered while nothing waited: what came since is not taken before it is asked
+    /// again, or the unit would be of a description its taker was not told of.
+    none_told: bool,
     telling: Telling,
     asks: Vec<Ask>,
     timings: Vec<Timing>,
@@ -236,6 +239,9 @@ impl Part for Apart {
 
     fn take(&mut self, _output: u32) -> Result<Option<Unit>, ProviderError> {
         let mut state = self.shared.state();
+        if core::mem::take(&mut state.none_told) && !state.output.is_empty() {
+            return Ok(None);
+        }
         if let Some(unit) = state.output.pop_front() {
             state.telling.taken();
             drop(state);
@@ -268,7 +274,9 @@ impl Part for Apart {
     }
 
     fn changes(&self, _output: u32) -> u64 {
-        self.shared.state().telling.changes()
+        let mut state = self.shared.state();
+        state.none_told = state.output.is_empty();
+        state.telling.changes()
     }
 
     fn asking(&mut self) -> Vec<Ask> {

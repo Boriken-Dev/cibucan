@@ -125,6 +125,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: a change of the picture, in its size for one, could reach the encoder one picture late when it came
+  just as the decoder's thread was asked for it.
 - `cibucan-ffmpeg`: MPEG-2 did not open on the libraries for pictures of a broadcast, whose clock is not their rate;
   it counts in pictures of a rate its stream can say.
 - `cibucan-ffmpeg`: a live input of which nothing decodes gave nothing for ever instead of failing the session.
