@@ -2367,6 +2367,9 @@ pub(crate) struct Filter {
     packer: Packer,
     finished: bool,
     flushed: bool,
+    /// Captions of pictures put into a graph that gives fewer of them, each with when, in microseconds: the next
+    /// picture given carries those of one that was dropped.
+    captions: VecDeque<(i64, Vec<u8>)>,
     /// What its output said, each from the unit it begins at.
     telling: Telling,
     /// The graph is new: its first frame says the output's description again, a change only if it differs.
@@ -2392,6 +2395,7 @@ impl Filter {
             packer: Packer::new(),
             finished: false,
             flushed: false,
+            captions: VecDeque::new(),
             telling: Telling::default(),
             fresh: true,
             timing: Timing::new("filter"),
@@ -2573,6 +2577,16 @@ impl Filter {
                     );
                     self.telling.say(turned(said, rotation), false);
                 }
+                if !self.captions.is_empty() {
+                    let rate = self.input.as_ref().and_then(PictureDescription::of);
+                    let rate = held_rate(&self.holds, rate.and_then(|picture| picture.frame_rate));
+                    if let (Some(at), Some(rate)) = (self.picture_frame.pts(), rate) {
+                        // It stands for every picture up to half of one of its own after it.
+                        let until =
+                            at.rescale(time_base, MICROSECONDS) + 500_000_000 / i64::from(rate);
+                        carry_captions(&mut self.captions, until, &mut self.picture_frame);
+                    }
+                }
                 raw::picture_unit(&mut self.picture_frame)
             } else {
                 let frame = if Packer::needed(&self.sound_frame) {
@@ -2608,6 +2622,28 @@ impl Filter {
         self.graph = None;
         self.fresh = true;
         Ok(())
+    }
+}
+
+const MICROSECONDS: Rational = Rational(1, 1_000_000);
+
+/// The most bytes of captions one picture carries: 31 pairs of three.
+const MOST_CAPTIONS: usize = 93;
+
+/// Puts on `picture` the captions of those of `waiting` before `until`, in microseconds, as many as it can carry.
+fn carry_captions(waiting: &mut VecDeque<(i64, Vec<u8>)>, until: i64, picture: &mut frame::Video) {
+    let mut due = Vec::new();
+    while let Some((when, captions)) = waiting.front() {
+        if *when >= until || due.len() + captions.len() > MOST_CAPTIONS {
+            break;
+        }
+        // A pair of the older captions that is not valid only fills a picture's share.
+        let pairs = captions.as_chunks::<3>().0.iter();
+        due.extend(pairs.filter(|pair| pair[0] & 0x06 != 0).flatten());
+        waiting.pop_front();
+    }
+    if !due.is_empty() {
+        raw::give_captions(picture, &due);
     }
 }
 
@@ -2676,6 +2712,13 @@ impl Part for Filter {
             Colour::of(&picture).or(&self.fallback).onto(&mut frame);
             if let Some(aspect) = picture.pixel_aspect {
                 raw::set_frame_pixel_aspect(&mut frame, (aspect.width, aspect.height));
+            }
+            // A graph that drops pictures drops their captions with them: they are kept here for it.
+            if held_rate(&self.holds, self.source_rate()).is_some()
+                && let Some(captions) = raw::take_captions(&mut frame)
+            {
+                let at = frame.pts().unwrap_or(0).rescale(time_base, MICROSECONDS);
+                self.captions.push_back((at, captions));
             }
             if self.graph.is_none() {
                 self.graph = Some(

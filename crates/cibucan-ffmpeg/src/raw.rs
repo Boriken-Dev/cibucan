@@ -1956,6 +1956,33 @@ pub(crate) fn set_interlaced(frame: &mut frame::Video) {
     }
 }
 
+/// Takes the captions a picture carries (ATSC A/53, three bytes a pair) off it.
+pub(crate) fn take_captions(frame: &mut frame::Video) -> Option<Vec<u8>> {
+    let kind = ffi::AVFrameSideDataType::AV_FRAME_DATA_A53_CC;
+    // SAFETY: the frame is borrowed mutably; its side data is read, `size` bytes at `data`, before it is removed.
+    unsafe {
+        let found = ffi::av_frame_get_side_data(frame.as_ptr(), kind);
+        if found.is_null() || (*found).data.is_null() {
+            return None;
+        }
+        let captions = core::slice::from_raw_parts((*found).data, (*found).size).to_vec();
+        ffi::av_frame_remove_side_data(frame.as_mut_ptr(), kind);
+        Some(captions)
+    }
+}
+
+/// Has a picture that carries no captions carry these.
+pub(crate) fn give_captions(frame: &mut frame::Video, captions: &[u8]) {
+    let kind = ffi::AVFrameSideDataType::AV_FRAME_DATA_A53_CC;
+    // SAFETY: the frame is borrowed mutably; what the libraries give is `captions.len()` bytes of its own.
+    unsafe {
+        let made = ffi::av_frame_new_side_data(frame.as_mut_ptr(), kind, captions.len());
+        if !made.is_null() {
+            core::ptr::copy_nonoverlapping(captions.as_ptr(), (*made).data, captions.len());
+        }
+    }
+}
+
 /// The shape of a pixel a picture says.
 pub(crate) fn frame_pixel_aspect(frame: &frame::Video) -> Option<(u32, u32)> {
     // SAFETY: a plain read of the frame's field.
