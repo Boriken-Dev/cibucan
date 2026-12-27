@@ -185,8 +185,8 @@ impl Hardware {
         })
     }
 
-    /// The filters a picture goes through: onto the device when it was decoded on the processor, deinterlaced,
-    /// scaled within `width` and `height`, and made 8-bit 4:2:0, which every H.264 player decodes.
+    /// The filters a picture goes through: onto the device when it was decoded on the processor, deinterlaced when it
+    /// says it is two fields, scaled within `width` and `height`, and made 8-bit 4:2:0, which every H.264 player decodes.
     pub fn filters(
         &self,
         deinterlace: bool,
@@ -195,10 +195,11 @@ impl Hardware {
     ) -> Vec<String> {
         let mut filters = Vec::new();
         let (deinterlacer, scale) = match self.api {
-            Api::Vaapi => ("deinterlace_vaapi=rate=frame", "scale_vaapi"),
-            Api::Cuda => ("bwdif_cuda=mode=send_frame", "scale_cuda"),
+            Api::Vaapi => ("deinterlace_vaapi=rate=frame:auto=1", "scale_vaapi"),
+            Api::Cuda => ("bwdif_cuda=mode=send_frame:deint=interlaced", "scale_cuda"),
+            // It has no option for it: the device is told of each picture whether it is two fields.
             Api::Qsv => ("deinterlace_qsv", "scale_qsv"),
-            Api::VideoToolbox => ("yadif_videotoolbox", "scale_vt"),
+            Api::VideoToolbox => ("yadif_videotoolbox=deint=interlaced", "scale_vt"),
             Api::MediaFoundation | Api::MediaCodec => {
                 // Frames in memory: the processor's filters, ending in what the encoder takes.
                 if deinterlace {
@@ -315,7 +316,7 @@ mod tests {
         );
         assert_eq!(
             cuda.filters(true, None, Some(720)).join(","),
-            "format=nv12|cuda,hwupload,bwdif_cuda=mode=send_frame,scale_cuda=w=-2:h='min(ih,720)':format=nv12"
+            "format=nv12|cuda,hwupload,bwdif_cuda=mode=send_frame:deint=interlaced,scale_cuda=w=-2:h='min(ih,720)':format=nv12"
         );
         let qsv = Hardware::of("qsv:/dev/dri/renderD128").expect("a device");
         assert!(qsv.input_arguments().join(" ").starts_with(
@@ -330,7 +331,7 @@ mod tests {
         assert!(!windows.api.keeps_frames());
         assert_eq!(
             windows.filters(true, None, None).join(","),
-            "bwdif=mode=send_frame,format=nv12"
+            "bwdif=mode=send_frame:deint=interlaced,format=nv12"
         );
         assert!(
             !windows

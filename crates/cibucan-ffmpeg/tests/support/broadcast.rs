@@ -141,6 +141,8 @@ pub enum Under {
     Grain,
     /// One shade in the even lines and another in the odd ones, which stay apart only while the two fields do.
     Shades,
+    /// The same, the two changing places at every picture: a picture made of one of its fields has one shade.
+    Swapped,
 }
 
 impl Under {
@@ -155,8 +157,9 @@ impl Under {
                     *value =
                         (i64::from(*value) + (mixed >> 56) as i64 % 41 - 20).clamp(16, 235) as u8;
                 }
-                Under::Shades => {
-                    *value = if (at / width).is_multiple_of(2) {
+                Under::Shades | Under::Swapped => {
+                    let swapped = self == Under::Swapped && number % 2 == 1;
+                    *value = if (at / width).is_multiple_of(2) != swapped {
                         200
                     } else {
                         60
@@ -741,9 +744,6 @@ pub fn coarseness(bytes: &[u8]) -> Vec<u8> {
     codes
 }
 
-/// The longest there is between one time and the next, in order of time.
-pub fn longest_gap(times_ms: &[f64]) -> f64 {
-    let mut times = times_ms.to_vec();
 /// A picture's caption pairs, and when it is shown, in milliseconds.
 pub type Carried = (f64, Vec<[u8; 3]>);
 
@@ -772,6 +772,9 @@ pub fn carried(bytes: &[u8]) -> Vec<Carried> {
     carried
 }
 
+/// The longest there is between one time and the next, in order of time.
+pub fn longest_gap(times_ms: &[f64]) -> f64 {
+    let mut times = times_ms.to_vec();
     times.sort_by(f64::total_cmp);
     times
         .windows(2)

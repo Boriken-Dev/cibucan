@@ -157,12 +157,10 @@ fn keyframes(spec: &ProcessSpec) -> String {
     }
 }
 
-/// The filter that deinterlaces on the processor: one frame out per
+/// The filter that deinterlaces on the processor the pictures that say
+/// they are two fields; any other passes as it is. One frame out per
 /// frame in, so the frame rate is unchanged.
-pub(crate) const DEINTERLACE: &str = "bwdif=mode=send_frame";
-
-/// [`DEINTERLACE`] for the pictures that say they are two fields; any other passes as it is.
-const DEINTERLACE_MARKED: &str = "bwdif=mode=send_frame:deint=interlaced";
+pub(crate) const DEINTERLACE: &str = "bwdif=mode=send_frame:deint=interlaced";
 
 /// The filter that brings a picture within a width and a height, with
 /// `scale` the name of the one that scales. It never enlarges, keeps the
@@ -520,10 +518,7 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
             }
             None => {
                 if spec.deinterlace {
-                    // One frame out per frame in, so the frame rate is unchanged.
                     filters.push(DEINTERLACE.to_string());
-                } else if spec.deinterlace_marked {
-                    filters.push(DEINTERLACE_MARKED.to_string());
                 }
                 filters.extend(scaled("scale", spec.max_width, spec.max_height));
             }
@@ -799,7 +794,7 @@ pub fn output_info(spec: &ProcessSpec) -> StreamInfo {
         height: limited(spec.max_height, height),
         bitrate_kbps: limited(spec.max_bitrate_kbps, spec.input.bitrate_kbps),
         fps_milli: limited(spec.max_fps_milli, spec.input.fps_milli),
-        interlaced: if spec.deinterlace || spec.deinterlace_marked || made {
+        interlaced: if spec.deinterlace || made {
             Some(false)
         } else {
             spec.input.interlaced
@@ -983,7 +978,7 @@ mod tests {
         };
         let line = line(&mobile);
         let expected = [
-            "-vf bwdif=mode=send_frame,scale=w='min(iw,1280)':h='min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-vf bwdif=mode=send_frame:deint=interlaced,scale=w='min(iw,1280)':h='min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-b:v 2000k -maxrate 2000k -bufsize 4000k",
             "-fpsmax 29.97",
             "-af aformat=channel_layouts=7.1|5.1|stereo|mono -c:a aac -b:a 160k",
@@ -1021,7 +1016,7 @@ mod tests {
             // The device is set up before the input it decodes.
             "-init_hw_device vaapi=hw:/dev/dri/renderD128 -hwaccel vaapi -hwaccel_device hw \
              -hwaccel_output_format vaapi -filter_hw_device hw -f mpegts -i pipe:0",
-            "-vf format=nv12|vaapi,hwupload,deinterlace_vaapi=rate=frame,scale_vaapi=w=-2:h='min(ih,720)':format=nv12",
+            "-vf format=nv12|vaapi,hwupload,deinterlace_vaapi=rate=frame:auto=1,scale_vaapi=w=-2:h='min(ih,720)':format=nv12",
             "-c:v h264_vaapi -force_key_frames",
             "-b:v 2000k -maxrate 2000k -bufsize 4000k",
             "-af aformat=channel_layouts=7.1|5.1|stereo|mono -c:a aac -b:a 160k",

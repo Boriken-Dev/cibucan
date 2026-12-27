@@ -158,7 +158,7 @@ pub fn say(said: Said) {
 pub struct Encoding {
     /// The codec, as the contract names it.
     pub codec: String,
-    /// Whether the picture is deinterlaced first.
+    /// Whether the pictures that say they are two fields are deinterlaced first.
     pub deinterlace: bool,
     /// The widest the picture may be, in pixels.
     pub max_width: Option<u32>,
@@ -291,7 +291,7 @@ impl Conversion {
                     which: device.device.clone(),
                 }),
                 codec,
-                deinterlace: spec.deinterlace || spec.deinterlace_marked,
+                deinterlace: spec.deinterlace,
                 max_width: spec.max_width,
                 max_height: spec.max_height,
                 max_fps_milli: spec.max_fps_milli,

@@ -82,10 +82,8 @@ pub struct ProcessSpec {
     pub max_channels: Option<u32>,
     /// The highest sample rate of sound, in hertz.
     pub max_sample_rate: Option<u32>,
-    /// Whether to deinterlace.
+    /// Whether to make the pictures that say they are two fields progressive; any other is not touched.
     pub deinterlace: bool,
-    /// Whether to deinterlace the pictures that say they are two fields: what the input holds was not said.
-    pub deinterlace_marked: bool,
     /// `Some(false)`: no picture. `Some(true)`: a blank one for an input that has none.
     pub video: Option<bool>,
     /// Whether the output keeps the item's clock.
@@ -229,9 +227,7 @@ impl ProcessSpec {
             quality: limit(QUALITY).filter(|quality| *quality < 100),
             max_channels: channels.filter(|channels| *channels != 2),
             max_sample_rate: limit(MAX_SAMPLE_RATE),
-            // An interlaced picture that is encoded anyway is deinterlaced.
             deinterlace: stream.deinterlace == Some(true),
-            deinterlace_marked: false,
             video: wants_picture,
             keep_clock: stream.keep_clock,
             starts_at_ms: stream.starts_at_ms,
@@ -249,11 +245,12 @@ impl ProcessSpec {
             process.audio_codec = Some(input_sound.unwrap_or_else(|| codec::AAC.to_string()));
         }
         if crate::arguments::recodes_video(&process) {
-            match process.input.interlaced {
-                Some(true) => process.deinterlace = true,
-                Some(false) => {}
-                None => process.deinterlace_marked = !process.deinterlace,
-            }
+            // MPEG-2's players show fields; those of the other codecs refuse them, or are not told of them. What is
+            // said of the input is of all of it, and some of its pictures may be otherwise.
+            let shown_in_fields = crate::arguments::output_video_codec(&process) == codec::MPEG2;
+            process.deinterlace = stream
+                .deinterlace
+                .unwrap_or(!shown_in_fields || process.input.interlaced != Some(false));
         }
         Ok(process)
     }
@@ -309,31 +306,40 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_encoded_of_an_input_that_says_nothing_of_fields_is_deinterlaced_where_it_is_marked()
-     {
-        let made = |interlaced, to| {
+    fn a_picture_is_kept_in_fields_only_when_that_is_asked_or_its_codec_is_shown_in_them() {
+        let made = |interlaced, deinterlace, to: &str| {
             let input = cibucan_media::StreamInfo {
                 interlaced,
                 ..cibucan_media::StreamInfo::default()
             };
             let stream = StreamSpec {
                 input,
+                deinterlace,
                 ..StreamSpec::default()
             };
-            let process = asked(
-                "video/mp2t; codecs=\"mp4v.61, mp4a.40.2\"",
-                to,
-                Limits::new(),
-                stream,
-            );
-            (process.deinterlace, process.deinterlace_marked)
+            let from = "video/mp2t; codecs=\"mp4v.61, mp4a.40.2\"";
+            // Held to a height, a picture in the input's own codec is encoded too.
+            let limits = Limits::new().with(MAX_HEIGHT, 480);
+            asked(from, to, limits, stream).deinterlace
         };
-        let encoded = "video/mp4; codecs=\"avc1, mp4a.40.2\"";
-        assert_eq!(made(None, encoded), (false, true));
-        assert_eq!(made(Some(true), encoded), (true, false));
-        assert_eq!(made(Some(false), encoded), (false, false));
-        let copied = "video/mp4; codecs=\"mp4v.61, mp4a.40.2\"";
-        assert_eq!(made(None, copied), (false, false));
+        let every = [Some(true), Some(false), None];
+        for tag in ["avc1", "hvc1", "av01", "mp4v.61"] {
+            let to = format!("video/mp2t; codecs=\"{tag}, mp4a.40.2\"");
+            for said in every {
+                assert!(made(said, Some(true), &to), "{tag}, said {said:?}");
+                assert!(!made(said, Some(false), &to), "{tag}, said {said:?}");
+                let kept = tag == "mp4v.61" && said == Some(false);
+                assert_eq!(made(said, None, &to), !kept, "{tag}, said {said:?}");
+            }
+        }
+        // One that is copied is left as it is.
+        let copied = asked(
+            "video/mp2t; codecs=\"mp4v.61, mp4a.40.2\"",
+            "video/mp4; codecs=\"mp4v.61, mp4a.40.2\"",
+            Limits::new(),
+            StreamSpec::default(),
+        );
+        assert!(!copied.deinterlace);
     }
 
     #[test]
