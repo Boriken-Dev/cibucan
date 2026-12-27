@@ -117,6 +117,7 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
     turns the picture (`transpose`, or both flips) before it scales, so sizes are of the upright picture; it makes
     no other turn. A picture whose pixels are not square, scaled under a limit, is fitted in its shown shape in
     square pixels (720x576 at 64:45 to a width of 640 is 640x360); else its `pixel_aspect` is carried.
+    Where a `frame_rate` limit drops pictures, their captions (ATSC A/53) go on the next one given.
   - `decode` that passes damage over and has given nothing after 600 packets fails the run (a live input has no end
     to say it at).
   - A system's decoder that has given nothing after 150 packets is left for FFmpeg's own, which is given the same
@@ -225,6 +226,7 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - The tests that use `tests/support/broadcast.rs` (feature `library`) make broadcasts and read them back with the
   libraries alone, and convert them in the modes `library` and `worker`; `CIBUCAN_TEST_FFMPEG` adds `command`,
   `CIBUCAN_TEST_MODES` keeps some. Without `libx264` they say what they did not try.
+- The command drops the captions of pictures a `frame_rate` limit drops.
 - The command takes a stream that returns after 10 s for a jump of the input's clock.
 - `CIBUCAN_FFMPEG_WATCH=<seconds>` prints every so often what each thread of the steps is doing (`steps::doing`),
   for a run that stops.

@@ -135,6 +135,7 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-ffmpeg`: a picture handed on into MP4 by the command was 60 ms off its sound when the sound was encoded.
 - `cibucan-ffmpeg`: a change of picture size failed a conversion into MP4 or Matroska; the new pictures are fitted
   into the first size, with black where they do not fill it.
+- `cibucan-ffmpeg`: a frame rate limit on the libraries lost the captions of the pictures it dropped.
 - `cibucan-ffmpeg`: x264 and x265 made groups whose first picture is not IDR, so a segment cut there needed the one
   before it.
 - `cibucan-ffmpeg`: H.264 handed on into a transport stream had no parameter sets where a group begins with a picture
