@@ -179,8 +179,13 @@ impl ProcessSpec {
     pub fn of(spec: &Spec) -> Result<ProcessSpec, String> {
         let from = Format::parse(&spec.from).map_err(|why| format!("`{}`: {why}", spec.from))?;
         let to = Format::parse(&spec.to).map_err(|why| format!("`{}`: {why}", spec.to))?;
-        let input_container =
-            container_of(&from).ok_or_else(|| format!("`{}` is not read here", from.essence()))?;
+        let input_container = match from.essence() {
+            "video/*" | "audio/*" => None,
+            _ => Some(
+                container_of(&from)
+                    .ok_or_else(|| format!("`{}` is not read here", from.essence()))?,
+            ),
+        };
         let output_container =
             container_of(&to).ok_or_else(|| format!("`{}` is not written here", to.essence()))?;
         let stream = spec.stream.clone().unwrap_or_default();
@@ -209,7 +214,7 @@ impl ProcessSpec {
         let stereo = stream.downmix.as_deref() == Some(downmix::STEREO) || channels == Some(2);
         let mut process = ProcessSpec {
             input: StreamInfo {
-                container: Some(input_container.to_string()),
+                container: input_container.map(str::to_string),
                 video_codec: input_picture.clone(),
                 audio_codec: input_sound.clone(),
                 width: stream.input.width,
@@ -219,7 +224,8 @@ impl ProcessSpec {
                 interlaced: stream.input.interlaced,
                 has_video,
             },
-            container: (output_container != input_container).then(|| output_container.to_string()),
+            container: (Some(output_container) != input_container)
+                .then(|| output_container.to_string()),
             video_codec: changed(wanted_picture, &input_picture),
             audio_codec: changed(wanted_sound, &input_sound),
             max_width: tighter(limit(MAX_WIDTH), edge),

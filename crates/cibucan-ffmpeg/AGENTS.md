@@ -42,6 +42,8 @@ pub const SOFTWARE: &str = "software";
 - Abilities: `video/*` to `video/mp2t`, `video/mp4`, `video/x-matroska`, lossless and converting (every well-known
   limit), and sound alone to `audio/mpeg` and `audio/aac`. `seek` is `by_input`: a `Spec::range` is refused; give
   the input from the time and say where with `StreamSpec::starts_at_ms`.
+- `Spec::from` of `video/*` or `audio/*`: FFmpeg finds the container out for itself, by its own bounded probe (1 MiB
+  to know it, then the same look at the tracks as for a named one). `Spec::to` is never a pattern.
 - `open`: a converted picture runs on the asked device, else on each proven device for its codec in turn, then the
   processor, through `cibucan_kit::Fallback`; a device at its `at_once` is passed over; a device that fails
   is not offered again, nor one that was quiet for `quiet_ms`. A device the libraries proved converts on them, in

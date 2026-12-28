@@ -1205,7 +1205,10 @@ fn of_medium(form: &str, what: &str) -> Input {
 /// The edges of what was found, without the encoders `broken` says failed since.
 fn edges_of(found: &Found, broken: impl Fn(&Proven) -> bool) -> Vec<Edge> {
     let mut edges = Vec::new();
-    let essences: Vec<&str> = CONTAINERS.iter().map(|(essence, _)| *essence).collect();
+    let essences = CONTAINERS
+        .iter()
+        .map(|(essence, _)| *essence)
+        .chain(["video/*", "audio/*"]);
     edges.push(edge(
         "split",
         alloc::vec![

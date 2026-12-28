@@ -834,6 +834,47 @@ fn fields_survive_scaling_when_field_coding_is_requested() {
 
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn the_engine_detects_an_unknown_picture_or_sound_container() {
+    let _alone = alone();
+    let picture = reordered(2);
+    let audio = made(&["-f", "lavfi", "-i", "sine=d=1", "-f", "wav"]);
+    for mode in modes() {
+        let engine = engine(mode);
+        let output = convert(
+            &engine,
+            spec(
+                "video/*",
+                "video/mp4; codecs=\"avc1, mp4a.40.2\"",
+                Limits::new(),
+                StreamSpec::default(),
+            ),
+            &picture,
+        );
+        assert_eq!(
+            probed("stream=codec_name", "v:0", &output),
+            ["h264"],
+            "{mode}"
+        );
+        let output = convert(
+            &engine,
+            spec("audio/*", "audio/aac", Limits::new(), StreamSpec::default()),
+            &audio,
+        );
+        assert_eq!(
+            probed("stream=codec_name", "a:0", &output),
+            ["aac"],
+            "{mode}"
+        );
+        assert!(
+            engine
+                .open(spec(TS, "video/*", Limits::new(), StreamSpec::default()))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_picture_already_h264_is_copied_not_encoded_again_each_way() {
     let _alone = alone();
     let input = reordered(6);

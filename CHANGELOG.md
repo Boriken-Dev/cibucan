@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- `cibucan-ffmpeg`: `video/*` and `audio/*` as `Spec::from`, for an input whose container is not known: FFmpeg finds
+  it out, on the libraries and by the command.
 - `cibucan-kit`: `mpegts::shown_at`, the time of the frame a transport stream's packet starts, in 90 kHz ticks, and
   `mpegts::TsTracker::packet_size`.
 - `cibucan-ffmpeg`: `media::ProcessSpec` gained `keep_fields`.

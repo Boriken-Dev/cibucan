@@ -50,6 +50,8 @@ before it is refused at load.
 - `Device { id, name, kind, decodes, encodes, at_once }`, `kind` in `device_kind` (`software`, `hardware`).
 - `DeviceFailure { device, tried, reason }`, `Cost { cpu, ratio = 1.0, latency_ms }`.
 - `Spec { from, to, limits, range: Option<Range>, device, options, stream: Option<StreamSpec> }`.
+- `Spec::from`, and `Media::format` of a planner's input, may be `video/*` or `audio/*`: an item whose container is not
+  known, for an engine whose ability takes that pattern to find out. `Spec::to` is never one.
 - `StreamSpec { input: StreamInfo, keep_clock, starts_at_ms, fragment_ms, deinterlace, picture, picture_track,
   sound_track, every_sound, downmix, input_again, whole }`; `StreamInfo { width, height, rate_kbps, frame_rate, interlaced,
   has_picture }`.

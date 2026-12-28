@@ -98,10 +98,11 @@ pub struct Cost {
 /// One conversion, as a host asks for it.
 #[derive(Debug, Clone, Default, PartialEq, ToValue, FromValue, Schema)]
 pub struct Spec {
-    /// What is written in: its format, with its codecs where they are known.
+    /// What is written in: its format, with its codecs where they are known. `video/*` or `audio/*` where the
+    /// container is not known, for an engine that finds it out.
     pub from: String,
-    /// What is to come out: its format, with the codecs each track is to have. A track whose codec is the one it has
-    /// and that no limit touches is copied.
+    /// What is to come out: its format, never a pattern, with the codecs each track is to have. A track whose codec
+    /// is the one it has and that no limit touches is copied.
     pub to: String,
     /// What the output is held to. Only what changes something belongs here: a host plans first.
     #[map(default)]
