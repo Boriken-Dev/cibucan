@@ -800,12 +800,20 @@ fn heard(run: &Run) -> Vec<(i64, String)> {
         .collect()
 }
 
-/// A container counts from the sound's first sample, which comes before zero, so times move by some milliseconds.
+/// The words of `heard` against the pictures of `film`, whose last was made to end at ten seconds. A container may count
+/// from the sound's first sample or from the first picture to be decoded, both before zero, which moves every track
+/// alike; an MP4 written as it is made still puts the first picture itself at zero, so the last one is measured.
 #[track_caller]
-fn near(heard: &[(i64, String)], made: &[(i64, &str)]) {
+fn near(film: &[u8], heard: &[(i64, String)], made: &[(i64, &str)]) {
+    let tracks = sample::probe(film).expect("the film reads back");
+    let picture = tracks.iter().find(|track| track.medium == "picture");
+    let moved = (picture.expect("a picture").end * 1000.0).round() as i64 - 10_000;
     assert_eq!(heard.len(), made.len(), "{heard:?}");
     for ((at, text), (made_at, made_text)) in heard.iter().zip(made) {
-        assert!(at.abs_diff(*made_at) <= 50, "{heard:?}");
+        assert!(
+            (at - moved).abs_diff(*made_at) <= 20,
+            "the pictures moved by {moved}, {heard:?}"
+        );
         assert_eq!(text, made_text, "{heard:?}");
     }
 }
@@ -839,7 +847,7 @@ fn split_gives_one_subtitle_track_of_a_film_to_cues() {
         );
 
         let run = split(&film_bytes, 0).expect("english");
-        near(&heard(&run), &english);
+        near(&film_bytes, &heard(&run), &english);
         let described = run.said.expect("described");
         assert_eq!(
             (described.codec.as_str(), described.language.as_deref()),
@@ -848,7 +856,7 @@ fn split_gives_one_subtitle_track_of_a_film_to_cues() {
         assert_eq!((described.forced, described.title), (None, None));
 
         let run = split(&film_bytes, 1).expect("spanish");
-        near(&heard(&run), &spanish);
+        near(&film_bytes, &heard(&run), &spanish);
         assert_eq!(
             run.said.expect("described").language.as_deref(),
             Some("spa")
@@ -886,7 +894,7 @@ fn split_gives_one_subtitle_track_of_a_film_to_cues() {
         assert!(later.iter().all(|(_, text)| text != "one"), "{later:?}");
 
         let mp4 = film("video/mp4", vec![spoken("mov_text", "eng", &english)]);
-        near(&heard(&split(&mp4, 0).expect("an MP4")), &english);
+        near(&mp4, &heard(&split(&mp4, 0).expect("an MP4")), &english);
         let ts = film(
             "video/mp2t",
             vec![{
