@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format is based on
   it out, on the libraries and by the command.
 - `cibucan-media`: `StreamSpec::keep_size`, which holds every picture to the size of the first, in a transport stream
   too; off unless asked.
+- `cibucan-kit`: `slice::between`, a stretch of a Matroska or MP4 file as a stream, for what needs no more than that.
 - `cibucan-kit`: `mpegts::shown_at`, the time of the frame a transport stream's packet starts, in 90 kHz ticks, and
   `mpegts::TsTracker::packet_size`.
 - `cibucan-kit`: `fmp4::tracks` names H.265 and AV1 with their profile and level, as a manifest does, and any other

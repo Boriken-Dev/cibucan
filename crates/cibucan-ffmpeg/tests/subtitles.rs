@@ -884,7 +884,7 @@ fn split_gives_one_subtitle_track_of_a_film_to_cues() {
 
         // Begun at a time: the file sliced there.
         let mut slice =
-            cibucan_kit::slice::open(std::io::Cursor::new(film_bytes), 6000).expect("sliced");
+            cibucan_kit::slice::open(std::io::Cursor::new(&film_bytes), 6000).expect("sliced");
         // The slice says where its first picture is, which the sound's lead puts some milliseconds late.
         assert!(slice.begins_at_ms() <= 6050, "{}", slice.begins_at_ms());
         let mut from = Vec::new();
@@ -895,6 +895,18 @@ fn split_gives_one_subtitle_track_of_a_film_to_cues() {
 
         let mp4 = film("video/mp4", vec![spoken("mov_text", "eng", &english)]);
         near(&mp4, &heard(&split(&mp4, 0).expect("an MP4")), &english);
+
+        // A stretch alone: what is said in it, and nothing long after it.
+        for film_bytes in [&film_bytes, &mp4] {
+            let mut slice =
+                cibucan_kit::slice::between(std::io::Cursor::new(film_bytes), 4000, 5500)
+                    .expect("sliced");
+            let mut stretch = Vec::new();
+            slice.read_to_end(&mut stretch).expect("read");
+            let heard = heard(&split(&stretch, 0).expect("a stretch"));
+            assert!(heard.iter().any(|(_, text)| text == "five"), "{heard:?}");
+            assert!(heard.iter().all(|(_, text)| text != "nine"), "{heard:?}");
+        }
         let ts = film(
             "video/mp2t",
             vec![{

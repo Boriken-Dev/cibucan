@@ -174,6 +174,54 @@ fn a_file_with_cues_begins_at_the_cluster_the_cue_before_the_time_points_at() {
     assert_eq!(frames.last(), Some(&(19_000, false)));
 }
 
+/// `file` with its clusters of unknown size, as a stream's are.
+fn unsized_clusters(mut file: Vec<u8>) -> Vec<u8> {
+    let id = [0x1F, 0x43, 0xB6, 0x75];
+    let found: Vec<usize> = (0..file.len() - 12)
+        .filter(|at| file[*at..].starts_with(&id))
+        .collect();
+    for at in found {
+        file[at + 5..at + 12].fill(0xFF);
+    }
+    file
+}
+
+#[test]
+fn between_two_times_it_ends_before_the_first_cluster_after_the_second() {
+    for cues in [true, false] {
+        for (what, file) in [
+            ("sized", film(400, cues, &[])),
+            ("unsized", unsized_clusters(film(400, cues, &[]))),
+        ] {
+            let read = |at_ms, until_ms| {
+                let mut slice =
+                    slice::between(Cursor::new(&file), at_ms, until_ms).expect("sliced");
+                let mut out = Vec::new();
+                slice.read_to_end(&mut out).expect("read");
+                (slice.begins_at_ms(), frames(out))
+            };
+            let named = format!("{what}, cues: {cues}");
+            let (begins, found) = read(301_000, 305_500);
+            assert_eq!(begins, 300_000, "{named}");
+            assert_eq!(found.first(), Some(&(300_000, true)), "{named}");
+            assert_eq!(found.last(), Some(&(305_000, false)), "{named}");
+            // A cluster that begins at the very time is in it.
+            assert_eq!(
+                read(301_000, 306_000).1.last(),
+                Some(&(307_000, false)),
+                "{named}"
+            );
+            // The cluster it begins with is there whatever the end, and past the file's end it is the rest.
+            assert_eq!(read(301_000, 0).1.len(), 2, "{named}");
+            assert_eq!(
+                read(797_000, 9_000_000).1.last(),
+                Some(&(799_000, false)),
+                "{named}"
+            );
+        }
+    }
+}
+
 #[test]
 fn it_begins_at_its_first_picture_not_at_a_sound_before_it() {
     for cues in [false, true] {
