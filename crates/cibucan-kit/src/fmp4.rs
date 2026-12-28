@@ -136,6 +136,8 @@ fn codec(media: &[u8]) -> Option<String> {
         b"Opus" => Some("opus".to_string()),
         b"hvc1" | b"hev1" => hevc(kind, entry.get(found(b"hvcC")? + 4..)?),
         b"av01" => av1(entry.get(found(b"av1C")? + 4..)?),
+        // Encrypted: the entry's name says that, and not what is in it.
+        b"encv" | b"enca" => None,
         _ => kind
             .iter()
             .all(u8::is_ascii_alphanumeric)
@@ -498,6 +500,8 @@ mod tests {
             Some("av01.0.08M.10".to_string())
         );
         assert_eq!(named(b"fLaC", Vec::new()), Some("fLaC".to_string()));
+        assert_eq!(named(b"encv", Vec::new()), None);
+        assert_eq!(named(b"enca", Vec::new()), None);
         // A record that is not there, or is cut short, says nothing.
         assert_eq!(named(b"hvc1", Vec::new()), None);
         assert_eq!(named(b"av01", boxed(b"av1C", &[0x81])), None);
