@@ -338,6 +338,44 @@ fn describes_streams_first(name: &str) -> bool {
     matches!(name, container::MP4 | container::MATROSKA)
 }
 
+/// The move for an input already on the told time: its first picture is taken to zero, so that no grid of the
+/// encoder's or the muxer's moves it, and put back where it was.
+struct Moved {
+    /// Added to every time of the input, in microseconds.
+    taken_to_zero: i64,
+    /// Added to every time of the output, in microseconds.
+    put_at: i64,
+}
+
+/// The move for a picture shown at `picture` ticks of 90 kHz, as a transport stream says it, in an output whose
+/// first picture is at `starts_at_ms`: none unless the input has that time already, within the millisecond it is told
+/// in, since the move keeps the input's times and so closes no jump of its clock.
+fn moved(picture: u64, starts_at_ms: u64) -> Option<Moved> {
+    if picture.abs_diff(starts_at_ms.saturating_mul(90)) >= 90 {
+        return None;
+    }
+    let micros = |ticks: i64| (ticks * 100 + 4).div_euclid(9);
+    // FFmpeg reads the last minute before the stream's 33 bits are over as before zero.
+    let turn = 1_i64 << 33;
+    let ticks = i64::try_from(picture).unwrap_or(0) % turn;
+    let read = if ticks + 60 * 90_000 >= turn {
+        ticks - turn
+    } else {
+        ticks
+    };
+    Some(Moved {
+        taken_to_zero: -micros(read),
+        put_at: micros(ticks),
+    })
+}
+
+/// Microseconds as the seconds `ffmpeg` reads.
+fn signed_seconds(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.unsigned_abs();
+    format!("{sign}{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+}
+
 /// Whether the video has to be decoded and encoded again.
 pub(crate) fn recodes_video(spec: &ProcessSpec) -> bool {
     if pictureless(spec) {
@@ -432,6 +470,20 @@ pub fn encoders(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<&'static 
 /// The arguments that make `ffmpeg` perform `spec`, reading standard input
 /// and writing standard output.
 pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>, Refusal> {
+    arguments_at(spec, settings, None)
+}
+
+/// [`arguments`] for an input whose first picture (its first sound, with no picture) was read to be shown at
+/// `picture` ticks of 90 kHz on its own clock. It says anything only where the output keeps a clock it is told.
+pub(crate) fn arguments_at(
+    spec: &ProcessSpec,
+    settings: &Settings,
+    picture: Option<u64>,
+) -> Result<Vec<String>, Refusal> {
+    let rebased = picture
+        .zip(spec.starts_at_ms)
+        .filter(|_| spec.keep_clock == Some(true))
+        .and_then(|(picture, starts)| moved(picture, starts));
     let mut args: Vec<String> = Vec::new();
     let mut push = |words: &[&str]| args.extend(words.iter().map(|word| word.to_string()));
 
@@ -468,6 +520,13 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
         // cannot decode is decoded on the processor and uploaded.
         let words = hardware.input_arguments();
         push(&words.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    if let Some(rebased) = &rebased {
+        push(&[
+            "-copyts",
+            "-itsoffset",
+            &signed_seconds(rebased.taken_to_zero),
+        ]);
     }
     if spec.input.container.as_deref() == Some(container::MPEG_TS) {
         push(&["-f", "mpegts"]);
@@ -582,6 +641,9 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
         }
         if let Some(limit) = spec.max_fps_milli {
             push(&["-fpsmax", &frames_per_second(limit)]);
+        } else if rebased.is_some() && encoder != "mpeg2video" {
+            // Else pictures that come unevenly are put a whole picture apart. MPEG-2 takes only its own rates.
+            push(&["-enc_time_base:v", "1/90000"]);
         }
     } else if !pictureless(spec) {
         push(&["-c:v", "copy"]);
@@ -623,12 +685,17 @@ pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>,
     match (kept, spec.starts_at_ms) {
         (false, _) => {}
         // Told where the input begins on the item's clock, whatever the
-        // input's own times are: FFmpeg counts them from its first frame,
-        // and the output is moved to where that frame is on the item's.
-        // So a Matroska or MP4 input, whose times began again at the cut,
-        // comes out on the item's clock in any container.
+        // input's own times are. Where its first picture was read to be on
+        // that time already, it stays there; else FFmpeg counts the input
+        // from its earliest track, and that is put there. So a Matroska or
+        // MP4 input, whose times began again at the cut, comes out on the
+        // item's clock in any container.
         (true, Some(began_ms)) => {
-            push(&["-output_ts_offset", &seconds(began_ms)]);
+            let at = rebased.as_ref().map_or_else(
+                || seconds(began_ms),
+                |rebased| signed_seconds(rebased.put_at),
+            );
+            push(&["-output_ts_offset", &at]);
             match container.as_str() {
                 container::MPEG_TS => push(&["-muxdelay", "0", "-muxpreload", "0"]),
                 container::MP4 => push(&["-avoid_negative_ts", "disabled"]),
@@ -1255,6 +1322,61 @@ mod tests {
             arguments(&wrapped, &Settings::default()),
             Err(Refusal::Clock)
         );
+    }
+
+    #[test]
+    fn a_picture_already_on_the_told_time_keeps_it_and_any_other_is_counted_from_the_inputs_first()
+    {
+        let kept = |starts_at_ms| ProcessSpec {
+            video_codec: Some(video::H264.to_string()),
+            keep_clock: Some(true),
+            starts_at_ms: Some(starts_at_ms),
+            ..spec()
+        };
+        let line = |spec: &ProcessSpec, picture| {
+            arguments_at(spec, &Settings::default(), Some(picture))
+                .expect("words")
+                .join(" ")
+        };
+        // The stream says 50000.413 s, and is told so to the millisecond: its times as they are.
+        let on_it = line(&kept(50_000_413), 4_500_037_215);
+        assert!(
+            on_it.contains("-copyts -itsoffset -50000.413500 -f mpegts -i pipe:0"),
+            "{on_it}"
+        );
+        assert!(on_it.contains("-output_ts_offset 50000.413500 "), "{on_it}");
+        assert!(on_it.contains("-enc_time_base:v 1/90000"), "{on_it}");
+        assert!(
+            on_it.contains("expr:gte(t+50000.413,(floor(50000.413/2)+1+n_forced)*2)"),
+            "{on_it}"
+        );
+        // Told another time, or one a millisecond off, the words are those for no time read.
+        for told in [600_000, 50_000_412] {
+            let spec = kept(told);
+            assert_eq!(line(&spec, 4_500_037_215), {
+                let words = arguments(&spec, &Settings::default()).expect("words");
+                words.join(" ")
+            });
+            assert!(!line(&spec, 4_500_037_215).contains("-copyts"), "{told}");
+        }
+        // In the last minute before the stream's clock is at zero again, FFmpeg reads it as before zero.
+        let turning = (1_u64 << 33) - 900_000;
+        let last = line(&kept(turning / 90), turning);
+        assert!(last.contains("-itsoffset 10.000000 "), "{last}");
+        assert!(last.contains("-output_ts_offset 95433.717689 "), "{last}");
+        // A rate held is resampled from that picture on, and MPEG-2 takes its own rates alone.
+        let held = ProcessSpec {
+            max_fps_milli: Some(15_000),
+            ..kept(1_000)
+        };
+        assert!(line(&held, 90_000).contains("-copyts"));
+        assert!(!line(&held, 90_000).contains("-enc_time_base"));
+        let mpeg2 = ProcessSpec {
+            video_codec: Some(video::MPEG2.to_string()),
+            ..kept(1_000)
+        };
+        assert!(line(&mpeg2, 90_000).contains("-copyts"));
+        assert!(!line(&mpeg2, 90_000).contains("-enc_time_base"));
     }
 
     #[test]

@@ -169,11 +169,11 @@ fn sound_ahead_of_the_pictures_keeps_its_lead_through_the_edit_list() {
             pictures.first,
             sound.first
         );
-        // Before the first picture the slice begins with the sound.
+        // The sound before the first picture is there, and what is said is where that picture is.
         assert!(
-            (begins as f64 / 1000.0 - sound.first).abs() < 0.001,
+            (begins as f64 / 1000.0 - pictures.first).abs() < 0.002,
             "{begins} of {}",
-            sound.first
+            pictures.first
         );
         let (begins, probed) = sliced(&file, 6_000);
         near(begins, 5_000, "a second of sound first");

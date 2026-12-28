@@ -257,8 +257,8 @@ pub struct Tracks {
     /// The sound, counted from 0 among the input's sounds, unless every
     /// one is written.
     pub sound: u32,
-    /// The time the input's first frame is given, in milliseconds,
-    /// whatever its own is.
+    /// The time the input's first picture (its first sound, with none)
+    /// is shown at, in milliseconds, whatever its own is.
     pub began_ms: Option<u64>,
 }
 

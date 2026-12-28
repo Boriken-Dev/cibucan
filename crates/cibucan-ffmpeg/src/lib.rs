@@ -6,6 +6,7 @@
 extern crate alloc;
 
 mod arguments;
+mod begun;
 mod discover;
 mod hardware;
 mod kept;
@@ -1279,7 +1280,28 @@ impl Inner {
                 .holding(held)
                 .into_object());
         }
-        let mut command = Command::new(self.ffmpeg.program());
+        // A clock it is told is kept: a transport stream's head says whether it is on that time already, so the
+        // program is started once that has been seen.
+        let looked_for = process.starts_at_ms.filter(|_| {
+            process.keep_clock == Some(true)
+                && matches!(
+                    process.input.container.as_deref(),
+                    None | Some(container::MPEG_TS)
+                )
+        });
+        let program = self.ffmpeg.program().to_string();
+        if let Some(starts_at_ms) = looked_for {
+            let said = info.clone();
+            let start = move |picture| {
+                let words = arguments::arguments_at(&process, &settings, picture)
+                    .map_err(|refusal| error::unsupported(&refusal.to_string()))?;
+                let mut command = Command::new(program);
+                command.args(words);
+                Ok(ProcessSession::spawn(command, said)?.holding(held))
+            };
+            return Ok(begun::Begun::new(info, starts_at_ms, Box::new(start)).into_object());
+        }
+        let mut command = Command::new(program);
         command.args(words);
         Ok(ProcessSession::spawn(command, info)?
             .holding(held)

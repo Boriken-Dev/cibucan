@@ -36,6 +36,11 @@ fn simple_block(relative_ms: i16, key: bool) -> Vec<u8> {
 /// A file of `clusters` clusters two seconds apart, each a keyframe and a picture a second after it, but those listed
 /// in `unkeyed`, whose first picture is not one a decoder can begin at. With cues (and a seek head to them) or not.
 fn film(clusters: u64, cues: bool, unkeyed: &[u64]) -> Vec<u8> {
+    led_film(clusters, cues, unkeyed, 0)
+}
+
+/// As [`film`], with each cluster's first picture `lead_ms` after it, a sound standing where the cluster is.
+fn led_film(clusters: u64, cues: bool, unkeyed: &[u64], lead_ms: i16) -> Vec<u8> {
     let header = element(
         0x1A45_DFA3,
         &[
@@ -98,11 +103,15 @@ fn film(clusters: u64, cues: bool, unkeyed: &[u64]) -> Vec<u8> {
     let lead = head + info.len() + tracks.len();
     for n in 0..clusters {
         positions.push((n * 2000, (lead + body_clusters.len()) as u64));
+        // The same block for another track: the number after the size's byte.
+        let mut sound = simple_block(0, true);
+        sound[9] = 0x82;
         let cluster = element(
             0x1F43_B675,
             &[
                 unsigned(0xE7, n * 2000),
-                simple_block(0, !unkeyed.contains(&n)),
+                if lead_ms > 0 { sound } else { Vec::new() },
+                simple_block(lead_ms, !unkeyed.contains(&n)),
                 simple_block(1000, false),
             ]
             .concat(),
@@ -163,6 +172,14 @@ fn a_file_with_cues_begins_at_the_cluster_the_cue_before_the_time_points_at() {
     assert_eq!(frames.first(), Some(&(8_000, true)));
     assert_eq!(frames.len(), 2 * 6);
     assert_eq!(frames.last(), Some(&(19_000, false)));
+}
+
+#[test]
+fn it_begins_at_its_first_picture_not_at_a_sound_before_it() {
+    for cues in [false, true] {
+        let (begins, _) = sliced(led_film(10, cues, &[], 20), 9_500);
+        assert_eq!(begins, 8_020, "cues: {cues}");
+    }
 }
 
 #[test]

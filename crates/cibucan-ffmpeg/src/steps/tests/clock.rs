@@ -129,11 +129,11 @@ fn every_track_is_placed_on_one_clock_the_inputs_counted_or_begun_at_a_time() {
         },
     )
     .expect("split");
-    assert_eq!(first_ms(&begun), 600_000);
+    assert_eq!(begun[0].1[0].0, 600_000);
     // Moved together: each track as far from the others as it was.
     for ((_, before), (_, after)) in as_is.iter().zip(&begun) {
         assert_eq!(before.len(), after.len());
-        let moved = 600_000 - first_ms(&as_is);
+        let moved = 600_000 - as_is[0].1[0].0;
         for ((old, _), (new, _)) in before.iter().zip(after) {
             assert!(
                 (new - old - moved).abs() <= 1,

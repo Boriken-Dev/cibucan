@@ -249,6 +249,14 @@ fn convert(engine: &FfmpegConverter, spec: Spec, input: &[u8]) -> Vec<u8> {
     drive(&mut *session, input, Duration::from_secs(60)).expect("converted")
 }
 
+/// The times of the pictures of a transport stream, in 90 kHz ticks, as they are sent.
+fn picture_times(stream: &[u8]) -> Vec<u64> {
+    probed("packet=pts", "v:0", stream)
+        .iter()
+        .map(|time| time.parse().expect("a time"))
+        .collect()
+}
+
 /// The times of the pieces a transport stream is cut into on the two-second clock.
 fn cut_at(stream: &[u8]) -> Vec<u64> {
     let mut cutter = Cutter::for_format(TS).expect("a transport stream is cut");
@@ -416,6 +424,308 @@ fn a_conversion_begun_at_a_time_is_stamped_there_and_cut_like_one_begun_at_the_s
         }
     }
     let _ = std::fs::remove_file(file);
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn a_broadcast_on_its_own_clock_is_cut_alike_with_sound_on_either_side_or_absent() {
+    let _alone = alone();
+    let clocked = |begins| StreamSpec {
+        keep_clock: Some(true),
+        starts_at_ms: Some(begins),
+        ..StreamSpec::default()
+    };
+    // Sound from 300 ms before the picture, from 300 ms after it, and none; then pictures sent out of the order they
+    // are shown in, so that a stream joined has some before its first that nothing can decode.
+    for (sound, reordered) in [
+        (Some("-0.300"), "0"),
+        (Some("0.300"), "0"),
+        (None, "0"),
+        (Some("-0.300"), "2"),
+    ] {
+        let mut args = vec!["-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=20.4"];
+        if let Some(offset) = sound {
+            args.extend(["-itsoffset", offset, "-f", "lavfi", "-i", "sine=d=20.4"]);
+            args.extend(["-c:a", "mp2"]);
+        }
+        args.extend([
+            "-c:v",
+            "mpeg2video",
+            "-g",
+            "17",
+            "-sc_threshold",
+            "1000000000",
+            "-bf",
+            reordered,
+            "-mpegts_flags",
+            "+pat_pmt_at_frames",
+            "-muxdelay",
+            "0",
+            "-output_ts_offset",
+            "50000.400",
+            "-f",
+            "mpegts",
+        ]);
+        let input = made(&args);
+        let keys: Vec<(u64, usize)> = probed("packet=pts,pos,flags", "v:0", &input)
+            .iter()
+            .filter_map(|row| {
+                let mut fields = row.split(',');
+                let pts = fields.next()?.parse::<u64>().ok()?;
+                let position = fields.next()?.parse().ok()?;
+                fields.next()?.starts_with('K').then_some((pts, position))
+            })
+            .collect();
+        // A third of the way in, with the tables before it.
+        let (begins, position) = keys[12];
+        let cut = &input[position - 2 * 188..];
+        let first = keys[0].0;
+        // Reordering sends the first picture a frame ahead of when it is shown.
+        assert!(
+            first.abs_diff(50_000_400 * 90) <= 3000,
+            "{reordered}: {first}"
+        );
+        for mode in modes() {
+            let engine = engine(mode);
+            let convert_at = |input: &[u8], starts_at_ms| {
+                convert(
+                    &engine,
+                    spec(
+                        "video/mp2t; codecs=\"mp4v.61, mp2\"",
+                        "video/mp2t; codecs=\"avc1, mp2\"",
+                        Limits::new(),
+                        clocked(starts_at_ms),
+                    ),
+                    input,
+                )
+            };
+            // Told the input's own times, nothing moves; told others, both move alike.
+            for item_at in [first, 600_000 * 90] {
+                let what =
+                    format!("{mode}, sound {sound:?}, bf {reordered}, the first at {item_at}");
+                let from_start = convert_at(&input, item_at / 90);
+                // By the command an input that is not on the told time is counted from its earliest track, so
+                // its picture is late by the 300 ms of sound that leads it.
+                if mode == "command" && item_at != first {
+                    let late = picture_times(&from_start)[0] - item_at;
+                    let most = if sound == Some("-0.300") {
+                        33_000
+                    } else {
+                        6_000
+                    };
+                    assert!(late <= most, "{what}: {late}");
+                    continue;
+                }
+                let later = item_at + (begins - first);
+                let from_later = convert_at(cut, later / 90);
+                let (whole, part) = (picture_times(&from_start), picture_times(&from_later));
+                assert_eq!(whole[0], item_at, "{what}");
+                assert_eq!(part[0], later, "{what}");
+                assert!(whole.ends_with(&part), "{what}: {part:?} in {whole:?}");
+                let after: Vec<_> = cut_at(&from_start)
+                    .into_iter()
+                    .filter(|time| *time > later / 90)
+                    .collect();
+                assert!(!after.is_empty(), "{what}");
+                assert_eq!(cut_at(&from_later)[1..], after, "{what}");
+            }
+        }
+    }
+    let input = made(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=6",
+        "-c:a",
+        "mp2",
+        "-output_ts_offset",
+        "50000.400",
+        "-muxdelay",
+        "0",
+        "-f",
+        "mpegts",
+    ]);
+    let sound_times = |bytes: &[u8]| -> Vec<u64> {
+        probed("packet=pts", "a:0", bytes)
+            .iter()
+            .map(|time| time.parse().expect("a time"))
+            .collect()
+    };
+    let frames: Vec<(u64, usize)> = probed("packet=pts,pos", "a:0", &input)
+        .iter()
+        .filter_map(|row| {
+            let (pts, position) = row.split_once(',')?;
+            Some((pts.parse().ok()?, position.parse().ok()?))
+        })
+        .collect();
+    // The first frame a third of the way in that begins a packet of its own, with the tables before it.
+    let (begins, position) = frames
+        .windows(2)
+        .skip(frames.len() / 3)
+        .find(|pair| {
+            let position = pair[1].1;
+            position != pair[0].1 && input[position] == 0x47 && input[position + 1] & 0x40 != 0
+        })
+        .map(|pair| pair[1])
+        .expect("a place to cut");
+    let mut cut = input[..3 * 188].to_vec();
+    cut.extend_from_slice(&input[position..]);
+    for mode in modes() {
+        let engine = engine(mode);
+        let convert_at = |input: &[u8], pts: u64| {
+            convert(
+                &engine,
+                spec(TS, TS, Limits::new(), clocked(pts / 90)),
+                input,
+            )
+        };
+        let whole = sound_times(&convert_at(&input, frames[0].0));
+        let part = sound_times(&convert_at(&cut, begins));
+        assert_eq!(whole, sound_times(&input), "{mode}, sound only");
+        assert!(whole.ends_with(&part), "{mode}: {part:?} in {whole:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn a_jump_of_the_clock_is_closed_on_a_clock_that_is_told_each_way() {
+    let _alone = alone();
+    let part = |offset| {
+        made(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=25:d=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=4",
+            "-c:v",
+            "mpeg2video",
+            "-bf",
+            "0",
+            "-c:a",
+            "mp2",
+            "-output_ts_offset",
+            offset,
+            "-muxdelay",
+            "0",
+            "-f",
+            "mpegts",
+        ])
+    };
+    for (first, then) in [("1000", "3000"), ("3000", "1000")] {
+        let mut input = part(first);
+        input.extend(part(then));
+        for mode in modes() {
+            let output = convert(
+                &engine(mode),
+                spec(
+                    "video/mp2t; codecs=\"mp4v.61, mp2\"",
+                    "video/mp2t; codecs=\"avc1, mp2\"",
+                    Limits::new(),
+                    StreamSpec {
+                        keep_clock: Some(true),
+                        starts_at_ms: Some(600_000),
+                        ..StreamSpec::default()
+                    },
+                ),
+                &input,
+            );
+            let what = format!("{mode}, from {first} to {then}");
+            let times = picture_times(&output);
+            assert!(times.len() > 190, "{what}: {} pictures", times.len());
+            // Its sound may lead its first picture by what the encoder of the sound is primed by.
+            assert!(
+                times[0].abs_diff(600_000 * 90) <= 6_000,
+                "{what}: {}",
+                times[0]
+            );
+            let apart = times.windows(2).map(|pair| pair[1] as i64 - pair[0] as i64);
+            let (least, most) = (apart.clone().min(), apart.max());
+            assert!(
+                least > Some(0) && most < Some(45_000),
+                "{what}: {least:?} to {most:?}"
+            );
+        }
+    }
+}
+
+/// How long after it is opened a session gives its first byte, its input written at the speed it plays at.
+fn first_byte(engine: &FfmpegConverter, spec: Spec, input: &[u8], seconds: u32) -> Duration {
+    let began = Instant::now();
+    let mut session = engine.open(spec).expect("a session");
+    let pace = input.len() as f64 / f64::from(seconds);
+    let mut written = 0;
+    let mut block = vec![0; 64 << 10];
+    while began.elapsed() < Duration::from_secs(60) {
+        let due = ((began.elapsed().as_secs_f64() * pace) as usize).min(input.len());
+        if written < due {
+            let taken = session.write(&input[written..due]).expect("taken");
+            written += usize::try_from(taken).expect("a count");
+        } else if written == input.len() {
+            session.end_input().expect("ended");
+        }
+        session.poll(readiness::READABLE, 5).expect("polled");
+        if session.read(&mut block).expect("read") > 0 {
+            return began.elapsed();
+        }
+    }
+    panic!("no output in a minute")
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn a_broadcast_begins_no_later_for_its_head_being_looked_at() {
+    let _alone = alone();
+    let sound = made(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=12",
+        "-c:a",
+        "ac3",
+        "-mpegts_flags",
+        "+system_b",
+        "-f",
+        "mpegts",
+    ]);
+    let pictures = broadcast(12);
+    let engine = engine("command");
+    for (input, from, to) in [
+        (
+            &sound,
+            "video/mp2t; codecs=ac-3",
+            "video/mp2t; codecs=mp4a.40.2",
+        ),
+        (
+            &pictures,
+            "video/mp2t; codecs=\"mp4v.61, ac-3\"",
+            "video/mp2t; codecs=\"avc1, mp4a.40.2\"",
+        ),
+    ] {
+        // On the clock it is told the head is looked at; counting for itself, the program is started at once.
+        let soonest = |told: Option<u64>| {
+            let stream = StreamSpec {
+                keep_clock: told.map(|_| true),
+                starts_at_ms: told,
+                ..StreamSpec::default()
+            };
+            (0..3)
+                .map(|_| {
+                    let spec = spec(from, to, Limits::new(), stream.clone());
+                    first_byte(&engine, spec, input, 12)
+                })
+                .min()
+                .expect("three runs")
+        };
+        let (counted, told) = (soonest(None), soonest(Some(600_000)));
+        println!("{from}: first byte after {counted:?} counted, {told:?} told");
+        assert!(
+            told <= counted + Duration::from_millis(400),
+            "{from}: {told:?} against {counted:?}"
+        );
+    }
 }
 
 #[test]

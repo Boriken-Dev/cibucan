@@ -38,7 +38,8 @@ pub(crate) enum Clock {
     Kept,
     /// Counted from the first frame, at 0, going on across a jump of the input's clock as if there had been none.
     Counted,
-    /// As `Counted`, the first frame at this many milliseconds on the item's clock.
+    /// As `Counted`, the first picture shown (the first sound heard, with none) at this many milliseconds on the
+    /// item's clock.
     Began(u64),
 }
 
@@ -162,14 +163,15 @@ impl Timeline {
         }
     }
 
-    /// Where the output's clock begins, when told: with the first frame, at `at` in ticks of `base` on the input's
-    /// clock, but for the `primed` ticks of sound that come before what is heard, and for all that is before the
-    /// input's own zero. Else a film whose first frame is such a sound would be late by it, and one read from its
-    /// middle, where a picture is first, would not.
+    /// Where the output's clock begins, when told: what is at `at` in ticks of `base` on the input's clock, but for
+    /// the `primed` ticks of sound before what is heard and all before the input's zero, is put there. An input whose
+    /// time is that already, within the millisecond it is told in, is not moved.
     pub(crate) fn begins(&mut self, at: i64, primed: i64, base: Rational) {
         if matches!(self.clock, Clock::Began(_)) && self.shift.is_none() {
             let at = (at + primed).max(0).rescale(base, self.base);
-            self.shift = Some(self.starts - at);
+            let millisecond = 1i64.rescale(Rational(1, 1000), self.base).max(1) as u64;
+            let same_ms = at.abs_diff(self.starts) < millisecond;
+            self.shift = Some(if same_ms { 0 } else { self.starts - at });
         }
     }
 

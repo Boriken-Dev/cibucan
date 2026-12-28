@@ -60,7 +60,8 @@ wakes the caller's signal when it passes.
 
 ## Streams followed and cut
 
-- `mpegts::TsTracker::{new, push, cuts, carried}`, `mpegts::sync::{find_sync, Sync, SYNC_BYTE, PACKET_SIZES}`.
+- `mpegts::TsTracker::{new, push, cuts, carried, packet_size}`, `mpegts::sync::{find_sync, Sync, SYNC_BYTE, PACKET_SIZES}`.
+  `mpegts::shown_at(packet) -> Option<u64>`: the time the frame starting in a packet is shown at, in 90 kHz ticks.
 - `mp4::{Mp4Tracker, Fragment, starts_mp4}`; `fmp4::{tracks, opening_of, fragment_of, Track, Carries}`.
 - `Tracker::for_format(format) -> Option<Tracker>` (TS or MP4), `push(bytes) -> Tracked { data, preamble, cuts }`,
   `Cut { at, time_ms, independent }`.
@@ -78,7 +79,8 @@ wakes the caller's signal when it passes.
 
 ## Slice
 
-`slice::open(file: impl Read + Seek, at_ms) -> Result<Slice<R>, SliceError>`; `Slice::begins_at_ms()` and `Read`.
+`slice::open(file: impl Read + Seek, at_ms) -> Result<Slice<R>, SliceError>`; `Slice::begins_at_ms()` (the time of its
+first picture, else of its first sound: what `StreamSpec::starts_at_ms` is told) and `Read`.
 `slice::moov_last(&mut file) -> Result<bool, SliceError>`: an MP4 whose `moov` comes after its `mdat`, which a
 reader of a stream cannot place until its end, so it is read through `open` at 0.
 `slice::places(file: impl Read + Seek) -> Result<Places, SliceError>`: `Places { duration_ms: Option<u64>, begins_ms:
@@ -97,8 +99,8 @@ Vec<u64> }`, each a time `open` begins at exactly when given it. Matroska: the p
   and `mdat` made as they are read, a fragment every two seconds of the tracks' time and at most 16 MiB, each
   track's samples in one run per description. Times are on the item's clock: edit lists are counted in (an empty
   edit makes a track later, a media time earlier), offsets of `ctts` v0 or v1 are written signed (`trun` v1). The
-  other tracks begin at their sample shown at or before the picture; before the first picture, at the time, and
-  `begins_at_ms` is the earliest. Pictures, sound and text are carried (`vide`, `soun`, `sbtl`, `subt`, `text`,
+  other tracks begin at their sample shown at or before the picture; where the first picture is after the time, at
+  the time. Pictures, sound and text are carried (`vide`, `soun`, `sbtl`, `subt`, `text`,
   `clcp`), other tracks (`tmcd`, `hint`, `meta`) left out; a text sample shown when the slice begins is written at
   its beginning, lasting what is left of it. An MP4 already in fragments is copied as it is, every track with it. Tables read: `stts`, `ctts`, `stss` (absent: all sync), `stsc`, `stsz`/`stz2`,
   `stco`/`co64`; samples are walked through them as they go, nothing held twice. Bounds: a `moov` of at most 256

@@ -310,6 +310,8 @@ fn nothing_of_an_items_text_reaches_a_command_line() {
         conversion.iter().all(|word| !word.contains(' ')),
         "{conversion:?}"
     );
+    // Its first picture, at zero on the stream's clock, is not on the told time: the input's times are not kept.
+    assert!(!conversion.join(" ").contains("-copyts"), "{conversion:?}");
     assert!(
         conversion.join(" ").contains("-output_ts_offset 600.000"),
         "{conversion:?}"

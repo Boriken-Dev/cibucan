@@ -731,6 +731,10 @@ const EARLY: usize = 512;
 /// Pictures passed over before one a decoder can begin at, before they are given as they are: a stream may mark
 /// none.
 const LEADING: u32 = 600;
+/// The most packets of sound held while the picture that says where the output begins is waited for.
+const HELD_FOR_A_PICTURE: usize = 4096;
+/// How much sound, by its own times, is held for a picture of which nothing has come, in seconds.
+const PICTURE_WAIT_SECONDS: i64 = 5;
 
 /// How far a transport stream's clock goes before it is at zero again: the 33 bits of a stamp.
 const TURN: i64 = 1 << 33;
@@ -922,6 +926,23 @@ fn chosen(input: &format::context::Input, tracks: &Tracks) -> Result<Vec<usize>,
     Ok(picture.into_iter().chain(heard).collect())
 }
 
+/// The picture whose first says where an output told where it begins does, with its time base: the one taken, else
+/// the input's main one, which every other conversion of it goes by.
+fn anchoring(input: &format::context::Input, order: &[usize]) -> Option<(usize, Rational)> {
+    let picture = |stream: &format::stream::Stream<'_>| {
+        stream.parameters().medium() == media::Type::Video
+            && !stream
+                .disposition()
+                .contains(format::stream::Disposition::ATTACHED_PIC)
+    };
+    order
+        .first()
+        .and_then(|index| input.stream(*index))
+        .filter(picture)
+        .or_else(|| input.streams().best(media::Type::Video).filter(picture))
+        .map(|stream| (stream.index(), stream.time_base()))
+}
+
 /// Reads the next packet of `input`; `None` at its end, or when the split was dropped.
 fn next_packet(
     input: &mut raw::IoInput,
@@ -1023,7 +1044,8 @@ fn split(
         .filter(|_| picture)
         .map_or(Rational(1, 90_000), |stream| stream.time_base());
     let mut timeline = Timeline::new(reading.clock, base, outputs.len());
-    let by_shown = reading.shown && picture;
+    let anchored = matches!(reading.clock, Clock::Began(_));
+    let by_shown = (reading.shown || anchored) && picture;
     // Pictures before one a decoder can begin at, while the clock is to begin with what is shown first.
     let mut leading = by_shown && matches!(reading.clock, Clock::Counted | Clock::Began(_));
     let mut led = 0;
@@ -1032,6 +1054,54 @@ fn split(
     let mut begins_at: Option<i64> = None;
     let stamped = input.format().name() == "mpegts";
     let mut turn = (!stamped).then_some(0);
+    // Where the output is told where it begins, the first picture a decoder can begin at says how far every track is
+    // moved, a picture that is not taken too. Sound before it is held; pictures before it are of no use.
+    let anchor = anchored.then(|| anchoring(&input, &order)).flatten();
+    if let Some((anchor, anchor_base)) = anchor {
+        let mut held: VecDeque<Packet> = VecDeque::new();
+        let (mut pictures, mut heard_from) = (0, None);
+        while held.len() < HELD_FOR_A_PICTURE {
+            let packet = match early.pop_front() {
+                Some(packet) => packet,
+                None => match next_packet(&mut input, shared, timing, reading.damaged)? {
+                    Some(packet) => packet,
+                    None => break,
+                },
+            };
+            let of = packet.stream();
+            if of != anchor && places.get(of).copied().flatten().is_none() {
+                continue;
+            }
+            let decoded = packet.dts().or(packet.pts());
+            turn = turn.or(decoded.map(|at| if at < -90_000 { TURN } else { 0 }));
+            if of == anchor {
+                pictures += 1;
+                if packet.is_key() || pictures > LEADING {
+                    if let Some(shown) = packet.pts().or(packet.dts()) {
+                        timeline.begins(shown + turn.unwrap_or(0), 0, anchor_base);
+                    }
+                    led = pictures - 1;
+                    held.push_back(packet);
+                    break;
+                }
+                // Left out here as it would be below.
+                continue;
+            }
+            let at = decoded.map(|at| at.rescale(bases[of], Rational(1, 1)));
+            heard_from = heard_from.or(at);
+            held.push_back(packet);
+            // A picture that is listed and never sent holds the sound no longer than this.
+            if pictures == 0
+                && at
+                    .zip(heard_from)
+                    .is_some_and(|(at, from)| at - from > PICTURE_WAIT_SECONDS)
+            {
+                break;
+            }
+        }
+        held.append(&mut early);
+        early = held;
+    }
     {
         let mut state = shared.state();
         state.outputs = outputs;
@@ -1124,7 +1194,7 @@ fn split(
         if jump.is_none()
             && let Some(at) = at
         {
-            timeline.begins(at, primed[of], bases[of]);
+            timeline.begins(packet.pts().unwrap_or(at), primed[of], bases[of]);
             let moved = match timeline.place(place, at, bases[of]) {
                 Ok(placed) => placed - at,
                 Err(WentBack) => {

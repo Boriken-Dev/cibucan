@@ -251,8 +251,8 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - A transport stream of several sounds waits 2 s for one that is quiet, not the muxer's 10.
 - A track that was away is placed where the others are when it comes back.
 - A jump of the input's clock (back by over 1 s, ahead by over 10 s) is closed where the output counts for itself or
-  was told where it begins, each track on its own side of it for up to 5 s; less than that ahead is time without
-  pictures. A transport stream's clock that comes round to zero goes on, past its 33 bits.
+  was told where it begins (by the command, not from a transport stream already on the time it is told: below), each track on its own side of
+  it for up to 5 s; less than that ahead is time without pictures. A transport stream's clock that comes round to zero goes on, past its 33 bits.
 - On a kept clock (`keep_clock` alone) a jump ahead is in the output as it is. One back by over 1 s ends the
   conversion on the libraries with the status `error::CLOCK_WENT_BACK` (`error::is_clock_went_back`): a byte session,
   its step (`ability<N>`), on a device, and in the worker, which leaves with exit status 86 to say it. Before the
@@ -293,11 +293,26 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 
 ## Gotchas
 
-- With `keep_clock` and `starts_at_ms` the command gets `-output_ts_offset` and no `-copyts`: FFmpeg counts the input
-  from its first frame, so any input container comes out on the item's clock. That frame may be sound from before
-  the picture (as far as pictures are reordered): the command's output is then that much late, the libraries' is not. With `keep_clock` alone the input's
-  times are kept (`-copyts`), in a transport stream or fragmented MP4 only (`Refusal::Clock` otherwise). A picture
-  decoded before zero and shown at or after it is written as decoded at zero; what is shown before zero is left out.
+- With `keep_clock` and `starts_at_ms` the input's first picture a decoder can begin at is shown at that time, every
+  track moved with it; where the input's own time for it is that already, within the millisecond, nothing is moved.
+  Sound alone made of an input with a picture goes by that picture too; an input with none, by its first sound. The
+  libraries hold the sound that comes before the picture until it is there: at most 5 s of it where no picture at all
+  comes, and 4096 packets.
+  - The command promises that only for a transport stream (`from` `video/mp2t`, `video/*` or `audio/*`) read to be on
+    the told time already: a file, or a recording begun in the middle. Its times are kept (`-copyts`, `-itsoffset`),
+    and so, as with `keep_clock` alone, a jump of its clock is not closed: ahead, it is in the output; back, see below.
+    The libraries close it.
+  - Any other input, one whose head does not say its time, and MP4 and Matroska: `ffmpeg` counts the input from its
+    earliest track (`-output_ts_offset`), jumps are closed, and the picture is late by as long as it begins after the
+    input's first packet of any track: the sound that leads it, and the pictures before the first a decoder can begin
+    at.
+  - The head is read as it is written, and `ffmpeg` is started at the first time the stream says that is over 30 s
+    from the told one, so a live input is held for its first packets only. Nearer, it is started at the first picture
+    (sound alone: the first time) within 4 MiB and 500 ms of the first input, the time looked at as more comes; past
+    either the input is taken not to be on the told time. MPEG-2, H.264 and HEVC pictures are read.
+- With `keep_clock` alone the input's times are kept (`-copyts`), in a transport stream or fragmented MP4 only
+  (`Refusal::Clock` otherwise). A picture decoded before zero and shown at or after it is written as decoded at zero;
+  what is shown before zero is left out.
 - `max_rate_kbps` is the whole output's: the picture gets it less `audio_kbps` (at least 200), with a buffer twice
   that. Changing it means a new session.
 - Sound mixed to stereo or held to fewer channels is done on the libraries as well; a lower sample rate and a

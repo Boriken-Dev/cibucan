@@ -128,8 +128,9 @@ pub struct StreamSpec {
     /// times are cut at the same places. An engine that cannot refuses.
     pub keep_clock: Option<bool>,
     /// Where on the item's clock the input given begins, in milliseconds: the time of its first picture, which is one
-    /// a decoder can begin at. With `keep_clock` the output is stamped on that clock whatever the input's own times
-    /// are, and its keyframes are the first picture of every two seconds of it.
+    /// a decoder can begin at (of its first sound where it has none). With `keep_clock` that picture is shown there,
+    /// whatever the input's own times are, and an input whose times say so already, within the millisecond, is not
+    /// moved; its keyframes are the first picture of every two seconds of that clock.
     pub starts_at_ms: Option<u64>,
     /// The longest a fragment of a fragmented container may be, in milliseconds.
     pub fragment_ms: Option<u32>,

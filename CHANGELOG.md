@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- `cibucan-kit`: `mpegts::shown_at`, the time of the frame a transport stream's packet starts, in 90 kHz ticks, and
+  `mpegts::TsTracker::packet_size`.
 - `cibucan`: a status of its own for a conversion that stopped because the input's clock went back where the output
   keeps it (`error::CLOCK_WENT_BACK`, `clock_went_back`, `is_clock_went_back`). FFmpeg's libraries answer it from a
   byte session, its step, a device and the worker, once everything read from before the jump is written and the
@@ -124,6 +126,8 @@ All notable changes to this project are documented here. The format is based on
   as the build lists them, each proved by the first run that asks. A decoder the build has no way to put on a kind of
   device takes no proof. In mode `worker` every proof is the worker's. `devices()`, `abilities()` and
   `Library::found()` prove everything, as before.
+- `cibucan-kit`: `Slice::begins_at_ms` is the time of the slice's first picture, which a sound before it may precede:
+  in a Matroska file whose cluster begins with sound, and in an MP4 whose first picture is after the time asked.
 - `cibucan-ffmpeg`: a conversion decodes its picture on a thread of its own, so decoding and encoding no longer take
   turns. It holds a few more decoded pictures at most.
 - `cibucan-media`: the session kind gained the `signal` slot, so its table's hash changed: an engine built before
@@ -161,6 +165,13 @@ All notable changes to this project are documented here. The format is based on
   driver that hung held the host's thread for good.
 - `cibucan-ffmpeg`: the libraries proved the first render node alone. A node that is named, by the host or by a
   conversion, is proved and opened by name, and one that is not there is refused saying so.
+- `cibucan-ffmpeg`: with `keep_clock`, `starts_at_ms` is where the first picture is shown, not the first packet of any
+  track, which is often a sound: two conversions of one broadcast begun at different pictures are now cut alike, and
+  one already on the item's clock is not moved. On the libraries a host that tells 0 for a whole file whose first
+  picture is later now has that picture at 0; tell it the picture's time (`Slice::begins_at_ms`). The command does so
+  for a transport stream already on the told time, which it sees at the head of the input as it is written, and keeps
+  that stream's times, so a jump of its clock is not closed. Any other input it counts from the earliest track, as
+  before, so a sound before the picture makes the picture that much late.
 - `cibucan-ffmpeg`: a conversion that encodes sound, or a picture converted for its encoder, lost the memory of each
   frame: about 14 MB for a minute of sound.
 - `cibucan-ffmpeg`: a change of the picture, in its size for one, could reach the encoder one picture late when it came
