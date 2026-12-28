@@ -414,6 +414,10 @@ pub fn work_steps(words: &[String]) -> std::process::ExitCode {
 }
 
 /// What waits for the host, in the order the worker gave it.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a unit is the common item; boxing it would allocate per unit"
+)]
 enum Item {
     Unit(Unit),
     /// The description of the units after it.

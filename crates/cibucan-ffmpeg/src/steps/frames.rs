@@ -60,6 +60,10 @@ struct FailureBody {
 }
 
 /// What a frame holds.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one is read at a time, and most are units"
+)]
 pub(super) enum Frame {
     Said(Map),
     Unit(Unit),
