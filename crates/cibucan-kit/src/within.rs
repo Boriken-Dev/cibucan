@@ -78,10 +78,11 @@ fn answer(child: &mut Child, limit: Duration, deadline: Instant) -> io::Result<O
 /// Ends the program and what it started, and waits for the program.
 fn end(child: &mut Child) {
     let pid = child.id();
-    // Before the program is waited for, so its number is still its own.
+    // Before the program is waited for, so its number is still its own. By the shell, whose own word `kill` is: the
+    // program of that name is no part of a small system.
     #[cfg(unix)]
-    let _ = Command::new("kill")
-        .args(["-s", "KILL", "--", &format!("-{pid}")])
+    let _ = Command::new("sh")
+        .args(["-c", &format!("kill -s KILL -- -{pid}")])
         .output();
     #[cfg(windows)]
     let _ = Command::new("taskkill")
@@ -133,15 +134,16 @@ mod tests {
         });
     }
 
-    /// Whether the process `pid` is gone within a few seconds: one ended is there until its parent has seen it.
+    /// Whether the process `pid` is gone within a few seconds: one ended is there until its parent has seen it, and in
+    /// a container whose first program looks after no others it stays, a zombie.
     #[cfg(unix)]
     fn gone(pid: &str) -> bool {
         (0..500).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            !shell(&format!("kill -0 {pid} 2>/dev/null"))
-                .status()
-                .expect("a shell")
-                .success()
+            let there = format!(
+                "kill -0 {pid} 2>/dev/null && ! grep -q '^State:.*Z' /proc/{pid}/status 2>/dev/null"
+            );
+            !shell(&there).status().expect("a shell").success()
         })
     }
 
