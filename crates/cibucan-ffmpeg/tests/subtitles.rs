@@ -3,6 +3,8 @@
 
 #![cfg(feature = "library")]
 
+extern crate alloc;
+
 #[path = "support/cued_worker.rs"]
 mod cued_worker;
 #[path = "support/pgs.rs"]

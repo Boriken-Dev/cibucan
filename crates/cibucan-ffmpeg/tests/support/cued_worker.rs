@@ -1,8 +1,9 @@
 //! `split` to `cues` in the worker: the run it gives against this process's, and a worker that fails.
 
+use alloc::sync::Arc;
+use core::time::Duration;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cibucan::error;
 use cibucan::guatiao::library::ProviderError;
@@ -295,9 +296,7 @@ fn a_worker_that_dies_in_the_middle_is_one_that_failed() {
         let mut system = System::new();
         system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
         assert!(system.process(pid).expect("the worker").kill());
-        let why = follow(&mut run, Vec::new(), false, &mut seen, |_| false)
-            .err()
-            .expect("failed");
+        let why = follow(&mut run, Vec::new(), false, &mut seen, |_| false).expect_err("failed");
         assert_eq!(why.status, error::internal("").status, "{}", why.message());
         assert!(why.message().contains("the worker"), "{}", why.message());
     });
