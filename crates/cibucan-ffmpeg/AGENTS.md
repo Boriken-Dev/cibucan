@@ -271,6 +271,9 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
   the jump, a track that sent nothing from the other side of it may lose its last packet.
 - Captions of pictures a `frame_rate` limit drops go on the next ones given, 31 pairs to a picture, without
   their padding. Those that waited 5 s are dropped, a picture's pairs together.
+- Where key frames are the input's, one of a picture a `frame_rate` limit drops goes to the next picture given. By
+  the command FFmpeg carries it itself, one or two of the output's pictures late (7.1), and cannot be told otherwise.
+  An encoder asked for a key frame (`media.key_frame`) still makes its next picture one, whatever the input's are.
 - `Encoding::device` (`OnDevice`; the words `device=`, `decoder=`, `which=`) names the one encoder tried and where the
   picture is decoded; the filters work in memory. Black pictures made for sound are the processor's.
 - A track is left out when it shows nothing for `PATIENCE`; one of which nothing decodes fails the session.

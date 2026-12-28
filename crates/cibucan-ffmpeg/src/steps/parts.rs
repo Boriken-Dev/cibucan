@@ -2553,6 +2553,8 @@ pub(crate) struct Filter {
     /// Captions of pictures put into a graph that gives fewer of them, each with when, in microseconds: the next
     /// picture given carries those of one that was dropped.
     captions: VecDeque<(i64, Vec<u8>)>,
+    source_keys: VecDeque<i64>,
+    filtered_rate: Option<u32>,
     /// When the last picture put into such a graph is shown, in microseconds.
     last_put: Option<i64>,
     /// What its output said, each from the unit it begins at.
@@ -2581,6 +2583,8 @@ impl Filter {
             finished: false,
             flushed: false,
             captions: VecDeque::new(),
+            source_keys: VecDeque::new(),
+            filtered_rate: None,
             last_put: None,
             telling: Telling::default(),
             fresh: true,
@@ -2763,13 +2767,17 @@ impl Filter {
                     );
                     self.telling.say(turned(said, rotation), false);
                 }
-                if !self.captions.is_empty() {
-                    let rate = self.input.as_ref().and_then(PictureDescription::of);
-                    let rate = held_rate(&self.holds, rate.and_then(|picture| picture.frame_rate));
-                    if let (Some(at), Some(rate)) = (self.picture_frame.pts(), rate) {
+                if let (Some(at), Some(rate)) = (self.picture_frame.pts(), self.filtered_rate) {
+                    let at = at.rescale(time_base, MICROSECONDS);
+                    let mut key = false;
+                    while self.source_keys.front().is_some_and(|when| *when <= at) {
+                        self.source_keys.pop_front();
+                        key = true;
+                    }
+                    raw::set_key(&mut self.picture_frame, key);
+                    if !self.captions.is_empty() {
                         // It stands for every picture up to half of one of its own after it.
-                        let until =
-                            at.rescale(time_base, MICROSECONDS) + 500_000_000 / i64::from(rate);
+                        let until = at + 500_000_000 / i64::from(rate);
                         carry_captions(&mut self.captions, until, &mut self.picture_frame);
                     }
                 }
@@ -2828,6 +2836,10 @@ impl Filter {
         let last = self.last_put.replace(at);
         if let Some(last) = last.filter(jumped) {
             self.retire()?;
+            if !self.source_keys.is_empty() {
+                self.source_keys.clear();
+                self.source_keys.push_back(at);
+            }
             for (when, _) in &mut self.captions {
                 *when += at - last;
             }
@@ -2962,7 +2974,12 @@ impl Part for Filter {
                 raw::set_frame_pixel_aspect(&mut frame, (aspect.width, aspect.height));
             }
             // A graph that drops pictures drops their captions with them: they are kept here for it.
-            if let Some(rate) = held_rate(&self.holds, self.source_rate())
+            let rate = if self.graph.is_some() {
+                self.filtered_rate
+            } else {
+                held_rate(&self.holds, picture.frame_rate)
+            };
+            if let Some(rate) = rate
                 && let Some(at) = frame.pts()
             {
                 // Lasting one picture of the rate, the graph's last is given once at its end, however short it was.
@@ -2970,11 +2987,15 @@ impl Part for Filter {
                 raw::set_frame_lasts(&mut frame, 1i64.rescale(rate, time_base).max(1));
                 let at = at.rescale(time_base, MICROSECONDS);
                 self.follow(at)?;
+                if raw::is_key(&frame) {
+                    self.source_keys.push_back(at);
+                }
                 if let Some(captions) = raw::take_captions(&mut frame) {
                     self.captions.push_back((at, without_padding(&captions)));
                 }
             }
             if self.graph.is_none() {
+                self.filtered_rate = rate;
                 self.graph = Some(
                     self.graph_for_picture(&frame, time_base)
                         .map_err(|why| failed("the filters could not be made", why))?,
@@ -3802,12 +3823,14 @@ impl Encode {
         if self.encoder.is_none() {
             self.open_picture(&first[0].0)?;
         }
+        let next = core::mem::take(&mut self.key_next);
         for (mut frame, key) in first {
+            self.key_next |= key;
             if self.on_its_clock(&mut frame) {
-                self.key_next = key;
                 self.give_picture(&frame)?;
             }
         }
+        self.key_next |= next;
         Ok(())
     }
 
@@ -4162,6 +4185,8 @@ impl Part for Encode {
                     .last_ns
                     .is_some_and(|last| now <= last && last - now <= LATE_SECONDS * 1_000_000_000)
                 {
+                    let follows = self.marks.as_ref().is_some_and(Marks::follows_the_source);
+                    self.key_next |= follows && raw::is_key(&frame);
                     return Ok(None);
                 }
                 if self.last_ns.is_some_and(|last| now < last) {

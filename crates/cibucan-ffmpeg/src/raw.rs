@@ -1989,6 +1989,14 @@ pub(crate) fn is_key(frame: &frame::Video) -> bool {
     unsafe { (*frame.as_ptr()).flags & ffi::AV_FRAME_FLAG_KEY != 0 }
 }
 
+pub(crate) fn set_key(frame: &mut frame::Video, key: bool) {
+    // SAFETY: the frame header is owned by the mutable borrow.
+    unsafe {
+        (*frame.as_mut_ptr()).flags &= !ffi::AV_FRAME_FLAG_KEY;
+        (*frame.as_mut_ptr()).flags |= i32::from(key) * ffi::AV_FRAME_FLAG_KEY;
+    }
+}
+
 /// Takes the next frame out of `sink`. The libraries move it into `frame` as it is, so what that held is given back
 /// first: it would be lost.
 pub(crate) fn next_frame(

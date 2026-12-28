@@ -261,6 +261,11 @@ impl Marks {
         }
     }
 
+    /// Whether the input's key frames are the output's, so one of a picture left out goes to the next.
+    pub(crate) fn follows_the_source(&self) -> bool {
+        matches!(self.keyframes, Keyframes::Source | Keyframes::Found { .. })
+    }
+
     /// Takes a picture at `at_ns`, which the input has as a key frame or not. Answers whether it is to be one.
     pub(crate) fn marks(&mut self, at_ns: i64, of_the_source: bool) -> bool {
         let since = at_ns - *self.first.get_or_insert(at_ns);

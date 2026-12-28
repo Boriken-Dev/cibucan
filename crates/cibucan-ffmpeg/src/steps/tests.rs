@@ -611,6 +611,48 @@ fn an_encoder_codes_a_picture_by_itself_when_asked() {
 }
 
 #[test]
+fn reducing_the_rate_carries_source_keys_and_keeps_the_requested_piece_start() {
+    let mut filter = super::parts::Filter::new(
+        true,
+        alloc::vec![Limit::at_most(
+            super::parts::picture_property::FRAME_RATE,
+            15_000_u64,
+        )],
+        Colour::default(),
+    );
+    let mut description = PictureDescription::of(&super::test_description(64, 48)).unwrap();
+    description.frame_rate = Some(30_000);
+    description.time_base = Some(cibucan_media::forms::TimeBase::of(1, 30));
+    let source = (0..64)
+        .map(|at| {
+            let unit = super::test_picture(64, 48, at).unwrap();
+            let mut frame =
+                raw::picture_of(unit, ffmpeg_next::format::Pixel::YUV420P, 64, 48).unwrap();
+            raw::set_key(&mut frame, at % 17 == 0);
+            raw::picture_unit(&mut frame).unwrap()
+        })
+        .collect();
+    let (kept, described) = super::run_part(&mut filter, &description.to_map(), source).unwrap();
+    let count = kept.len();
+    let mut encode = Encode::new(
+        &h264_encoder(),
+        true,
+        Asked {
+            keyframes: Some(Keyframes::Source),
+            ..asked(0, false)
+        },
+    );
+    encode.described(0, &described.unwrap()).unwrap();
+    let packets = put_all(&mut encode, kept, &mut |part, at| {
+        if at == 23 {
+            part.ask(0, request::KEY_FRAME, &Value::null()).unwrap();
+        }
+    });
+    assert_eq!(packets.len(), count);
+    assert_eq!(key_frames(&packets), [0, 9, 17, 23, 26]);
+}
+
+#[test]
 fn every_picture_marked_as_one_to_begin_at_forgets_what_came_before() {
     cibucan::testing::within(600, || {
         let name = h264_encoder();

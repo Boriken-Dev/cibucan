@@ -18,7 +18,7 @@ use std::time::Instant;
 use cibucan_ffmpeg::{FfmpegConfig, FfmpegConverter};
 use cibucan_kit::segment::{Cutter, FRAME_MS};
 use cibucan_media::guatiao::library::Object;
-use cibucan_media::limits::{Limits, MAX_HEIGHT, MAX_RATE_KBPS};
+use cibucan_media::limits::{Limits, MAX_FRAME_RATE, MAX_HEIGHT, MAX_RATE_KBPS};
 use cibucan_media::testing::drive;
 use cibucan_media::testing::suite::{Case, converter};
 use cibucan_media::{ByteConverter, Session, Spec, StreamSpec, downmix, readiness};
@@ -254,6 +254,19 @@ fn picture_times(stream: &[u8]) -> Vec<u64> {
     probed("packet=pts", "v:0", stream)
         .iter()
         .map(|time| time.parse().expect("a time"))
+        .collect()
+}
+
+/// Those of its pictures a decoder can begin at.
+fn key_times(stream: &[u8]) -> Vec<u64> {
+    probed("packet=pts,flags", "v:0", stream)
+        .iter()
+        .filter_map(|row| {
+            let (time, flags) = row.split_once(',')?;
+            flags
+                .starts_with('K')
+                .then(|| time.parse().expect("a time"))
+        })
         .collect()
 }
 
@@ -725,6 +738,58 @@ fn a_broadcast_begins_no_later_for_its_head_being_looked_at() {
             told <= counted + Duration::from_millis(400),
             "{from}: {told:?} against {counted:?}"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn a_source_key_frame_of_a_picture_left_out_goes_to_the_next_each_way() {
+    let _alone = alone();
+    let input = made(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=320x240:r=30:d=6",
+        "-c:v",
+        "mpeg2video",
+        "-g",
+        "17",
+        "-sc_threshold",
+        "1000000000",
+        "-bf",
+        "0",
+        "-f",
+        "mpegts",
+    ]);
+    let sent = key_times(&input);
+    assert_eq!(sent.len(), 11);
+    for mode in modes() {
+        let output = convert(
+            &engine(mode),
+            spec(
+                "video/mp2t; codecs=mp4v.61",
+                "video/mp2t; codecs=mp4v.61",
+                Limits::new().with(MAX_FRAME_RATE, 15_000),
+                StreamSpec {
+                    keep_clock: Some(true),
+                    ..StreamSpec::default()
+                },
+            ),
+            &input,
+        );
+        let pictures = picture_times(&output).len();
+        assert!((88..=92).contains(&pictures), "{mode}: {pictures} pictures");
+        let got = key_times(&output);
+        assert_eq!(got.len(), sent.len(), "{mode}: {got:?} of {sent:?}");
+        // At the picture given for its time: half a source's picture before at the earliest, one of the
+        // output's after at the latest. FFmpeg carries a key frame itself in the command, as much as two after.
+        let late = if mode == "command" { 12_000 } else { 6_000 };
+        for (got, sent) in got.iter().zip(&sent) {
+            assert!(
+                got + 1_500 >= *sent && *got <= sent + late,
+                "{mode}: {got} for {sent}"
+            );
+        }
     }
 }
 

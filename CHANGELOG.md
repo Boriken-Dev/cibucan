@@ -172,6 +172,8 @@ All notable changes to this project are documented here. The format is based on
   for a transport stream already on the told time, which it sees at the head of the input as it is written, and keeps
   that stream's times, so a jump of its clock is not closed. Any other input it counts from the earliest track, as
   before, so a sound before the picture makes the picture that much late.
+- `cibucan-ffmpeg`: a key frame of the input whose picture a frame rate limit dropped was lost on the libraries: the
+  next picture given takes its place. By the command FFmpeg carries it itself, up to two pictures late.
 - `cibucan-ffmpeg`: a conversion that encodes sound, or a picture converted for its encoder, lost the memory of each
   frame: about 14 MB for a minute of sound.
 - `cibucan-ffmpeg`: a change of the picture, in its size for one, could reach the encoder one picture late when it came
