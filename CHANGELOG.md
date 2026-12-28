@@ -30,7 +30,9 @@ All notable changes to this project are documented here. The format is based on
   `hearing_impaired` and `default`.
 - `cibucan-ffmpeg`: the edge `cues` reads SubRip, ASS, SSA, `mov_text`, WebVTT, Blu-ray, DVD and DVB subtitles
   with FFmpeg's decoders, and the split option `text_track` gives one subtitle track alone. `steps::sample::cue_track`
-  and `make_with` make such tracks for tests.
+  and `make_with` make such tracks for tests. In mode `worker` a chain `split`, `cues` runs in the worker program,
+  its description and screens handed back in frames, so a decoder that crashes on a damaged file fails that run
+  alone, with the status `internal`.
 - `cibucan`: flows of units with open forms. A `repr(C)` unit of up to four parts, given back exactly once; pools,
   lent memory and surfaces with a readiness poll or a fence; batches as `&mut [u8]` behind `Batch`. The step kind
   `cibucan_converter` (edges with limits, needs, cost, seek, streams and joins; `open` to a `Run` that is offered,

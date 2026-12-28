@@ -49,7 +49,8 @@ this one, behind the same kind.
 - **Subtitles read** (the steps): `split` gives one subtitle track alone (the option `text_track`), and `cues`
   turns it into screens, the whole of what shows from each time on: plain text with italics, or PNG pictures placed
   on a canvas. SubRip, ASS and SSA, `mov_text`, WebVTT, Blu-ray (PGS), DVD and DVB, as far as the build decodes
-  them.
+  them. In mode `worker` a track is read out of its container in the worker, so a decoder that crashes on a damaged
+  file fails that run alone; the run is otherwise the one the host's process gives. `command` has no way to do it.
 - **Pace**: a conversion runs as fast as it can and no faster than whoever reads it: an output nobody reads stops
   it.
 - **Safe command lines**: arguments are a list, never a shell, and nothing of an item's name, path or text reaches

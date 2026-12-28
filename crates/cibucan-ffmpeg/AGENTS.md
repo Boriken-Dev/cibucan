@@ -226,11 +226,27 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - A run wakes its runner when a part could move (a unit back to a pool, bytes from the worker): it never sleeps.
 - `split` must open before anything is described, so it is its own stage; a host opens a whole chain (from
   `split` to `join*`) as one `Open` when it wants the descriptions of the tracks through to the end.
-- Worker: a whole chain in mode `worker` runs as `steps::WorkerFlow` in one worker process; only container bytes
-  cross. Its words: `steps <edges> -- <property:compare:value>... -- <name=value>...` (`words_of`, `work_steps`).
-  In mode `library` a whole chain with a device's decoder or encoder (`on_a_device`) runs there as well; a chain cut
-  in parts, or with no worker, runs in the host's process, where a device that stops answering stops the run's
-  thread with it, and what it holds.
+- Worker: a whole chain (`split` to `join*`, `steps::whole`) and a track read to cues (`split` to `cues`,
+  `steps::cued`) in mode `worker` run as `steps::WorkerFlow` in one worker process. The container's bytes go to it;
+  a whole chain's container bytes come back, a track's description and screens in frames. Its words:
+  `steps <edges> -- <property:compare:value>... -- <name=value>...` (`words_of`, `work_steps`). In mode `library` a
+  whole chain with a device's decoder or encoder (`on_a_device`) runs there as well; `split`, `cues` runs in the
+  host's process, as does `cues` over packets, a chain cut in parts, or any with no worker: there a decoder that
+  crashes ends the host, and a device that stops answering stops the run's thread with it, and what it holds. Mode
+  `command` has no way to cues: `open` answers unsupported.
+- A track read in the worker is the run it is in this process: the same description, units (place, length, order,
+  flags, part 0 byte for byte), end, and refusals with their status and words. `text_track` is checked at `open`,
+  in both. A worker that fails (it crashed, was ended, or answered with what is no frame) fails the run with the
+  status `internal`, as a conversion's does; a refusal keeps the status a run in this process gives it
+  (`bad value`, `unsupported`, `not found`), so only the former is worth another worker. A screen made before a
+  failure is given before it.
+- The frames, on the worker's standard output, each flushed as it is made: a byte for the kind (1 description,
+  2 unit, 3 failure), the body's length as 4 bytes little-endian, and the body in guatiao's wire encoding: a
+  `CueDescription`; `at`, `length`, `order`, `flags` and `part`; or `status` and `why`. A description is at most
+  16 MiB, a unit 80 MiB (a screen's pictures hold 8192 by 8192 pixels in all, a byte each before PNG), a failure
+  64 KiB: a longer one is refused before anything of it is held. The host holds 64 MiB of screens not yet taken,
+  and one frame more.
+- A chain of containers whose worker fails answers `bad value`, whatever the failure.
 - A worker that stopped answering is ended, and the run fails in words: while its output is read, it neither took
   the input offered to it nor gave output for `QUIET` (30 s; `WorkerFlow::quiet_for`), or gave nothing for that time
   after its input ended. The time begins anew whenever it takes input or gives output, as the kit's `Fallback`

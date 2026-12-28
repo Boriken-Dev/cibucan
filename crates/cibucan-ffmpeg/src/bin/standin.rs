@@ -11,8 +11,9 @@
 //! In place of the engine's worker: given `prove` words it answers `yes`, except for a candidate named in the list
 //! `refuses`, for which it answers `no`, or in the list `silent`, for which it never answers, or in the list
 //! `breaks`, at which it sets `broken=yes` and ends without answering; given `steps` words it reads its input and never writes, as a worker whose device stopped answering, or with `steps=finishes` copies
-//! it, says it finished as the worker does, and never exits, as a worker whose driver hangs while the process ends;
-//! given a conversion's words that name a device it does as `device` says: `silent`, it reads its input and never
+//! it, says it finished as the worker does, and never exits, as a worker whose driver hangs while the process ends,
+//! or with `steps=cut`, `large` or `rubbish` writes a frame cut short, too large or unreadable; given a conversion's
+//! words that name a device it does as `device` says: `silent`, it reads its input and never
 //! writes, or `fails`, it says so and ends. Any other conversion it copies. Each run's arguments are added to
 //! `standin.log` beside it, one run a line, split by tabs.
 
@@ -130,7 +131,23 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("steps") => {
-            if config.get("steps").map(String::as_str) == Some("finishes") {
+            // Frames that are none, as a worker that answers a subtitle track's run gone wrong.
+            let broken: Option<(&[u8], bool)> = match config.get("steps").map(String::as_str) {
+                // A unit of 100 bytes, three of them written, and an end that says all went well.
+                Some("cut") => Some((&[2, 100, 0, 0, 0, 1, 2, 3], true)),
+                // A unit of 1 GiB.
+                Some("large") => Some((&[2, 0, 0, 0, 0x40], false)),
+                // A unit of four bytes that are no value.
+                Some("rubbish") => Some((&[2, 4, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef], false)),
+                _ => None,
+            };
+            if let Some((frame, ends)) = broken {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(frame).and_then(|()| out.flush());
+                if ends {
+                    return ExitCode::SUCCESS;
+                }
+            } else if config.get("steps").map(String::as_str) == Some("finishes") {
                 // All of it copied and said finished, as the worker says it, and then no end.
                 let mut out = std::io::stdout().lock();
                 let copied = std::io::copy(&mut std::io::stdin().lock(), &mut out).unwrap_or(0);

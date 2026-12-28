@@ -3,8 +3,11 @@
 
 #![cfg(feature = "library")]
 
+#[path = "support/cued_worker.rs"]
+mod cued_worker;
 #[path = "support/pgs.rs"]
 mod pgs;
+mod support;
 
 use core::time::Duration;
 use std::io::Read as _;

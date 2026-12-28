@@ -1600,6 +1600,14 @@ impl Step for FfmpegStep {
         if of_bytes(&open) {
             return self.bytes.open(open, signal);
         }
+        if self.converter().inner.way == Way::Command
+            && open.edges.iter().any(|edge| edge == "cues")
+        {
+            return Err(error::unsupported(
+                "the `ffmpeg` program gives no cues: `cues` runs on FFmpeg's libraries, in mode `worker` or \
+                 `library`",
+            ));
+        }
         #[cfg(feature = "library")]
         if self.offers_steps() {
             let wake: steps::Wake = Arc::new(move || signal.wake());
@@ -1632,6 +1640,13 @@ impl Step for FfmpegStep {
                     let id = cibucan::guatiao::Value::from(device.id().as_str());
                     open.options.set(steps::DEVICE_OPTION, id);
                 }
+                let flow = steps::WorkerFlow::start(program, &open, wake)?;
+                return Ok(cibucan::into_run(flow));
+            }
+            // A track read to cues runs in the worker in mode `worker` alone: it has no device in it.
+            if let Way::Worker(program) = &inner.way
+                && steps::cued(&open)
+            {
                 let flow = steps::WorkerFlow::start(program, &open, wake)?;
                 return Ok(cibucan::into_run(flow));
             }

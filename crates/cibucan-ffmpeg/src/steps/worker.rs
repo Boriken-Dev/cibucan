@@ -1,11 +1,12 @@
-//! A whole chain of FFmpeg's steps in the worker program: the host's run writes the container's bytes to the
-//! worker's standard input and reads the made container's bytes from its standard output, and nothing else crosses.
-//! The worker runs the chain as one [`Pipeline`] on the core's runner. Both sides wait on their own primitives,
-//! woken when bytes or room come. One thread of the host's watches the worker: one that stopped answering (a device's
-//! encoder that blocks) is ended, and the run fails in words. A worker has stopped answering when, while its output
-//! is being read, it neither takes the input offered to it nor gives output for [`QUIET`], or gives nothing for that
-//! time after its input ended; the time begins anew whenever it takes input or gives output, so a source that pauses
-//! is not a worker that stopped. The kit's `Fallback` counts a conversion's quiet time the same way.
+//! A chain of FFmpeg's steps in the worker program: the host's run writes the container's bytes to the worker's
+//! standard input and reads what was made from its standard output, the made container's bytes for a whole chain and
+//! frames (`frames`) for `split` to `cues`. The worker runs the chain as one [`Pipeline`] on the core's runner. Both
+//! sides wait on their own primitives, woken when bytes or room come. One thread of the host's watches the worker:
+//! one that stopped answering (a device's encoder that blocks) is ended, and the run fails in words. A worker has
+//! stopped answering when, while its output is being read, it neither takes the input offered to it nor gives output
+//! for [`QUIET`], or gives nothing for that time after its input ended; the time begins anew whenever it takes input
+//! or gives output, so a source that pauses is not a worker that stopped. The kit's `Fallback` counts a conversion's
+//! quiet time the same way.
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -13,19 +14,20 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use cibucan::guatiao::library::ProviderError;
-use cibucan::guatiao::{FromValue, Map, Value};
+use cibucan::guatiao::{FromValue, Map, Status, Value};
 use cibucan::kinds::{moved, readiness};
-use cibucan::model::{Described, Limit, Open, Progress};
+use cibucan::model::{Ask, Described, Limit, Open, Progress};
 use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
 use cibucan::unit::{Batch, Pool, Slots, Unit};
 use cibucan::{Flow, Source, into_run};
 
+use super::frames::{self, Frame};
 use super::{DEVICE_OPTION, Library, Pipeline};
 use crate::hardware::Hardware;
 
@@ -40,6 +42,8 @@ pub const FINISHED: &str = "the chain finished, bytes written:";
 const UNIT_BYTES: usize = 256 * 1024;
 /// Units waiting each way.
 const ROOM: usize = 16;
+/// The bytes of screens waiting for the host past which no more are read: a screen of pictures may be tens of MiB.
+const HELD: usize = 64 * 1024 * 1024;
 
 /// How long a worker may neither take the input offered to it nor give output, or give nothing after its input
 /// ended, while its output is read, before it is ended.
@@ -108,18 +112,20 @@ fn open_of(words: &[String]) -> Result<Open, String> {
             .ok_or_else(|| format!("an option is `name=value`, not `{option}`"))?;
         options.set(name, value_of(value));
     }
-    if edges.first().map(String::as_str) != Some("split")
-        || !edges.last().is_some_and(|last| last.starts_with("join"))
-    {
-        return Err("the worker runs a whole chain, from a container to a container".to_string());
-    }
-    Ok(Open {
+    let open = Open {
         edges,
         inputs: alloc::vec![Described::new(cibucan::BYTES)],
         holds: alloc::vec![holds],
         options,
         ..Open::default()
-    })
+    };
+    if !super::whole(&open) && !super::cued(&open) {
+        return Err(
+            "the worker runs a whole chain, from a container to a container, or `split` to `cues`"
+                .to_string(),
+        );
+    }
+    Ok(open)
 }
 
 /// Standard input, as units.
@@ -169,32 +175,199 @@ impl Drain for Stdout {
     }
 }
 
+/// Why a run that answers frames failed, once it has.
+type Failure = Arc<Mutex<Option<ProviderError>>>;
+
+fn failure_of(failure: &Failure) -> std::sync::MutexGuard<'_, Option<ProviderError>> {
+    failure.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A pipeline whose failure is kept and answered to the runner as the end of its output: the runner drops what waits
+/// for the drain when a stage fails, and what was made before the failure is the host's.
+struct Ending {
+    run: Pipeline,
+    failure: Failure,
+    over: bool,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Ending {
+    fn fail(&mut self, error: ProviderError) {
+        self.over = true;
+        failure_of(&self.failure).get_or_insert(error);
+        (self.wake)();
+    }
+}
+
+impl Flow for Ending {
+    fn poll(&mut self) -> u32 {
+        if self.over {
+            readiness::OUTPUT | readiness::ENDED
+        } else {
+            self.run.poll()
+        }
+    }
+
+    fn offer(&mut self, input: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
+        if !self.over {
+            match self.run.offer(input, units) {
+                Ok(answer) => return Ok(answer),
+                Err(error) => self.fail(error),
+            }
+        }
+        // Nothing reads what still comes.
+        let mut count = 0;
+        for at in 0..units.capacity() {
+            count += u64::from(units.take(at).is_some());
+        }
+        Ok(count)
+    }
+
+    fn pull(&mut self, output: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
+        if !self.over {
+            match self.run.pull(output, units) {
+                Ok(answer) => return Ok(answer),
+                Err(error) => self.fail(error),
+            }
+        }
+        // What it put there before it failed is handed on.
+        let filled = (0..units.capacity())
+            .filter(|at| units.is_filled(*at))
+            .count();
+        Ok(filled as u64 | moved::ENDED)
+    }
+
+    fn end(&mut self, input: u32) -> Result<(), ProviderError> {
+        if !self.over
+            && let Err(error) = self.run.end(input)
+        {
+            self.fail(error);
+        }
+        Ok(())
+    }
+
+    fn outputs(&mut self) -> u32 {
+        self.run.outputs().max(1)
+    }
+
+    fn describe(&mut self, output: u32) -> Result<Map, ProviderError> {
+        self.run.describe(output)
+    }
+
+    fn asking(&mut self) -> Vec<Ask> {
+        self.run.asking()
+    }
+
+    fn progress(&mut self) -> Progress {
+        self.run.progress()
+    }
+
+    fn cancel(&mut self) {
+        self.run.cancel();
+    }
+}
+
+/// Standard output, as frames: each description and screen as it comes, and last why the run failed, if it did.
+struct Frames {
+    output: std::io::Stdout,
+    written: Arc<core::sync::atomic::AtomicU64>,
+    failure: Failure,
+}
+
+impl Frames {
+    fn put(&self, kind: u8, body: Result<Vec<u8>, ProviderError>) -> Result<(), Gone> {
+        let error = match body {
+            Ok(body) => match frames::write(&mut self.output.lock(), kind, &body) {
+                Ok(bytes) => {
+                    self.written
+                        .fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(why) if why.kind() == std::io::ErrorKind::InvalidData => {
+                    cibucan::error::internal("a frame too large to hand over")
+                }
+                Err(_) => return Err(Gone),
+            },
+            Err(error) => error,
+        };
+        self.fail(&error);
+        *failure_of(&self.failure) = Some(error);
+        Err(Gone)
+    }
+
+    /// Says why, in the frame the host reads it from.
+    fn fail(&self, error: &ProviderError) {
+        let body = frames::failure_body(error);
+        let _ = frames::write(&mut self.output.lock(), frames::FAILURE, &body);
+    }
+}
+
+impl Drain for Frames {
+    fn take(&mut self, _output: u32, unit: Unit) -> Result<(), Gone> {
+        self.put(frames::UNIT, frames::unit_body(&unit))
+    }
+
+    fn described(&mut self, _output: u32, description: &Map) {
+        // A host that is gone is found by the next write.
+        let _ = self.put(frames::DESCRIPTION, frames::description_body(description));
+    }
+
+    fn end(&mut self, _output: u32) {
+        let failure = failure_of(&self.failure);
+        if let Some(error) = failure.as_ref() {
+            self.fail(error);
+        }
+    }
+}
+
 /// What the worker program does with words that begin with [`WORDS`]: the chain, from standard input to standard
-/// output. Why it could not is said on standard error, last; when it finished, [`FINISHED`] and the bytes written.
+/// output. Why it could not is said on standard error, last, and for `split` to `cues` in a failure's frame as well;
+/// when it finished, [`FINISHED`] and the bytes written.
 pub fn work_steps(words: &[String]) -> std::process::ExitCode {
     let written = Arc::new(core::sync::atomic::AtomicU64::new(0));
-    let went = (|| -> Result<(), String> {
-        let open = open_of(words.get(1..).unwrap_or_default())?;
+    let failure = Failure::default();
+    let mut framed = false;
+    let went = (|| -> Result<(), ProviderError> {
+        let open = open_of(words.get(1..).unwrap_or_default())
+            .map_err(|why| cibucan::error::bad_value(&why))?;
+        framed = super::cued(&open);
         let named = open
             .options
             .get(DEVICE_OPTION)
             .and_then(|value| String::from_value(value).ok())
             .and_then(|id| Hardware::of(&id));
-        let library = Library::for_edges_on(&open.edges, named)?;
+        let library = Library::for_edges_on(&open.edges, named)
+            .map_err(|why| cibucan::error::not_found(&why))?;
         let waker = Waker::new();
-        let wake = {
+        let wake: Arc<dyn Fn() + Send + Sync> = {
             let waker = waker.clone();
             Arc::new(move || waker.wake())
         };
-        let pipeline =
-            Pipeline::open(&library, &open, wake).map_err(|why| why.message().to_string())?;
+        let pipeline = Pipeline::open(&library, &open, Arc::clone(&wake))?;
+        let (run, drain): (_, Box<dyn Drain>) = if framed {
+            let ending = Ending {
+                run: pipeline,
+                failure: Arc::clone(&failure),
+                over: false,
+                wake,
+            };
+            let drain = Frames {
+                output: std::io::stdout(),
+                written: Arc::clone(&written),
+                failure: Arc::clone(&failure),
+            };
+            (into_run(ending), Box::new(drain))
+        } else {
+            let drain = Stdout(std::io::stdout(), Arc::clone(&written));
+            (into_run(pipeline), Box::new(drain))
+        };
         let mut chain = Chain::new(Options::default());
         let fed = chain.feed(Box::new(Stdin {
             pool: None,
             input: std::io::stdin(),
         }));
         let stage = chain.stage(
-            into_run(pipeline),
+            run,
             alloc::vec![Source {
                 stage: None,
                 at: fed,
@@ -206,19 +379,26 @@ pub fn work_steps(words: &[String]) -> std::process::ExitCode {
                 stage: Some(stage),
                 at: 0,
             },
-            Box::new(Stdout(std::io::stdout(), Arc::clone(&written))),
+            drain,
             0,
         );
-        match chain
-            .start()
-            .map_err(|why| why.message().to_string())?
-            .wait()
-        {
+        match chain.start()?.wait() {
             Ended::Finished => Ok(()),
-            Ended::Failed { error, .. } => Err(error.message().to_string()),
-            other => Err(format!("{other:?}")),
+            Ended::Failed { error, .. } => Err(error),
+            other => Err(cibucan::error::internal(&format!("{other:?}"))),
         }
     })();
+    // A failure the drain was told of has its frame already.
+    let said = failure_of(&failure).take();
+    let went = match said {
+        Some(error) => Err(error),
+        None => went.inspect_err(|error| {
+            if framed {
+                let body = frames::failure_body(error);
+                let _ = frames::write(&mut std::io::stdout().lock(), frames::FAILURE, &body);
+            }
+        }),
+    };
     match went {
         Ok(()) => {
             let _ = std::io::stdout().lock().flush();
@@ -227,13 +407,22 @@ pub fn work_steps(words: &[String]) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Err(why) => {
-            eprintln!("{why}");
+            eprintln!("{}", why.message());
             std::process::ExitCode::FAILURE
         }
     }
 }
 
+/// What waits for the host, in the order the worker gave it.
+enum Item {
+    Unit(Unit),
+    /// The description of the units after it.
+    Said(Map),
+}
+
 struct State {
+    /// The worker answers in frames, for `split` to `cues`, else in the made container's bytes.
+    framed: bool,
     input: VecDeque<Unit>,
     input_ended: bool,
     /// The writer holds a unit it is writing to the worker.
@@ -242,7 +431,9 @@ struct State {
     /// ended, while its output was read.
     quiet_since: Option<Instant>,
     quiet: Duration,
-    output: VecDeque<Unit>,
+    output: VecDeque<Item>,
+    /// The bytes of the screens in `output`.
+    held: usize,
     output_ended: bool,
     /// Bytes read from the worker, and the bytes it said it wrote when its chain finished.
     read: u64,
@@ -252,9 +443,30 @@ struct State {
     /// The process is over, and whether it ended well: finished, or its output whole.
     reaped: Option<bool>,
     failed: Option<String>,
+    /// The status of a refusal the worker said.
+    refused: Option<Status>,
     cancelled: bool,
     taken: u64,
     given: u64,
+}
+
+impl State {
+    /// Whether more of the worker's output is read.
+    fn room(&self) -> bool {
+        self.output.len() < ROOM && (self.held < HELD || self.output.is_empty())
+    }
+
+    /// Whether all it said it wrote was read. A container's bytes past that are not waited for; frames past it are
+    /// no answer that was said whole.
+    fn whole_read(&self) -> bool {
+        self.whole.is_some_and(|whole| {
+            if self.framed {
+                self.read == whole
+            } else {
+                self.read >= whole
+            }
+        })
+    }
 }
 
 struct Shared {
@@ -270,11 +482,12 @@ impl Shared {
     }
 }
 
-/// A whole chain run by the worker program, as a run of the host's.
+/// A chain run by the worker program, as a run of the host's.
 pub struct WorkerFlow {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
-    description: Map,
+    /// A container's, known from the start; a `cues` track's once the worker said it.
+    description: Option<Map>,
 }
 
 impl core::fmt::Debug for WorkerFlow {
@@ -284,16 +497,20 @@ impl core::fmt::Debug for WorkerFlow {
 }
 
 impl WorkerFlow {
-    /// Starts `program` for `open`, a whole chain from a container to a container.
+    /// Starts `program` for `open`, a whole chain from a container to a container, or `split` to `cues`.
     ///
     /// # Errors
     ///
-    /// The program could not be started.
+    /// The program could not be started, or `text_track` is what a run in this process refuses.
     pub fn start(
         program: &std::path::Path,
         open: &Open,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<WorkerFlow, ProviderError> {
+        let framed = super::cued(open);
+        if framed {
+            super::pipeline::text_track(open)?;
+        }
         let mut child = Command::new(program)
             .args(words_of(open))
             .env("SVT_LOG", "1")
@@ -308,7 +525,7 @@ impl WorkerFlow {
             .stdin
             .take()
             .ok_or_else(|| cibucan::error::internal("no stdin"))?;
-        let mut stdout = child
+        let stdout = child
             .stdout
             .take()
             .ok_or_else(|| cibucan::error::internal("no stdout"))?;
@@ -318,18 +535,21 @@ impl WorkerFlow {
             .ok_or_else(|| cibucan::error::internal("no stderr"))?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
+                framed,
                 input: VecDeque::with_capacity(ROOM),
                 input_ended: false,
                 writing: false,
                 quiet_since: None,
                 quiet: QUIET,
                 output: VecDeque::with_capacity(ROOM),
+                held: 0,
                 output_ended: false,
                 read: 0,
                 whole: None,
                 exiting: false,
                 reaped: None,
                 failed: None,
+                refused: None,
                 cancelled: false,
                 taken: 0,
                 given: 0,
@@ -387,64 +607,10 @@ impl WorkerFlow {
         let reader = std::thread::Builder::new()
             .name("cibucan FFmpeg worker output".to_string())
             .spawn(move || {
-                let returned = Arc::clone(&reading);
-                let pool = Pool::with_return(
-                    ROOM + 2,
-                    UNIT_BYTES,
-                    // Under the lock, so the reader cannot miss it between looking and waiting; nothing here
-                    // lets a unit go while holding it.
-                    Arc::new(move || {
-                        let _held = returned.state();
-                        returned.changed.notify_all();
-                    }),
-                );
-                loop {
-                    let mut unit = {
-                        let mut state = reading.state();
-                        loop {
-                            if state.cancelled {
-                                return;
-                            }
-                            if state.output.len() < ROOM
-                                && let Some(unit) = pool.take()
-                            {
-                                break unit;
-                            }
-                            state = reading
-                                .changed
-                                .wait(state)
-                                .unwrap_or_else(PoisonError::into_inner);
-                        }
-                    };
-                    let doing = super::watch::doing(|| "worker: reading its output".to_string());
-                    let read = unit.bytes_mut(0).map_or(Ok(0), |bytes| stdout.read(bytes));
-                    drop(doing);
-                    let mut state = reading.state();
-                    match read {
-                        Ok(0) | Err(_) => {
-                            state.output_ended = true;
-                            drop(state);
-                            (reading.wake)();
-                            return;
-                        }
-                        Ok(count) => {
-                            unit.set_len(0, count as u64);
-                            state.output.push_back(unit);
-                            state.quiet_since = None;
-                            state.read += count as u64;
-                            if state.whole.is_some_and(|whole| state.read >= whole) {
-                                // All it said it wrote: what follows, if anything, is not waited for.
-                                state.output_ended = true;
-                                drop(state);
-                                reading.changed.notify_all();
-                                (reading.wake)();
-                                return;
-                            }
-                        }
-                    }
-                    drop(state);
-                    reading.changed.notify_all();
-                    (reading.wake)();
+                if framed {
+                    read_frames(&reading, stdout);
+                } else {
+                    read_bytes(&reading, stdout);
                 }
             })
             .map_err(|_| cibucan::error::internal("a thread could not be started"))?;
@@ -458,7 +624,7 @@ impl WorkerFlow {
                     if let Some(bytes) = line.strip_prefix(FINISHED) {
                         let mut state = telling.state();
                         state.whole = bytes.trim().parse().ok();
-                        if state.whole.is_some_and(|whole| state.read >= whole) {
+                        if state.whole_read() {
                             state.output_ended = true;
                         }
                         drop(state);
@@ -473,7 +639,14 @@ impl WorkerFlow {
                 if state.whole.is_none()
                     && let Some(last) = last
                 {
-                    state.failed.get_or_insert(last);
+                    let framed = state.framed;
+                    state.failed.get_or_insert_with(|| {
+                        if framed {
+                            format!("the worker failed: {last}")
+                        } else {
+                            last
+                        }
+                    });
                 }
                 drop(state);
                 telling.changed.notify_all();
@@ -485,19 +658,172 @@ impl WorkerFlow {
             .name("cibucan FFmpeg worker watch".to_string())
             .spawn(move || watch(&watching))
             .map_err(|_| cibucan::error::internal("a thread could not be started"))?;
-        let mut description = Map::new();
-        let essence = open
-            .edges
-            .last()
-            .and_then(|last| last.split_once('.'))
-            .map(|(_, essence)| essence.to_string())
-            .unwrap_or_default();
-        description.set(cibucan::model::bytes::TYPE, essence.as_str());
+        let description = (!framed).then(|| {
+            let essence = open
+                .edges
+                .last()
+                .and_then(|last| last.split_once('.'))
+                .map(|(_, essence)| essence.to_string())
+                .unwrap_or_default();
+            let mut description = Map::new();
+            description.set(cibucan::model::bytes::TYPE, essence.as_str());
+            description
+        });
         Ok(WorkerFlow {
             shared,
             threads: alloc::vec![writer, reader, teller, watcher],
             description,
         })
+    }
+}
+
+/// The reader of a whole chain's worker: its output is the made container's bytes.
+fn read_bytes(reading: &Arc<Shared>, mut stdout: ChildStdout) {
+    let returned = Arc::clone(reading);
+    let pool = Pool::with_return(
+        ROOM + 2,
+        UNIT_BYTES,
+        // Under the lock, so the reader cannot miss it between looking and waiting; nothing here lets a unit go
+        // while holding it.
+        Arc::new(move || {
+            let _held = returned.state();
+            returned.changed.notify_all();
+        }),
+    );
+    loop {
+        let mut unit = {
+            let mut state = reading.state();
+            loop {
+                if state.cancelled {
+                    return;
+                }
+                if state.room()
+                    && let Some(unit) = pool.take()
+                {
+                    break unit;
+                }
+                state = reading
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let doing = super::watch::doing(|| "worker: reading its output".to_string());
+        let read = unit.bytes_mut(0).map_or(Ok(0), |bytes| stdout.read(bytes));
+        drop(doing);
+        let mut state = reading.state();
+        match read {
+            Ok(0) | Err(_) => {
+                state.output_ended = true;
+                drop(state);
+                reading.changed.notify_all();
+                (reading.wake)();
+                return;
+            }
+            Ok(count) => {
+                unit.set_len(0, count as u64);
+                state.output.push_back(Item::Unit(unit));
+                state.quiet_since = None;
+                state.read += count as u64;
+                if state.whole_read() {
+                    // All it said it wrote: what follows, if anything, is not waited for.
+                    state.output_ended = true;
+                    drop(state);
+                    reading.changed.notify_all();
+                    (reading.wake)();
+                    return;
+                }
+            }
+        }
+        drop(state);
+        reading.changed.notify_all();
+        (reading.wake)();
+    }
+}
+
+/// The worker's standard output, each read of which begins its quiet time anew: a large frame takes many.
+struct Heard<'a> {
+    stdout: ChildStdout,
+    shared: &'a Shared,
+}
+
+impl Read for Heard<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.stdout.read(bytes)?;
+        if count > 0 {
+            self.shared.state().quiet_since = None;
+        }
+        Ok(count)
+    }
+}
+
+/// The reader of a worker that answers in frames. What is no frame ends the worker, and the run in words.
+fn read_frames(reading: &Shared, stdout: ChildStdout) {
+    let mut from = Heard {
+        stdout,
+        shared: reading,
+    };
+    loop {
+        let mut state = reading.state();
+        while !state.cancelled && !state.room() {
+            state = reading
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.cancelled {
+            return;
+        }
+        drop(state);
+        let doing = super::watch::doing(|| "worker: reading its output".to_string());
+        let next = frames::read(&mut from);
+        drop(doing);
+        let mut state = reading.state();
+        if state.cancelled {
+            return;
+        }
+        // Whether the worker has nothing more to be heard, and is ended for it.
+        let mut end = false;
+        match next {
+            Ok(Some((frame, bytes))) => {
+                state.read += bytes;
+                match frame {
+                    Frame::Said(description) => state.output.push_back(Item::Said(description)),
+                    Frame::Unit(unit) => {
+                        state.held += unit.bytes(0).map_or(0, <[u8]>::len);
+                        state.output.push_back(Item::Unit(unit));
+                    }
+                    Frame::Failure(error) => {
+                        state.refused = Some(error.status);
+                        state.failed = Some(error.message().to_string());
+                        end = true;
+                    }
+                }
+                if end || state.whole_read() {
+                    state.output_ended = true;
+                }
+            }
+            Ok(None) => state.output_ended = true,
+            Err(why) => {
+                state.failed = Some(why);
+                state.output_ended = true;
+                end = true;
+            }
+        }
+        let over = state.output_ended;
+        drop(state);
+        if end {
+            let _ = reading
+                .child
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .kill();
+        }
+        reading.changed.notify_all();
+        (reading.wake)();
+        if over {
+            return;
+        }
     }
 }
 
@@ -516,8 +842,8 @@ fn watch(shared: &Shared) {
             return;
         }
         // Given input, or all of it: what it has is enough to answer with something.
-        let pressed = (!state.input.is_empty() || state.writing || state.input_ended)
-            && state.output.len() < ROOM;
+        let pressed =
+            (!state.input.is_empty() || state.writing || state.input_ended) && state.room();
         if !pressed {
             state.quiet_since = None;
             state = shared
@@ -576,17 +902,32 @@ fn reap(shared: &Shared) {
     }
     let exiting = state.exiting;
     drop(state);
-    let ended_well = {
+    let ended = {
         let mut child = shared.child.lock().unwrap_or_else(PoisonError::into_inner);
         // Its standard error closed as it ends; one still running past its time is ended.
         if !exiting {
             let _ = child.kill();
         }
-        child.wait().is_ok_and(|status| status.success())
+        child.wait().ok()
     };
+    let ended_well = ended.is_some_and(|status| status.success());
     let mut state = shared.state();
-    let whole = state.whole.is_some_and(|whole| state.read >= whole);
-    state.reaped = Some(whole || (ended_well && state.failed.is_none()));
+    let whole = state.whole_read();
+    let well = if state.framed {
+        // Frames that were not said whole are no answer, however the process ended.
+        if !whole && state.failed.is_none() {
+            state.failed = Some(match ended {
+                Some(status) => {
+                    format!("the worker ended ({status}) before its answer was whole")
+                }
+                None => "the worker's answer was not whole".to_string(),
+            });
+        }
+        whole && state.refused.is_none()
+    } else {
+        whole || (ended_well && state.failed.is_none())
+    };
+    state.reaped = Some(well);
     drop(state);
     shared.changed.notify_all();
     (shared.wake)();
@@ -618,6 +959,9 @@ impl Flow for WorkerFlow {
         let over = state.output_ended && state.reaped.is_some();
         if !state.output.is_empty() || over {
             bits |= readiness::OUTPUT;
+        }
+        if matches!(state.output.front(), Some(Item::Said(_))) {
+            bits |= readiness::CHANGED;
         }
         if state.input.len() < ROOM && !state.input_ended {
             bits |= readiness::ROOM;
@@ -655,32 +999,56 @@ impl Flow for WorkerFlow {
     fn pull(&mut self, _output: u32, units: &mut Batch<'_>) -> Result<u64, ProviderError> {
         let mut state = self.shared.state();
         let mut count = 0;
+        // A description is told with the first units it holds for, and no unit of the one after it goes with them.
+        let mut changed = 0;
+        if matches!(state.output.front(), Some(Item::Said(_)))
+            && let Some(Item::Said(description)) = state.output.pop_front()
+        {
+            self.description = Some(description);
+            changed = moved::CHANGED;
+        }
         for at in 0..units.capacity() {
             if units.is_filled(at) {
                 continue;
             }
-            let Some(unit) = state.output.pop_front() else {
-                break;
-            };
-            if let Err(unit) = units.put_at(at, unit) {
-                state.output.push_front(unit);
+            if !matches!(state.output.front(), Some(Item::Unit(_))) {
                 break;
             }
+            let Some(Item::Unit(unit)) = state.output.pop_front() else {
+                break;
+            };
+            let bytes = unit.bytes(0).map_or(0, <[u8]>::len);
+            if let Err(unit) = units.put_at(at, unit) {
+                state.output.push_front(Item::Unit(unit));
+                break;
+            }
+            state.held = state.held.saturating_sub(bytes);
             count += 1;
         }
         state.given += count;
         // Over once its output ended and the process was waited for, which takes no longer than its quiet time.
         let ended = state.output_ended && state.output.is_empty();
         let reaped = state.reaped.filter(|_| ended);
+        let framed = state.framed;
         let failed = state.failed.clone();
+        let refused = state.refused;
         drop(state);
         self.shared.changed.notify_all();
         match reaped {
-            Some(true) => Ok(count | moved::ENDED),
-            Some(false) => Err(cibucan::error::bad_value(
-                &failed.unwrap_or_else(|| "the worker failed".to_string()),
-            )),
-            None => Ok(count),
+            Some(true) => Ok(count | changed | moved::ENDED),
+            // Screens taken by this call are given; why it failed is said by the next.
+            Some(false) if framed && count > 0 => Ok(count | changed),
+            Some(false) => {
+                let why = failed.unwrap_or_else(|| "the worker failed".to_string());
+                // A refusal keeps its status. A worker that failed answers a track's run as it does a
+                // conversion's: an internal error.
+                Err(match refused {
+                    Some(status) => ProviderError::new(status, &why),
+                    None if framed => cibucan::error::internal(&why),
+                    None => cibucan::error::bad_value(&why),
+                })
+            }
+            None => Ok(count | changed),
         }
     }
 
@@ -695,7 +1063,18 @@ impl Flow for WorkerFlow {
     }
 
     fn describe(&mut self, _output: u32) -> Result<Map, ProviderError> {
-        Ok(self.description.clone())
+        if let Some(description) = &self.description {
+            return Ok(description.clone());
+        }
+        self.shared
+            .state()
+            .output
+            .iter()
+            .find_map(|item| match item {
+                Item::Said(description) => Some(description.clone()),
+                Item::Unit(_) => None,
+            })
+            .ok_or_else(|| cibucan::error::not_found("that output is not described yet"))
     }
 
     fn progress(&mut self) -> Progress {

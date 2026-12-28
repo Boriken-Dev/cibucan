@@ -12,6 +12,7 @@
 mod apart;
 mod colour;
 pub(crate) mod conversion;
+mod frames;
 mod parts;
 mod pipeline;
 pub(crate) mod prove;
@@ -434,8 +435,8 @@ pub fn on_a_device(edges: &[String]) -> bool {
     })
 }
 
-/// Whether `open` is a whole chain, from a container's bytes to a container's: what a worker runs, since only
-/// container bytes cross to it.
+/// Whether `open` is a whole chain, from a container's bytes to a container's: a worker runs it, and container bytes
+/// cross both ways.
 pub fn whole(open: &Open) -> bool {
     open.edges.first().map(String::as_str) == Some("split")
         && open
@@ -443,6 +444,14 @@ pub fn whole(open: &Open) -> bool {
             .last()
             .is_some_and(|last| last.starts_with("join"))
 }
+
+/// Whether `open` reads a subtitle track out of a container, `split` to `cues`: a worker runs it too, and its
+/// screens cross back in frames.
+pub fn cued(open: &Open) -> bool {
+    open.edges.first().map(String::as_str) == Some("split")
+        && open.edges.last().map(String::as_str) == Some("cues")
+}
+
 impl Library {
     /// A library that takes `edges` as already proven by whoever chose them, and opens only the devices they name:
     /// what the worker program uses, since proving everything again for each chain costs seconds.

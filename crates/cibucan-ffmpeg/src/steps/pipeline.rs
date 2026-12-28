@@ -114,6 +114,26 @@ fn held_number(holds: &[Limit], property: &str) -> Option<u64> {
         .and_then(|limit| u64::from_value(&limit.value).ok())
 }
 
+/// The option `text_track` of `open`, checked: what a run in this process and one in a worker refuse alike, the
+/// worker's words being unable to tell a number from its text.
+pub(super) fn text_track(open: &Open) -> Result<Option<u32>, ProviderError> {
+    match open.options.get("text_track") {
+        None => Ok(None),
+        Some(_) if !open.edges.iter().any(|edge| edge == "split") => Err(
+            cibucan::error::bad_value("`text_track` is for a run that begins with `split`"),
+        ),
+        Some(value) => u64::from_value(value)
+            .ok()
+            .and_then(|number| u32::try_from(number).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                cibucan::error::bad_value(
+                    "`text_track` is a number, from 0 among the subtitle tracks",
+                )
+            }),
+    }
+}
+
 impl Pipeline {
     /// The parts of `open`'s edges, in a line, waking `wake` when a part has something or room.
     ///
@@ -165,24 +185,7 @@ impl Pipeline {
         };
         let mut parts: Vec<Box<dyn Part>> = Vec::new();
         // The one subtitle track a split is to give, for `cues`.
-        let text_track = match open.options.get("text_track") {
-            None => None,
-            Some(_) if !open.edges.iter().any(|edge| edge == "split") => {
-                return Err(cibucan::error::bad_value(
-                    "`text_track` is for a run that begins with `split`",
-                ));
-            }
-            Some(value) => Some(
-                u64::from_value(value)
-                    .ok()
-                    .and_then(|number| u32::try_from(number).ok())
-                    .ok_or_else(|| {
-                        cibucan::error::bad_value(
-                            "`text_track` is a number, from 0 among the subtitle tracks",
-                        )
-                    })?,
-            ),
-        };
+        let text_track = text_track(open)?;
         for edge in &open.edges {
             parts.push(match text_track {
                 Some(number) if edge == "split" => {
