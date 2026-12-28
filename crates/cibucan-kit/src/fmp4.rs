@@ -264,9 +264,11 @@ fn run(body: &[u8], each: Option<u32>) -> Option<Run<'_>> {
 }
 
 /// A fragment (one or more `moof` each followed by its `mdat`) with one
-/// track left in it. `None` when the fragment is not laid out in a way
-/// known here: sample bytes placed from anywhere but the start of their
-/// `moof`, or of a size nothing says.
+/// track left in it. One that holds nothing of `track`, as where a
+/// broadcast's sound stops for a while, is a fragment with no samples.
+/// `None` when it is no fragment, or not laid out in a way known here:
+/// sample bytes placed from anywhere but the start of their `moof`, or of
+/// a size nothing says.
 pub fn fragment_of(fragment: &[u8], track: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -327,9 +329,6 @@ pub fn fragment_of(fragment: &[u8], track: u32) -> Option<Vec<u8>> {
             if mine {
                 kept.push((others, runs));
             }
-        }
-        if kept.is_empty() {
-            continue;
         }
         found = true;
         // The descriptions are as long as they were, so where the bytes
@@ -558,7 +557,20 @@ mod tests {
             }
             assert_eq!(read, bytes);
         }
-        assert_eq!(fragment_of(&both, 9), None);
         assert_eq!(fragment_of(b"not a fragment", 1), None);
+    }
+
+    #[test]
+    fn a_fragment_with_nothing_of_a_track_is_one_with_no_samples() {
+        let both = fragment(7);
+        let picture = fragment_of(&both, 1).expect("the picture's");
+        let whole = [both, picture].concat();
+        let sound = fragment_of(&whole, 2).expect("the sound's");
+        let parts: Vec<_> = boxes(&sound).collect();
+        let kinds: Vec<_> = parts.iter().map(|(kind, ..)| kind).collect();
+        assert_eq!(kinds, [b"moof", b"mdat", b"moof", b"mdat"]);
+        let within: Vec<_> = boxes(parts[2].2).map(|(kind, ..)| kind).collect();
+        assert_eq!(within, [*b"mfhd"]);
+        assert!(parts[3].2.is_empty());
     }
 }
