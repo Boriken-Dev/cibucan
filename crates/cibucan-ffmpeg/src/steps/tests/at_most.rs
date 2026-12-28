@@ -4,12 +4,13 @@ use alloc::vec::Vec;
 
 use cibucan::model::{Limit, compare};
 use cibucan::unit::Unit;
-use cibucan_media::forms::{PictureDescription, SoundDescription};
+use cibucan_media::forms::{PacketDescription, PictureDescription, SoundDescription};
 
 use super::super::colour::Colour;
-use super::super::parts::{Decode, Filter, Part, picture_graph, sound_graph};
+use super::super::parts::{Decode, Encode, Filter, Part, picture_graph, sound_graph};
 use super::super::sample::{self, Sample};
-use super::{library, put_said, tracks_of};
+use super::{asked, h264_encoder, library, put_said, tracks_of};
+use crate::arguments::{Sides, sides};
 
 fn most(property: &str, value: u64) -> Vec<Limit> {
     alloc::vec![Limit::new(property, compare::AT_MOST, value)]
@@ -160,13 +161,106 @@ fn a_pictures_sides_are_made_whole_multiples_where_an_encoder_takes_no_other() {
     let most = |high: u64| [Limit::at_most("height", high)];
     let graph =
         |holds: &[Limit], width, height, of| picture_graph(holds, width, height, None, None, 0, of);
+    let (even, sixteens) = (Some(sides("libx264")), Some(sides("h264_mediacodec")));
     assert_eq!(graph(&[], 853, 480, None), "null");
-    assert_eq!(graph(&[], 853, 480, Some(2)), "crop=w=852:h=480");
-    assert_eq!(graph(&[], 1920, 1080, Some(2)), "null");
-    assert_eq!(graph(&[], 1920, 1080, Some(16)), "crop=w=1920:h=1072");
+    assert_eq!(graph(&[], 853, 480, even), "crop=w=852:h=480");
+    assert_eq!(graph(&[], 1920, 1080, even), "null");
+    assert_eq!(graph(&[], 1920, 1080, sixteens), "crop=w=1920:h=1072");
     assert_eq!(
-        graph(&most(720), 1920, 1080, Some(16)),
-        "scale=w=1280:h=720"
+        graph(&most(720), 1920, 1080, sixteens),
+        "scale=w=1280:h=720,setsar=sar=sar:max=65535"
     );
-    assert_eq!(graph(&most(480), 1920, 1080, Some(16)), "scale=w=848:h=480");
+    assert_eq!(
+        graph(&most(480), 1920, 1080, sixteens),
+        "scale=w=848:h=480,setsar=sar=sar:max=65535"
+    );
+    let eights = Some(sides("libkvazaar"));
+    assert_eq!(
+        graph(&[], 854, 480, eights),
+        "scale=w=848:h=480,setsar=sar=sar:max=65535"
+    );
+    assert_eq!(
+        graph(&most(240), 854, 480, eights),
+        "scale=w=424:h=240,setsar=sar=sar:max=65535"
+    );
+    assert_eq!(
+        graph(&most(240), 854, 480, even),
+        "scale=854:240:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    );
+    // Pixels that are not square are fitted as shown, and only an encoder of even sides is told they are square.
+    let wide = |of| picture_graph(&most(240), 720, 480, None, Some((8, 9)), 0, of);
+    assert_eq!(wide(even), "scale=320:240,setsar=1");
+    assert_eq!(wide(eights), "scale=320:240,setsar=sar=sar:max=65535");
+}
+
+/// The width, the height and the shape of a pixel of what `encode` makes of twenty pictures of 854 by 480, brought
+/// within `most_high` lines first where one is said.
+fn made_of_854_by_480(
+    mut encode: Encode,
+    filter: Option<Filter>,
+    name: &str,
+) -> (Option<u32>, Option<u32>, Option<(u32, u32)>) {
+    let mut description = super::super::test_description(854, 480);
+    let mut pictures: Vec<Unit> = (0..20)
+        .filter_map(|at| super::super::test_picture(854, 480, at))
+        .collect();
+    if let Some(mut filter) = filter {
+        filter.described(0, &description).expect("described");
+        let (filtered, said) = put_said(&mut filter, pictures).expect("filtered");
+        (pictures, description) = (filtered, said[0].1.clone());
+    }
+    let (packets, described) = super::super::run_part(&mut encode, &description, pictures)
+        .unwrap_or_else(|why| panic!("{name}: {why}"));
+    assert!(!packets.is_empty(), "{name}");
+    let described = PacketDescription::of(&described.expect("described")).expect("packets");
+    let shape = described
+        .pixel_aspect
+        .map(|shape| (shape.width, shape.height));
+    (described.width, described.height, shape)
+}
+
+fn within(most_high: u64, sides: Sides) -> Filter {
+    let holds = alloc::vec![Limit::at_most("height", most_high)];
+    Filter::new(true, holds, Colour::default()).in_multiples(sides)
+}
+
+#[test]
+fn an_encoder_fits_the_pictures_it_alone_knows_to_fit() {
+    cibucan::testing::within(600, || {
+        // The sides of an encoder that takes only multiples of eight, asked of the one this build has.
+        let eights = sides("libkvazaar");
+        let name = h264_encoder();
+        let encode = || Encode::new(&name, true, asked(0, true)).asking(eights);
+        let kept = Some((427, 424));
+        assert_eq!(
+            made_of_854_by_480(encode(), None, "unscaled"),
+            (Some(848), Some(480), kept)
+        );
+        // Scaled by a filter that knew of even sides alone.
+        let filter = within(240, sides("libx264"));
+        let (width, height, _) = made_of_854_by_480(encode(), Some(filter), "scaled twice");
+        assert_eq!((width, height), (Some(424), Some(240)));
+        // Scaled once, by a filter that knew.
+        let filter = within(240, eights);
+        assert_eq!(
+            made_of_854_by_480(encode(), Some(filter), "scaled"),
+            (Some(424), Some(240), kept)
+        );
+    });
+}
+
+#[test]
+fn libkvazaar_takes_a_picture_of_854_by_480_scaled_and_not() {
+    cibucan::testing::within(600, || {
+        if !crate::library::encodes("libkvazaar") {
+            eprintln!("not run: there is no libkvazaar here");
+            return;
+        }
+        let encode = || Encode::new("libkvazaar", true, asked(0, true));
+        let (width, height, _) = made_of_854_by_480(encode(), None, "unscaled");
+        assert_eq!((width, height), (Some(848), Some(480)));
+        let filter = within(240, sides("libkvazaar"));
+        let (width, height, _) = made_of_854_by_480(encode(), Some(filter), "scaled");
+        assert_eq!((width, height), (Some(424), Some(240)));
+    });
 }

@@ -31,7 +31,7 @@ use super::parts::{
 use super::pipeline::Place;
 use super::rules::Clock;
 use super::{picture_property, sound_property};
-use crate::arguments::{Keyframes, audio_encoder, system_decoders, system_encoders};
+use crate::arguments::{Keyframes, Sides, audio_encoder, sides, system_decoders, system_encoders};
 use crate::hardware::Api;
 use crate::library::{Conversion, Encoding, Picture, Sound, own_encoder};
 use crate::media::container;
@@ -228,13 +228,15 @@ fn holds_of(encoding: &Encoding) -> Vec<Limit> {
     holds
 }
 
-/// What a picture's sides are whole multiples of, for whichever of `names` opens: two, or Android's sixteen, which
-/// is otherwise given a larger picture whose end only what reads every frame knows.
-fn multiples_for(names: &[&str]) -> u32 {
-    let androids = names
+/// What a picture's sides are held to before it is known which of `names` opens: what Android's asks where it is one
+/// of them, else what every one of them asks. One that asks more than the others fits the pictures itself.
+fn sides_for(names: &[&str]) -> Sides {
+    let mut here: Vec<&&str> = names
         .iter()
-        .any(|name| name.ends_with("_mediacodec") && crate::library::encodes(name));
-    if androids { 16 } else { 2 }
+        .filter(|name| crate::library::encodes(name))
+        .collect();
+    here.sort_by_key(|name| (!name.ends_with("_mediacodec"), sides(name).of));
+    sides(here.first().map_or("", |name| **name))
 }
 
 /// The run `conversion` is, on a split whose head was read.
@@ -286,7 +288,7 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                     }
                 };
                 let mut filter = Filter::new(true, holds_of(encoding), Colour::default())
-                    .in_multiples(multiples_for(&names));
+                    .in_multiples(sides_for(&names));
                 let asked = asked_of_picture(conversion, encoding, Some(&track));
                 if asked.global_header || conversion.keep_size {
                     filter = filter.in_its_first_size();

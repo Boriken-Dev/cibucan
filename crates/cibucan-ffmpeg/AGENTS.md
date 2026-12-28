@@ -218,6 +218,13 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   used. The system's encoders (`*_mf`) get NV12, and their stream setup is read from the first packet when they give
   none at open. They are held to a peak rate (`rate_control` `pc_vbr`): under `cbr` a device's encoder skips
   pictures.
+- A picture's sides are what its encoder takes, by the libraries and by the command. `libkvazaar` opens for none but
+  multiples of 8, and Android's (`*_mediacodec`) codes in 16s; the others take even sides, or pad them themselves,
+  and nothing is done for them that was not. A side made smaller is rounded down and is never over what was asked.
+  `libkvazaar`'s is scaled to fit where nothing else scales it (854 by 480 becomes 848 by 480), and how wide a pixel
+  is keeps the shape shown, in numbers of 16 bits; an input that says no shape is taken as square. Android's loses
+  what is over at its edges instead (1080 lines become 1072). Where the system's encoders are tried first, the filter
+  does not know which will open: `libkvazaar`, coming last, scales what it is given itself.
 - AAC from a transport stream (ADTS) is given as raw AAC with its setup made from the stream, so MP4 and Matroska
   take it; nothing is copied, the header is skipped.
 - `Pipeline::reporting(sink)` records per call nanoseconds of each part (`Timing`); `steps::sample::make` makes a

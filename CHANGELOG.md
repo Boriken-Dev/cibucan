@@ -154,6 +154,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: HEVC by `libkvazaar`, which takes only sides that are a multiple of 8, stopped with "Video
+  dimensions are not a multiple of 8" for any other size, scaled or not. The sides are now what the encoder takes: a
+  side made smaller is rounded down, and a picture not otherwise scaled is scaled to fit, its shape kept.
+- `cibucan-ffmpeg`: for Android's encoders a picture made smaller could be given up to 8 more lines or columns than
+  were asked for, the sides being the nearest multiples of 16; they are now those at or under. By the command, where
+  its frames are filtered for MediaCodec, the sides are those multiples too.
 - `cibucan-ffmpeg`: the first conversion of a process waited 2 to 4 s while everything was found, and the host kept
   150 to 270 MB from proving FFmpeg's own encoders, SVT-AV1 writing to its standard error meanwhile. In mode `worker`
   on x86-64 Linux with no graphics device: the first byte of a conversion asked for at the start in 0.2 to 0.5 s

@@ -25,7 +25,7 @@ pub const HEVC_ENCODERS: &[&str] = &["libx265", "libkvazaar"];
 pub const QUIET: Duration = Duration::from_secs(5);
 
 /// The program that runs the command's conversions.
-fn program() -> String {
+pub fn program() -> String {
     std::env::var("CIBUCAN_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
 }
 

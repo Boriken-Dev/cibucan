@@ -176,14 +176,40 @@ pub(crate) fn scaled(scale: &str, width: Option<u32>, height: Option<u32>) -> Op
     }
 }
 
-/// The filter that brings a picture of `width` by `height` within a
-/// width and a height for an encoder that takes one only where both are
-/// whole multiples of `of`. A picture that is within them already has
-/// what is over a multiple cut off, half from each edge, which costs
-/// nothing; one that is made smaller is made the nearest multiples to
-/// what `scaled` would make it, half of `of` over or under at most, and
-/// what that does to its shape is in how wide a pixel is said to be.
-/// `None`: it is multiples already, and within.
+/// What an encoder asks of a picture's sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sides {
+    /// Both are whole multiples of this.
+    pub of: u32,
+    /// Whether a picture not otherwise made smaller loses what is over at its edges; else it is scaled to fit.
+    pub cut: bool,
+}
+
+/// What `encoder` asks of a picture's sides. libkvazaar opens for none but multiples of eight. Android's codes in
+/// sixteens, and makes up what is short at an end that only a reader of every frame knows of; its pictures are cut,
+/// a scale of each being much to ask of a phone. Any other takes even sides, or pads them itself.
+pub(crate) fn sides(encoder: &str) -> Sides {
+    let (of, cut) = match encoder {
+        "libkvazaar" => (8, false),
+        name if name.ends_with("_mediacodec") => (16, true),
+        _ => (2, true),
+    };
+    Sides { of, cut }
+}
+
+/// A side as the whole multiple of `of` at or under it, and one of them at the least.
+pub(crate) fn multiple(side: u32, of: u32) -> u32 {
+    (side / of).max(1) * of
+}
+
+/// Says the shape of a pixel again in numbers of sixteen bits, which is what a picture's own setup holds; one not
+/// said is taken as square.
+pub(crate) const SHAPE_SAID: &str = "setsar=sar=sar:max=65535";
+
+/// The filters that bring a picture of `width` by `height` within a width and a height for an encoder that asks
+/// `sides` of it. A picture made smaller has each side at or under what `scaled` would make it and never over what is
+/// asked, and how wide a pixel is keeps the shape shown. One within them already loses what is over, half from each
+/// edge, or is scaled to fit, as `sides` says. `None`: it is as asked already.
 #[cfg_attr(
     not(feature = "library"),
     allow(dead_code, reason = "used by the libraries' conversion")
@@ -192,25 +218,73 @@ pub(crate) fn fitted_to_multiples(
     scale: &str,
     (width, height): (u32, u32),
     (most_wide, most_high): (Option<u32>, Option<u32>),
-    of: u32,
+    sides: Sides,
 ) -> Option<String> {
-    let within =
-        |side: u32, most: Option<u32>| most.map_or(1.0, |most| f64::from(most) / f64::from(side));
-    let by = within(width, most_wide)
-        .min(within(height, most_high))
-        .min(1.0);
-    if by < 1.0 {
-        let nearest =
-            |side: u32| ((f64::from(side) * by / f64::from(of)).round() as u32).max(1) * of;
-        return Some(format!(
-            "{scale}=w={}:h={}",
-            nearest(width),
-            nearest(height)
-        ));
+    // `side` as it is when `other` is held to `most`.
+    let follows = |side: u32, most: u32, other: u32| {
+        let side = u64::from(side) * u64::from(most) / u64::from(other.max(1));
+        u32::try_from(side).unwrap_or(u32::MAX)
+    };
+    let mut fitted = (width, height);
+    if let Some(most) = most_wide {
+        fitted.0 = fitted.0.min(most);
+        fitted.1 = fitted.1.min(follows(height, most, width));
     }
-    let under = |side: u32| (side / of).max(1) * of;
-    ((under(width), under(height)) != (width, height))
-        .then(|| format!("crop=w={}:h={}", under(width), under(height)))
+    if let Some(most) = most_high {
+        fitted.0 = fitted.0.min(follows(width, most, height));
+        fitted.1 = fitted.1.min(most);
+    }
+    let smaller = fitted != (width, height);
+    let fitted = (multiple(fitted.0, sides.of), multiple(fitted.1, sides.of));
+    if fitted == (width, height) {
+        return None;
+    }
+    let (wide, high) = fitted;
+    Some(match (smaller, sides.cut) {
+        (false, true) => format!("crop=w={wide}:h={high}"),
+        // Even sides are as they always were: the shape is the scaler's to say.
+        _ if sides.of <= 2 => format!("{scale}=w={wide}:h={high}"),
+        _ => format!("{scale}=w={wide}:h={high},{SHAPE_SAID}"),
+    })
+}
+
+/// The filters of a command that do as [`fitted_to_multiples`] does, or [`scaled`] for an encoder that takes even
+/// sides, for a picture whose size is not known when the command is made. `fields` is added to the scaler's words.
+pub(crate) fn command_scaled(
+    scale: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    sides: Sides,
+    fields: &str,
+) -> Vec<String> {
+    let of = sides.of;
+    if of <= 2 {
+        let scaled = scaled(scale, width, height).map(|scaled| format!("{scaled}{fields}"));
+        return scaled.into_iter().collect();
+    }
+    if sides.cut && width.is_none() && height.is_none() {
+        return vec![format!(
+            "crop=w='trunc(iw/{of})*{of}':h='trunc(ih/{of})*{of}'"
+        )];
+    }
+    // Each side is the smallest of what it is, what it is held to, and what follows from the other one's hold.
+    let mut wide = "iw".to_string();
+    let mut high = "ih".to_string();
+    if let Some(width) = width {
+        wide = format!("min({wide},{width})");
+        high = format!("min({high},ih*{width}/iw)");
+    }
+    if let Some(height) = height {
+        wide = format!("min({wide},iw*{height}/ih)");
+        high = format!("min({high},{height})");
+    }
+    let whole = |side: String| format!("'max({of},trunc({side}/{of})*{of})'");
+    vec![
+        // A shape not said is square before it is changed.
+        SHAPE_SAID.to_string(),
+        format!("{scale}=w={}:h={}{fields}", whole(wide), whole(high)),
+        SHAPE_SAID.to_string(),
+    ]
 }
 
 /// The picture made for a stream that has none: its size, and how many
@@ -582,8 +656,13 @@ pub(crate) fn arguments_at(
                 }
                 // Each of a picture's two fields by itself, where it says it has them.
                 let fields = if spec.keep_fields { ":interl=-1" } else { "" };
-                let scale = scaled("scale", spec.max_width, spec.max_height);
-                filters.extend(scale.map(|scale| format!("{scale}{fields}")));
+                filters.extend(command_scaled(
+                    "scale",
+                    spec.max_width,
+                    spec.max_height,
+                    sides(encoder),
+                    fields,
+                ));
             }
         }
         if !filters.is_empty() {
@@ -892,7 +971,8 @@ mod tests {
 
     #[test]
     fn a_picture_for_an_encoder_that_takes_whole_multiples_is_brought_to_them() {
-        let fitted = |size, most| fitted_to_multiples("scale", size, most, 16);
+        let androids = sides("h264_mediacodec");
+        let fitted = |size, most| fitted_to_multiples("scale", size, most, androids);
         // Within what is asked for, or nothing asked: what is over is
         // cut off, and a picture that is multiples already is left.
         assert_eq!(
@@ -905,31 +985,103 @@ mod tests {
         );
         assert_eq!(fitted((1280, 720), (None, None)), None);
         assert_eq!(fitted((704, 480), (Some(1280), Some(720))), None);
-        // Made smaller, it is made the nearest multiples.
+        // Made smaller, it is made the multiples at or under, never over what
+        // is asked.
+        let made = |size, most| {
+            let filter = fitted(size, most).expect("made smaller");
+            filter
+                .strip_suffix(&format!(",{SHAPE_SAID}"))
+                .expect("shaped")
+                .to_string()
+        };
+        assert_eq!(made((1920, 1080), (None, Some(540))), "scale=w=960:h=528");
         assert_eq!(
-            fitted((1920, 1080), (None, Some(540))).as_deref(),
-            Some("scale=w=960:h=544")
+            made((1920, 1080), (Some(1280), Some(720))),
+            "scale=w=1280:h=720"
         );
-        assert_eq!(
-            fitted((1920, 1080), (Some(1280), Some(720))).as_deref(),
-            Some("scale=w=1280:h=720")
-        );
-        assert_eq!(
-            fitted((1920, 1080), (Some(1280), None)).as_deref(),
-            Some("scale=w=1280:h=720")
-        );
-        assert_eq!(
-            fitted((1920, 1080), (None, Some(360))).as_deref(),
-            Some("scale=w=640:h=368")
-        );
-        assert_eq!(
-            fitted((720, 480), (None, Some(360))).as_deref(),
-            Some("scale=w=544:h=368")
-        );
+        assert_eq!(made((1920, 1080), (Some(1280), None)), "scale=w=1280:h=720");
+        assert_eq!(made((1920, 1080), (None, Some(360))), "scale=w=640:h=352");
+        assert_eq!(made((720, 480), (None, Some(360))), "scale=w=528:h=352");
         // A picture however small is one multiple each way.
+        assert_eq!(made((320, 240), (None, Some(4))), "scale=w=16:h=16");
+    }
+
+    #[test]
+    fn sides_are_multiples_of_eight_for_libkvazaar_and_even_for_the_others() {
+        for encoder in [
+            "libx264",
+            "libx265",
+            "libsvtav1",
+            "librav1e",
+            "libaom-av1",
+            "mpeg2video",
+            "hevc_nvenc",
+            "hevc_qsv",
+            "hevc_vaapi",
+            "hevc_mf",
+        ] {
+            assert_eq!(sides(encoder), Sides { of: 2, cut: true }, "{encoder}");
+        }
+        assert_eq!(sides("libkvazaar"), Sides { of: 8, cut: false });
+
+        let fitted = |size, most| fitted_to_multiples("scale", size, most, sides("libkvazaar"));
+        let scale = |wide: u32, high: u32| Some(format!("scale=w={wide}:h={high},{SHAPE_SAID}"));
+        // Not otherwise scaled, it is scaled to fit, and a picture that fits is left.
+        assert_eq!(fitted((854, 480), (None, None)), scale(848, 480));
+        assert_eq!(fitted((294, 240), (None, None)), scale(288, 240));
+        assert_eq!(fitted((854, 480), (Some(1280), Some(720))), scale(848, 480));
+        assert_eq!(fitted((1920, 1080), (None, None)), None);
+        assert_eq!(fitted((720, 576), (None, None)), None);
+        // Made smaller: at or under what was asked, each way.
+        assert_eq!(fitted((854, 480), (None, Some(240))), scale(424, 240));
+        assert_eq!(fitted((1920, 1080), (None, Some(240))), scale(424, 240));
+        assert_eq!(fitted((720, 480), (None, Some(240))), scale(360, 240));
         assert_eq!(
-            fitted((320, 240), (None, Some(4))).as_deref(),
-            Some("scale=w=16:h=16")
+            fitted((1920, 1080), (Some(854), Some(480))),
+            scale(848, 480)
+        );
+        assert_eq!(fitted((1920, 1080), (Some(426), None)), scale(424, 232));
+    }
+
+    #[test]
+    fn a_command_for_libkvazaar_brings_a_picture_to_multiples_of_eight() {
+        let words = |width, height, encoder, fields| {
+            command_scaled("scale", width, height, sides(encoder), fields).join(",")
+        };
+        let kvazaar = |width, height| words(width, height, "libkvazaar", "");
+        let within = |scale: &str| format!("{SHAPE_SAID},{scale},{SHAPE_SAID}");
+        assert_eq!(
+            kvazaar(None, None),
+            within("scale=w='max(8,trunc(iw/8)*8)':h='max(8,trunc(ih/8)*8)'")
+        );
+        assert_eq!(
+            kvazaar(None, Some(240)),
+            within(
+                "scale=w='max(8,trunc(min(iw,iw*240/ih)/8)*8)':h='max(8,trunc(min(ih,240)/8)*8)'"
+            )
+        );
+        assert_eq!(
+            kvazaar(Some(426), None),
+            within(
+                "scale=w='max(8,trunc(min(iw,426)/8)*8)':h='max(8,trunc(min(ih,ih*426/iw)/8)*8)'"
+            )
+        );
+        assert_eq!(
+            kvazaar(Some(1280), Some(720)),
+            within(
+                "scale=w='max(8,trunc(min(min(iw,1280),iw*720/ih)/8)*8)':\
+                 h='max(8,trunc(min(min(ih,ih*1280/iw),720)/8)*8)'"
+            )
+        );
+        // An encoder of even sides is told what it was: nothing where nothing is scaled.
+        assert_eq!(words(None, None, "libx265", ""), "");
+        assert_eq!(
+            words(None, Some(240), "libx265", ":interl=-1"),
+            "scale=w=-2:h='min(ih,240)':interl=-1"
+        );
+        assert_eq!(
+            words(None, None, "h264_mediacodec", ""),
+            "crop=w='trunc(iw/16)*16':h='trunc(ih/16)*16'"
         );
     }
 

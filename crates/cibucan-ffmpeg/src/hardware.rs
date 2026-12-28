@@ -7,6 +7,7 @@
 //! Foundation and MediaCodec encoders take frames from memory: decoding is the device's where it can be, filtering
 //! the processor's.
 
+use crate::arguments::{command_scaled, sides};
 use crate::media::video;
 
 /// How FFmpeg reaches a device.
@@ -206,7 +207,8 @@ impl Hardware {
     }
 
     /// The filters a picture goes through: onto the device when it was decoded on the processor, deinterlaced when it
-    /// says it is two fields, scaled within `width` and `height`, and made 8-bit 4:2:0, which every H.264 player decodes.
+    /// says it is two fields, scaled within `width` and `height` to sides its encoders take, and made 8-bit 4:2:0, which
+    /// every H.264 player decodes.
     pub fn filters(
         &self,
         deinterlace: bool,
@@ -214,6 +216,8 @@ impl Hardware {
         height: Option<u32>,
     ) -> Vec<String> {
         let mut filters = Vec::new();
+        // One API's encoders ask the same of a picture's sides, whatever the codec.
+        let sides = sides(self.api.encoder(video::H264).unwrap_or_default());
         let (deinterlacer, scale) = match self.api {
             Api::Vaapi => ("deinterlace_vaapi=rate=frame:auto=1", "scale_vaapi"),
             Api::Cuda => ("bwdif_cuda=mode=send_frame:deint=interlaced", "scale_cuda"),
@@ -225,7 +229,7 @@ impl Hardware {
                 if deinterlace {
                     filters.push(crate::arguments::DEINTERLACE.to_string());
                 }
-                filters.extend(crate::arguments::scaled("scale", width, height));
+                filters.extend(command_scaled("scale", width, height, sides, ""));
                 filters.push("format=nv12".to_string());
                 return filters;
             }
@@ -238,18 +242,21 @@ impl Hardware {
             filters.push(deinterlacer.to_string());
         }
         // Scaled to 8-bit 4:2:0 on the device whether or not the size changes.
-        let fitted =
-            crate::arguments::scaled(scale, width, height).unwrap_or_else(|| scale.to_string());
-        let separator = if fitted.contains('=') { ':' } else { '=' };
+        let mut fitted = command_scaled(scale, width, height, sides, "");
+        if !fitted.iter().any(|step| step.starts_with(scale)) {
+            fitted.push(scale.to_string());
+        }
         let format = match self.api {
             Api::VideoToolbox => "",
             _ => "format=nv12",
         };
-        if format.is_empty() {
-            filters.push(fitted);
-        } else {
-            filters.push(format!("{fitted}{separator}{format}"));
+        if let Some(step) = fitted.iter_mut().find(|step| step.starts_with(scale))
+            && !format.is_empty()
+        {
+            let separator = if step.contains('=') { ':' } else { '=' };
+            *step = format!("{step}{separator}{format}");
         }
+        filters.append(&mut fitted);
         filters
     }
 
@@ -345,6 +352,11 @@ mod tests {
         assert_eq!(
             qsv.filters(false, None, None).join(","),
             "format=nv12|qsv,hwupload,scale_qsv=format=nv12"
+        );
+        let android = Hardware::of("mediacodec").expect("a device");
+        assert_eq!(
+            android.filters(false, None, None).join(","),
+            "crop=w='trunc(iw/16)*16':h='trunc(ih/16)*16',format=nv12"
         );
         // Media Foundation takes frames from memory: the processor filters them.
         let windows = Hardware::of("mf").expect("a device");

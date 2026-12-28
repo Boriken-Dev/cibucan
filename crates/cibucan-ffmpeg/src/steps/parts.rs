@@ -34,7 +34,7 @@ use super::rules::{
     WentBack, bitrate_for, mpeg_rate, rate_of,
 };
 use super::sets::with_sets;
-use crate::arguments::{BLANK, Keyframes, fitted_to_multiples};
+use crate::arguments::{BLANK, Keyframes, SHAPE_SAID, Sides, fitted_to_multiples, multiple, sides};
 use crate::library::told;
 use crate::raw;
 
@@ -2325,6 +2325,26 @@ pub(crate) fn held_rate(holds: &[Limit], source: Option<u32>) -> Option<u32> {
         .filter(|rate| *rate > 0)
 }
 
+/// How wide a pixel is once a picture of `from`, its pixels `aspect` (square when not said), is scaled to `to`:
+/// the shape shown is the same, in numbers of sixteen bits.
+fn shape_of(aspect: Option<(u32, u32)>, from: (u32, u32), to: (u32, u32)) -> (u32, u32) {
+    let (across, down) = aspect.unwrap_or((1, 1));
+    let mut wide = u128::from(across) * u128::from(from.0) * u128::from(to.1);
+    let mut high = u128::from(down) * u128::from(from.1) * u128::from(to.0);
+    let (mut a, mut b) = (wide, high);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (wide, high) = (wide / a.max(1), high / a.max(1));
+    while wide > 0xffff || high > 0xffff {
+        (wide, high) = (wide.div_ceil(2), high.div_ceil(2));
+    }
+    (
+        u32::try_from(wide).unwrap_or(1),
+        u32::try_from(high).unwrap_or(1),
+    )
+}
+
 /// Degrees clockwise a filter holding `holds` turns a picture whose description says `rotation`: all of it when a
 /// limit holds the rotation to 0, else none. A limit to another turn is not one a filter makes.
 pub(crate) fn turn_now(holds: &[Limit], rotation: Option<u32>) -> u32 {
@@ -2349,7 +2369,7 @@ pub(crate) fn picture_graph(
     rate: Option<u32>,
     aspect: Option<(u32, u32)>,
     turn: u32,
-    multiples: Option<u32>,
+    multiples: Option<Sides>,
 ) -> String {
     use cibucan::model::compare;
     let mut steps: Vec<String> = Vec::new();
@@ -2419,17 +2439,29 @@ pub(crate) fn picture_graph(
             let out_h = bound_h.min(shown_h);
             (shown_w * out_h / shown_h.max(1), out_h)
         };
-        let whole = |side: u128| match multiples.map(u128::from) {
-            Some(of) if of > 2 => ((side + of / 2) / of).max(1) * of,
-            _ => (side & !1).max(2),
-        };
-        steps.push(format!("scale={}:{},setsar=1", whole(out_w), whole(out_h)));
+        match multiples.filter(|sides| sides.of > 2) {
+            // The scaler says the pixels' shape, which whole multiples leave a little off square.
+            Some(sides) => {
+                let whole =
+                    |side: u128| multiple(u32::try_from(side).unwrap_or(u32::MAX), sides.of);
+                steps.push(format!(
+                    "scale={}:{},{SHAPE_SAID}",
+                    whole(out_w),
+                    whole(out_h)
+                ));
+            }
+            None => {
+                let even = |side: u128| (side & !1).max(2);
+                steps.push(format!("scale={}:{},setsar=1", even(out_w), even(out_h)));
+            }
+        }
     } else if most_w.is_some_and(|w| u64::from(width) > w)
         || most_h.is_some_and(|h| u64::from(height) > h)
     {
         let most = |most: Option<u64>| most.and_then(|most| u32::try_from(most).ok());
-        let fitted = multiples.filter(|of| *of > 2).and_then(|of| {
-            fitted_to_multiples("scale", (width, height), (most(most_w), most(most_h)), of)
+        let fitted = multiples.filter(|sides| sides.of > 2).and_then(|sides| {
+            let asked = (most(most_w), most(most_h));
+            fitted_to_multiples("scale", (width, height), asked, sides)
         });
         steps.push(fitted.unwrap_or_else(|| {
             format!(
@@ -2438,10 +2470,10 @@ pub(crate) fn picture_graph(
                 most_h.unwrap_or(u64::from(height))
             )
         }));
-    } else if let Some(cut) =
-        multiples.and_then(|of| fitted_to_multiples("scale", (width, height), (None, None), of))
+    } else if let Some(fitted) = multiples
+        .and_then(|sides| fitted_to_multiples("scale", (width, height), (None, None), sides))
     {
-        steps.push(cut);
+        steps.push(fitted);
     }
     if let Some(milli) = held_rate(holds, rate) {
         steps.push(format!("fps={milli}/1000"));
@@ -2537,8 +2569,8 @@ pub(crate) struct Filter {
     holds: Vec<Limit>,
     /// The host's colour, for pictures that state none.
     fallback: Colour,
-    /// What a picture's sides are made whole multiples of, for an encoder that takes no other.
-    multiples: Option<u32>,
+    /// What a picture's sides are held to, for the encoder they go to.
+    multiples: Option<Sides>,
     /// Whether pictures of a new size are brought into the size of the first.
     keeps_size: bool,
     first: Option<Size>,
@@ -2593,10 +2625,9 @@ impl Filter {
         }
     }
 
-    /// The same filter, whose pictures' sides are whole multiples of `of`: what is over is cut off, half from each
-    /// edge, and a picture made smaller is made the nearest multiples.
-    pub(crate) fn in_multiples(mut self, of: u32) -> Filter {
-        self.multiples = Some(of);
+    /// The same filter, whose pictures' sides are as `sides` asks ([`fitted_to_multiples`]).
+    pub(crate) fn in_multiples(mut self, sides: Sides) -> Filter {
+        self.multiples = Some(sides);
         self
     }
 
@@ -3269,6 +3300,8 @@ impl Counts {
 /// Encode with one of the libraries' encoders, by its name: the first of those it is given that opens, each but the
 /// last tried quietly (the system's own before FFmpeg's).
 pub(crate) struct Encode {
+    #[cfg(test)]
+    asks: Option<Sides>,
     name: String,
     /// The encoders tried in turn when it opens; the one that opened, once one did.
     names: Vec<String>,
@@ -3369,6 +3402,8 @@ impl Encode {
     pub(crate) fn trying(names: &[&str], picture: bool, asked: Asked) -> Encode {
         let marks = asked.keyframes.map(Marks::new);
         Encode {
+            #[cfg(test)]
+            asks: None,
             name: names.last().map(ToString::to_string).unwrap_or_default(),
             names: names.iter().map(ToString::to_string).collect(),
             picture,
@@ -3402,6 +3437,14 @@ impl Encode {
             timing: Timing::new("encode"),
             converting: Timing::new("copy"),
         }
+    }
+
+    /// The same, whatever its encoder's name says it asks of a picture's sides.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn asking(mut self, sides: Sides) -> Encode {
+        self.asks = Some(sides);
+        self
     }
 
     /// The same, encoding on `device`.
@@ -3453,9 +3496,26 @@ impl Encode {
             .encoder()
             .video()
             .map_err(|why| failed("an encoder", why))?;
-        made.set_width(frame.width());
-        made.set_height(frame.height());
         let on_device = raw::on_device(frame);
+        // What the filter before could not know: which of several encoders would open, and what it asks of the sides.
+        let asks = sides(&self.name);
+        #[cfg(test)]
+        let asks = self.asks.unwrap_or(asks);
+        let fit = (!on_device && asks.of > 2)
+            .then(|| {
+                let size = (frame.width(), frame.height());
+                fitted_to_multiples("scale", size, (None, None), asks)
+            })
+            .flatten();
+        let (width, height) = match &fit {
+            Some(_) => (
+                multiple(frame.width(), asks.of),
+                multiple(frame.height(), asks.of),
+            ),
+            None => (frame.width(), frame.height()),
+        };
+        made.set_width(width);
+        made.set_height(height);
         let takes: Vec<format::Pixel> = codec
             .video()
             .ok()
@@ -3474,14 +3534,21 @@ impl Encode {
             && !(system && frame.format() != format::Pixel::NV12)
         {
             frame.format()
+        } else if system {
+            format::Pixel::NV12
+        } else if takes.contains(&format::Pixel::YUV420P) {
+            format::Pixel::YUV420P
         } else {
-            let wanted = if system {
-                format::Pixel::NV12
-            } else if takes.contains(&format::Pixel::YUV420P) {
-                format::Pixel::YUV420P
-            } else {
-                takes[0]
-            };
+            takes[0]
+        };
+        let mut steps: Vec<String> = fit.iter().cloned().collect();
+        if format != frame.format() {
+            let name = format
+                .descriptor()
+                .map_or("yuv420p", |described| described.name());
+            steps.push(format!("format={name}"));
+        }
+        if !steps.is_empty() {
             let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
             let args = format!(
                 "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={across}/{down}",
@@ -3491,18 +3558,11 @@ impl Encode {
                 self.time_base.numerator(),
                 self.time_base.denominator().max(1)
             );
-            let spec = format!(
-                "format={}",
-                wanted
-                    .descriptor()
-                    .map_or("yuv420p", |described| described.name())
-            );
             self.convert = Some(
-                graph_of("buffer", &args, "buffersink", &spec)
+                graph_of("buffer", &args, "buffersink", &by_fields(&steps.join(",")))
                     .map_err(|why| failed("a conversion for the encoder", why))?,
             );
-            wanted
-        };
+        }
         if !on_device {
             made.set_format(format);
         }
@@ -3536,7 +3596,6 @@ impl Encode {
         let bit_rate = self.asked.bit_rate.or_else(|| {
             (!(self.asked.to_quality && has_quality(&self.name)) && self.quantizer().is_none())
                 .then(|| {
-                    let (width, height) = (frame.width(), frame.height());
                     let kbps =
                         bitrate_for(codec.id().name(), width, height, f64::from(rate) / 1000.0);
                     u64::from(kbps) * 1000
@@ -3568,7 +3627,15 @@ impl Encode {
         }
         // What the pictures state is what the stream says of itself.
         raw::encode_colour(&mut made, frame);
-        let aspect = raw::frame_pixel_aspect(frame);
+        // A picture scaled to fit keeps the shape it is shown in.
+        let aspect = match &fit {
+            Some(fit) if !fit.starts_with("crop") => Some(shape_of(
+                raw::frame_pixel_aspect(frame),
+                (frame.width(), frame.height()),
+                (width, height),
+            )),
+            _ => raw::frame_pixel_aspect(frame),
+        };
         if let Some(aspect) = aspect {
             made.set_aspect_ratio(Rational(
                 i32::try_from(aspect.0).unwrap_or(1),
@@ -3651,8 +3718,8 @@ impl Encode {
             medium: medium::PICTURE.to_string(),
             time_base: time_base_of(self.time_base),
             setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
-            width: Some(frame.width()),
-            height: Some(frame.height()),
+            width: Some(width),
+            height: Some(height),
             frame_rate: Some(rate),
             bit_rate,
             alone: raw::intra_only(codec.id()).then_some(true),
