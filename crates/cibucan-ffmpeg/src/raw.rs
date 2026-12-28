@@ -1997,6 +1997,11 @@ pub(crate) fn set_key(frame: &mut frame::Video, key: bool) {
     }
 }
 
+pub(crate) fn set_quantizer(frame: &mut frame::Video, lambda: i32) {
+    // SAFETY: the frame header is owned by the mutable borrow.
+    unsafe { (*frame.as_mut_ptr()).quality = lambda };
+}
+
 /// Takes the next frame out of `sink`. The libraries move it into `frame` as it is, so what that held is given back
 /// first: it would be lost.
 pub(crate) fn next_frame(

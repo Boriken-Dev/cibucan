@@ -318,6 +318,7 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
   what is shown before zero is left out.
 - `max_rate_kbps` is the whole output's: the picture gets it less `audio_kbps` (at least 200), with a buffer twice
   that. Changing it means a new session.
+- MPEG-2 with no rate and no `quality` is coded to a quantizer of 6 (`-q:v 6`), on the libraries as by the command.
 - Sound mixed to stereo or held to fewer channels is done on the libraries as well; a lower sample rate and a
   constant `quality` are the command's, and refused when the command is not allowed.
 - Tests on a real FFmpeg: `CIBUCAN_TEST_FFMPEG=/usr/bin/ffmpeg cargo test -p cibucan-ffmpeg --test
@@ -326,8 +327,6 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - The tests that use `tests/support/broadcast.rs` (feature `library`) make broadcasts and read them back with the
   libraries alone, and convert them in the modes `library` and `worker`; `CIBUCAN_TEST_FFMPEG` adds `command`,
   `CIBUCAN_TEST_MODES` keeps some. Without `libx264` they say what they did not try.
-- MPEG-2 with no rate and no `quality`: the command, which does not know the size, codes it to a quantizer (`-q:v
-  6`); the libraries give it a rate for its size, as any encoder with no quality of its own.
 - The command drops the captions of pictures a `frame_rate` limit drops.
 - The command writes a picture kept in two fields as whole pictures; the libraries mark the
   fields in H.264 and MPEG-2. HEVC and AV1 have whole pictures either way.

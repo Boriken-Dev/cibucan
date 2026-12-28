@@ -1,5 +1,5 @@
 //! Left to itself `mpeg2video` aims at 200 kbit/s for a picture of any size, and quantizes as coarsely as that
-//! takes. The command, which does not know the size, asks for a quality; the libraries give a rate for the size.
+//! takes. With no bit rate asked, it is made to a quality each way.
 
 #![cfg(feature = "library")]
 
@@ -13,7 +13,7 @@ use cibucan_media::formats::codec::MPEG2;
 use crate::runs::{engine, made_by, smaller, ways, with_sound};
 
 #[test]
-fn the_command_makes_mpeg2_with_no_bitrate_asked_to_a_quality() {
+fn mpeg2_with_no_bitrate_asked_is_made_to_a_quality_each_way() {
     let input = with_sound(broadcast::Pictures {
         under: broadcast::Under::Grain,
         ..broadcast::Pictures::mpeg2(0, 60)
@@ -21,7 +21,7 @@ fn the_command_makes_mpeg2_with_no_bitrate_asked_to_a_quality() {
     // Smaller, so that the picture is encoded again.
     let spec = smaller(MPEG2);
     let mut wrong = Vec::new();
-    for way in ways().into_iter().filter(|way| *way == "command") {
+    for way in ways() {
         let engine = engine(way, |_| {});
         let (made, _) = match made_by(&engine, spec.clone(), &input) {
             Ok(made) => made,

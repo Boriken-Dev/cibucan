@@ -1358,10 +1358,10 @@ fn an_encoder_asked_for_no_bit_rate_is_given_one_for_its_pictures_or_codes_to_a_
                 .and_then(|map| PacketDescription::of(&map))
                 .and_then(|packets| packets.bit_rate)
         };
-        // No quality of its own: a rate for the size, however it is asked.
+        // Not asked for a quality: a rate for the size. Asked for one, MPEG-2 is held to its quantizer.
         let given = u64::from(super::rules::bitrate_for("mpeg2video", 320, 240, 25.0)) * 1000;
         assert_eq!(rate_of("mpeg2video", None, false), Some(given));
-        assert_eq!(rate_of("mpeg2video", None, true), Some(given));
+        assert_eq!(rate_of("mpeg2video", None, true), None);
         assert_eq!(rate_of("mpeg2video", Some(500_000), true), Some(500_000));
         let found = library().found().expect("found");
         for name in ["libx264", "libsvtav1"] {

@@ -3356,6 +3356,11 @@ fn parameter_sets(packet: &[u8], hevc: bool) -> Vec<u8> {
 }
 
 impl Encode {
+    fn quantizer(&self) -> Option<i32> {
+        (self.name == "mpeg2video" && self.asked.to_quality && self.asked.bit_rate.is_none())
+            .then_some(crate::arguments::MPEG2_QUANTIZER * ffmpeg::ffi::FF_QP2LAMBDA)
+    }
+
     pub(crate) fn new(name: &str, picture: bool, asked: Asked) -> Encode {
         Encode::trying(&[name], picture, asked)
     }
@@ -3529,11 +3534,13 @@ impl Encode {
                 .max(1),
         );
         let bit_rate = self.asked.bit_rate.or_else(|| {
-            (!(self.asked.to_quality && has_quality(&self.name))).then(|| {
-                let (width, height) = (frame.width(), frame.height());
-                let kbps = bitrate_for(codec.id().name(), width, height, f64::from(rate) / 1000.0);
-                u64::from(kbps) * 1000
-            })
+            (!(self.asked.to_quality && has_quality(&self.name)) && self.quantizer().is_none())
+                .then(|| {
+                    let (width, height) = (frame.width(), frame.height());
+                    let kbps =
+                        bitrate_for(codec.id().name(), width, height, f64::from(rate) / 1000.0);
+                    u64::from(kbps) * 1000
+                })
         });
         if let Some(bit_rate) = bit_rate {
             made.set_bit_rate(usize::try_from(bit_rate).unwrap_or(usize::MAX));
@@ -3541,6 +3548,10 @@ impl Encode {
         let mut flags = codec::flag::Flags::empty();
         if self.asked.global_header {
             flags |= codec::flag::Flags::GLOBAL_HEADER;
+        }
+        if let Some(lambda) = self.quantizer() {
+            flags |= codec::flag::Flags::QSCALE;
+            made.set_quality(lambda as usize);
         }
         // A picture marked as one to begin at needs nothing before it. It is these encoders' own default, which flags
         // set here replace.
@@ -4207,6 +4218,9 @@ impl Part for Encode {
             }
             // What the decoder said of a picture is not what an encoder is to make of it.
             frame.set_kind(ffmpeg::picture::Type::None);
+            if let Some(lambda) = self.quantizer() {
+                raw::set_quantizer(&mut frame, lambda);
+            }
             Colour::of(&picture).onto(&mut frame);
             if let Some(aspect) = picture.pixel_aspect {
                 raw::set_frame_pixel_aspect(&mut frame, (aspect.width, aspect.height));

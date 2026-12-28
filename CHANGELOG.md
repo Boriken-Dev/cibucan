@@ -126,6 +126,8 @@ All notable changes to this project are documented here. The format is based on
   as the build lists them, each proved by the first run that asks. A decoder the build has no way to put on a kind of
   device takes no proof. In mode `worker` every proof is the worker's. `devices()`, `abilities()` and
   `Library::found()` prove everything, as before.
+- `cibucan-ffmpeg`: MPEG-2 with no bit rate asked is coded to a quantizer of 6 on the libraries too, as by the
+  command, where it was given a rate for its size.
 - `cibucan-kit`: `Slice::begins_at_ms` is the time of the slice's first picture, which a sound before it may precede:
   in a Matroska file whose cluster begins with sound, and in an MP4 whose first picture is after the time asked.
 - `cibucan-ffmpeg`: a conversion decodes its picture on a thread of its own, so decoding and encoding no longer take
