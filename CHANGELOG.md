@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format is based on
   too; off unless asked.
 - `cibucan-kit`: `mpegts::shown_at`, the time of the frame a transport stream's packet starts, in 90 kHz ticks, and
   `mpegts::TsTracker::packet_size`.
+- `cibucan-kit`: `fmp4::tracks` names H.265 and AV1 with their profile and level, as a manifest does, and any other
+  codec by its sample entry; such a track's codec was `None`.
 - `cibucan-ffmpeg`: `media::ProcessSpec` gained `keep_fields` and `keep_size`, `library::Conversion` `keep_size`.
 - `cibucan`: a status of its own for a conversion that stopped because the input's clock went back where the output
   keeps it (`error::CLOCK_WENT_BACK`, `clock_went_back`, `is_clock_went_back`). FFmpeg's libraries answer it from a
