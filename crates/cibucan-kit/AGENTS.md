@@ -33,7 +33,13 @@ stream ends. `Fallback` hands it on to each session it runs on.
   `spawn_failing(..)`: the same with `Result<(), ProviderError>`, whose status the session answers with. For
   `is_clock_went_back`, a write that finds the work gone takes nothing, and the error comes after the output.
 - `ReaderSession::spawn(..)`, `Quiet`: output from a reader.
-- `beside(name) -> Option<PathBuf>`: a program installed beside the running one.
+- `beside(name) -> Option<PathBuf>`: a program installed beside the running one; `places_beside(name)` is where it
+  looks, in order, for a host to say when it is not there.
+- `output_within(Command, Duration) -> io::Result<Output>`: a program asked a question: its input empty, run to its
+  end within the time, what it wrote given as `Command::output` does. One that has not ended, or whose output
+  something it started still holds open, is ended with what it started (its process group on Unix, by the system's
+  `kill`; its process tree on Windows, by `taskkill`, while it lives) and the error is `TimedOut`. On Unix it runs in
+  a group of its own, so a signal to the host's group does not reach it meanwhile.
 
 ## Fallback
 

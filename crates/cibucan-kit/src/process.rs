@@ -32,14 +32,24 @@ const EXIT_WAIT: Duration = Duration::from_millis(500);
 /// in the directory its executable is in, or the one above, which is
 /// where a build leaves a program a test of it runs beside.
 pub fn beside(name: &str) -> Option<PathBuf> {
-    let running = std::env::current_exe().ok()?;
+    places_beside(name)
+        .into_iter()
+        .find(|program| program.is_file())
+}
+
+/// Where [`beside`] looks for `name`, in its order; none when the running
+/// program's own path is not known.
+pub fn places_beside(name: &str) -> Vec<PathBuf> {
+    let Ok(running) = std::env::current_exe() else {
+        return Vec::new();
+    };
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     running
         .ancestors()
         .skip(1)
         .take(2)
         .map(|directory| directory.join(&file))
-        .find(|program| program.is_file())
+        .collect()
 }
 
 /// A stream session over a filter process.
