@@ -764,8 +764,15 @@ pub(crate) fn part_of(
         )));
     }
     if let Some(name) = edge.strip_prefix("encode.") {
-        let picture = library.encodes_pictures(name).ok_or_else(unknown)?;
-        return Ok(Box::new(Encode::new(name, picture, asked.clone())));
+        let picture = library
+            .encodes_pictures(name)
+            .map_err(|why| cibucan::error::unsupported(&format!("no edge `{edge}` here: {why}")))?;
+        let mut encode = Encode::new(name, picture, asked.clone());
+        let device = library.device_for_encoder(name);
+        if let Some(device) = device.map_err(|why| cibucan::error::gone(&why))? {
+            encode = encode.on(device);
+        }
+        return Ok(Box::new(encode));
     }
     if let Some(essence) = edge.strip_prefix("join2.") {
         return Ok(Box::new(Join::new(essence, 2, wake)?));

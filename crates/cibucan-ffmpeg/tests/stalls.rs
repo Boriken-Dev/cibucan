@@ -50,7 +50,7 @@ fn a_candidate_that_never_answers_is_left_out_in_its_deadline_and_the_others_are
             );
         }
         assert!(found.devices.is_empty());
-        // The processor's encoders are proved here, and the stand-in answered for the others.
+        // The stand-in answered for the encoders, which did not have to open a device to be asked.
         assert!(
             found
                 .encoders

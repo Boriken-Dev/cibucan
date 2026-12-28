@@ -1,8 +1,9 @@
 //! Asking an `ffmpeg` build what it can do, and reading its answers.
 
+use core::time::Duration;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::hardware::Hardware;
 use crate::media::{Codec, TranscodeDevice, TranscoderCapabilities, audio, video};
@@ -37,7 +38,14 @@ const KNOWN_CODECS: [&str; 10] = [
     audio::OPUS,
 ];
 
-/// One `ffmpeg` executable.
+/// How long the program may take to answer what it is asked of itself.
+pub const QUESTION: Duration = Duration::from_secs(10);
+
+/// How long it may take to try a device.
+pub const TRIAL: Duration = Duration::from_secs(20);
+
+/// One `ffmpeg` executable. Whatever is asked of it ends within [`QUESTION`] or [`TRIAL`]: a program that does not
+/// is ended with what it started, and the error names what was asked.
 #[derive(Debug, Clone)]
 pub struct Ffmpeg {
     program: String,
@@ -58,27 +66,25 @@ impl Ffmpeg {
 
     /// The names of the encoders the build has (`libx264`, `aac`).
     pub fn encoder_names(&self) -> io::Result<Vec<String>> {
-        let encoders = parse_codecs(&self.run(&["-encoders"])?);
+        let encoders = parse_codecs(&self.run(&["-encoders"], QUESTION)?);
         Ok(encoders.into_iter().map(|encoder| encoder.name).collect())
     }
 
-    fn run(&self, arguments: &[&str]) -> io::Result<String> {
-        let output = Command::new(&self.program)
-            .arg("-hide_banner")
-            .args(arguments)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|failed| {
-                io::Error::new(
-                    failed.kind(),
-                    format!("`{}` could not be run: {failed}", self.program),
-                )
-            })?;
+    fn run(&self, arguments: &[&str], limit: Duration) -> io::Result<String> {
+        let asked = || format!("{} -hide_banner {}", self.program, arguments.join(" "));
+        let mut command = Command::new(&self.program);
+        command.arg("-hide_banner").args(arguments);
+        let output = cibucan_kit::output_within(command, limit).map_err(|failed| {
+            let said = match failed.kind() {
+                io::ErrorKind::TimedOut => format!("`{}` did not end: {failed}", asked()),
+                _ => format!("`{}` could not be run: {failed}", self.program),
+            };
+            io::Error::new(failed.kind(), said)
+        })?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
-                "`{} {}` failed: {}",
-                self.program,
-                arguments.join(" "),
+                "`{}` failed: {}",
+                asked(),
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
@@ -87,13 +93,13 @@ impl Ffmpeg {
 
     /// The first line of `ffmpeg -version`: the build's name and version.
     pub fn version(&self) -> io::Result<String> {
-        let output = self.run(&["-version"])?;
+        let output = self.run(&["-version"], QUESTION)?;
         Ok(output.lines().next().unwrap_or_default().trim().to_string())
     }
 
     /// The hardware acceleration methods the build was compiled with.
     pub fn hwaccels(&self) -> io::Result<Vec<String>> {
-        Ok(parse_hwaccels(&self.run(&["-hwaccels"])?))
+        Ok(parse_hwaccels(&self.run(&["-hwaccels"], QUESTION)?))
     }
 
     /// Whether `encoder` encodes on `device`: a second of a test picture
@@ -103,22 +109,22 @@ impl Ffmpeg {
     pub fn proves(&self, device: &Hardware, encoder: &str) -> Result<(), String> {
         let words = device.proof(encoder);
         let words: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
-        self.run(&words)
+        self.run(&words, TRIAL)
             .map(|_| ())
             .map_err(|failed| failed.to_string())
     }
 
     /// Everything the build can do.
     pub fn capabilities(&self) -> io::Result<TranscoderCapabilities> {
-        let said = self.run(&["-version"])?;
+        let said = self.run(&["-version"], QUESTION)?;
         let version = said.lines().next().unwrap_or_default().trim();
         // `ffmpeg version 7.1.1-1 Copyright ...`: the third word.
         let number = version.split_whitespace().nth(2).map(str::to_string);
         Ok(TranscoderCapabilities {
             engine: version.to_string(),
             hwaccels: self.hwaccels()?,
-            encoders: parse_codecs(&self.run(&["-encoders"])?),
-            decoders: parse_codecs(&self.run(&["-decoders"])?),
+            encoders: parse_codecs(&self.run(&["-encoders"], QUESTION)?),
+            decoders: parse_codecs(&self.run(&["-decoders"], QUESTION)?),
             notices: Some(vec![notice(number, license_of(&said).to_string())]),
         })
     }

@@ -26,7 +26,8 @@ use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
 use cibucan::unit::{Batch, Pool, Slots, Unit};
 use cibucan::{Flow, Source, into_run};
 
-use super::{Library, Pipeline};
+use super::{DEVICE_OPTION, Library, Pipeline};
+use crate::hardware::Hardware;
 
 /// The first word of the worker's arguments for a chain of steps.
 pub const WORDS: &str = "steps";
@@ -174,7 +175,12 @@ pub fn work_steps(words: &[String]) -> std::process::ExitCode {
     let written = Arc::new(core::sync::atomic::AtomicU64::new(0));
     let went = (|| -> Result<(), String> {
         let open = open_of(words.get(1..).unwrap_or_default())?;
-        let library = Library::for_edges(&open.edges)?;
+        let named = open
+            .options
+            .get(DEVICE_OPTION)
+            .and_then(|value| String::from_value(value).ok())
+            .and_then(|id| Hardware::of(&id));
+        let library = Library::for_edges_on(&open.edges, named)?;
         let waker = Waker::new();
         let wake = {
             let waker = waker.clone();

@@ -5,13 +5,16 @@
 //! (devices whose proof fails, by API) as lists split by commas, and `breaks_after`, the bytes a conversion on a
 //! device copies before the device fails.
 //!
+//! A run given any word of the list `hangs` never answers, whatever it was asked. With `broken=yes` no run starts: it
+//! says why on standard error and ends, as a program whose libraries are not there.
+//!
 //! In place of the engine's worker: given `prove` words it answers `yes`, except for a candidate named in the list
-//! `silent`, for which it never answers; given `steps` words it reads its input and never writes, as a worker whose
-//! device stopped answering, or with `steps=finishes` copies it, says it finished as the worker does, and never
-//! exits, as a worker whose driver hangs while the process ends; given a conversion's words that name a device it
-//! does as `device` says: `silent`, it reads its input and never writes, or `fails`, it says so and ends. Any other
-//! conversion it copies. Each run's arguments are added to `standin.log` beside it, one run a line,
-//! split by tabs.
+//! `refuses`, for which it answers `no`, or in the list `silent`, for which it never answers, or in the list
+//! `breaks`, at which it sets `broken=yes` and ends without answering; given `steps` words it reads its input and never writes, as a worker whose device stopped answering, or with `steps=finishes` copies
+//! it, says it finished as the worker does, and never exits, as a worker whose driver hangs while the process ends;
+//! given a conversion's words that name a device it does as `device` says: `silent`, it reads its input and never
+//! writes, or `fails`, it says so and ends. Any other conversion it copies. Each run's arguments are added to
+//! `standin.log` beside it, one run a line, split by tabs.
 
 #![forbid(unsafe_code)]
 
@@ -86,8 +89,21 @@ fn main() -> ExitCode {
             .append(true)
             .open(log)
     {
-        // A log the tests read; nothing is lost but what it says when it cannot be written.
-        let _ = writeln!(file, "{}", args.join("\t"));
+        // A log the tests read; nothing is lost but what it says when it cannot be written. One write a line: runs
+        // beside each other share the file.
+        let line = format!("{}\n", args.join("\t"));
+        let _ = file.write_all(line.as_bytes());
+    }
+    if config.get("broken").map(String::as_str) == Some("yes") {
+        eprintln!("error while loading shared libraries: libavcodec.so.61");
+        return ExitCode::from(127);
+    }
+    // A program that hangs: asked for any of these words, it never answers.
+    let hangs = list(&config, "hangs");
+    if args.iter().any(|arg| hangs.contains(arg)) {
+        loop {
+            std::thread::park();
+        }
     }
     match args.first().map(String::as_str) {
         Some("prove") => {
@@ -95,6 +111,20 @@ fn main() -> ExitCode {
                 loop {
                     std::thread::park();
                 }
+            }
+            // As a worker whose libraries went away under it.
+            if args.iter().any(|arg| list(&config, "breaks").contains(arg))
+                && let Some(path) = beside("standin.cfg")
+            {
+                let _ = std::fs::write(path, "broken=yes\n");
+                return ExitCode::FAILURE;
+            }
+            if args
+                .iter()
+                .any(|arg| list(&config, "refuses").contains(arg))
+            {
+                println!("no it refuses");
+                return ExitCode::FAILURE;
             }
             println!("yes");
             return ExitCode::SUCCESS;

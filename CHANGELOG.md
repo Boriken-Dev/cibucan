@@ -112,9 +112,18 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-media`: `codec` names DTS, TrueHD, PCM, Vorbis, VC-1, VP8, MPEG-1 and MPEG-4 Part 2, so a plan converts
   them rather than taking the track for absent.
 - `cibucan`: `testing::Folder`, a test's own temporary folder, removed when the test ends.
+- `cibucan-kit`: `places_beside`, where `beside` looks for a program.
+- `cibucan-kit`: `output_within`, a program asked a question and held to a time for its answer, ended with what it
+  started when it has not ended by then.
+- `cibucan-ffmpeg`: `QUESTION` and `TRIAL`, how long the `ffmpeg` program may take to answer and to try a device.
 
 ### Changed
 
+- `cibucan-ffmpeg`: what a machine has is proved only as far as it is asked. A conversion waits for the encoder of
+  its one codec, and none when it copies; FFmpeg's own encoders are no longer proved for it, and `edges()` offers them
+  as the build lists them, each proved by the first run that asks. A decoder the build has no way to put on a kind of
+  device takes no proof. In mode `worker` every proof is the worker's. `devices()`, `abilities()` and
+  `Library::found()` prove everything, as before.
 - `cibucan-ffmpeg`: a conversion decodes its picture on a thread of its own, so decoding and encoding no longer take
   turns. It holds a few more decoded pictures at most.
 - `cibucan-media`: the session kind gained the `signal` slot, so its table's hash changed: an engine built before
@@ -134,6 +143,24 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: the first conversion of a process waited 2 to 4 s while everything was found, and the host kept
+  150 to 270 MB from proving FFmpeg's own encoders, SVT-AV1 writing to its standard error meanwhile. In mode `worker`
+  on x86-64 Linux with no graphics device: the first byte of a conversion asked for at the start in 0.2 to 0.5 s
+  (0.15 to 0.2 s a minute later), under 3 MB more in the host, nothing on standard error; `edges()` takes under a
+  third of the time it took.
+- `cibucan-ffmpeg`: a worker program that was not there or did not start read as a machine with no device, or as
+  libraries that could not be reached. It is said as that: in `why`, or among the failed as device `worker`, with
+  where it was looked for, or what it said as it ended. A proof it could not run is not kept: it is said, and asked
+  again.
+- `cibucan-ffmpeg`: what one engine found answered for every other in the process, whatever worker each had, so one
+  that converts in the host's process could hide a device that another's worker has. A proof is kept for the worker
+  that made it.
+- `cibucan-ffmpeg`: a device that could not encode one codec was offered for none: only a conversion that fails on a
+  device takes it away now.
+- `cibucan-ffmpeg`: the `ffmpeg` program had no time limit when asked a question or trying a device, so a program or a
+  driver that hung held the host's thread for good.
+- `cibucan-ffmpeg`: the libraries proved the first render node alone. A node that is named, by the host or by a
+  conversion, is proved and opened by name, and one that is not there is refused saying so.
 - `cibucan-ffmpeg`: a conversion that encodes sound, or a picture converted for its encoder, lost the memory of each
   frame: about 14 MB for a minute of sound.
 - `cibucan-ffmpeg`: a change of the picture, in its size for one, could reach the encoder one picture late when it came

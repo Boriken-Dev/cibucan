@@ -858,27 +858,46 @@ impl Device {
     /// Opens the device the libraries name `kind` (`d3d11va`, `cuda`, `vaapi`, `qsv`, `videotoolbox`, `d3d12va`,
     /// `mediacodec`, `vulkan`): the system's first, or the one `which` names.
     pub(crate) fn open(kind: &str, which: Option<&str>) -> Result<Device, String> {
+        if let Some(why) = which.and_then(crate::hardware::no_such_device) {
+            return Err(why);
+        }
         let named = alloc::ffi::CString::new(kind).map_err(|_| "a device kind with a NUL")?;
+        // Quick Sync reads the name it is given as which implementation to take: the device it runs on is its
+        // `child_device`.
+        let (which, child) = match which {
+            Some(node) if kind == "qsv" => (Some("hw_any"), Some(node)),
+            which => (which, None),
+        };
+        let child = child
+            .map(alloc::ffi::CString::new)
+            .transpose()
+            .map_err(|_| "a device name with a NUL")?;
         let which = which
             .map(alloc::ffi::CString::new)
             .transpose()
             .map_err(|_| "a device name with a NUL")?;
-        // SAFETY: a lookup by a NUL-ended name, then a context made into our pointer.
+        // SAFETY: a lookup by a NUL-ended name, then a context made into our pointer, from NUL-ended strings that
+        // outlive the call; the options are ours, copied into by the set and freed after it.
         unsafe {
             let kind_of = ffi::av_hwdevice_find_type_by_name(named.as_ptr());
             if kind_of == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
                 return Err(format!("this build of the libraries has no `{kind}`"));
             }
             let mut context = core::ptr::null_mut();
+            let mut options = core::ptr::null_mut();
+            if let Some(child) = &child {
+                ffi::av_dict_set(&mut options, c"child_device".as_ptr(), child.as_ptr(), 0);
+            }
             let made = ffi::av_hwdevice_ctx_create(
                 &mut context,
                 kind_of,
                 which
                     .as_ref()
                     .map_or(core::ptr::null(), |which| which.as_ptr()),
-                core::ptr::null_mut(),
+                options,
                 0,
             );
+            ffi::av_dict_free(&mut options);
             if made < 0 {
                 return Err(format!(
                     "`{kind}` did not open: {}",
@@ -1006,24 +1025,38 @@ impl Device {
 
     /// The surface format `codec` decodes to on this device, if it can.
     pub(crate) fn decodes(&self, codec: &ffmpeg::Codec) -> Option<format::Pixel> {
-        // SAFETY: the codec's static table of hardware configurations, read until it ends.
-        unsafe {
-            let mut at = 0;
-            loop {
-                let config = ffi::avcodec_get_hw_config(codec.as_ptr(), at);
-                if config.is_null() {
-                    return None;
-                }
-                if (*config).device_type == self.kind
-                    && (*config).methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as c_int
-                        != 0
-                {
-                    return Some(format::Pixel::from((*config).pix_fmt));
-                }
-                at += 1;
+        surface_on(codec, self.kind)
+    }
+}
+
+/// The surface format `codec` decodes to on a device of the libraries' type `kind`, if this build can.
+fn surface_on(codec: &ffmpeg::Codec, kind: ffi::AVHWDeviceType) -> Option<format::Pixel> {
+    // SAFETY: the codec's static table of hardware configurations, read until it ends.
+    unsafe {
+        let mut at = 0;
+        loop {
+            let config = ffi::avcodec_get_hw_config(codec.as_ptr(), at);
+            if config.is_null() {
+                return None;
             }
+            if (*config).device_type == kind
+                && (*config).methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as c_int != 0
+            {
+                return Some(format::Pixel::from((*config).pix_fmt));
+            }
+            at += 1;
         }
     }
+}
+
+/// Whether this build's `codec` has a way onto a device the libraries name `kind`: asked of it, no device opened.
+pub(crate) fn decodes_onto(codec: &ffmpeg::Codec, kind: &str) -> bool {
+    let Ok(named) = alloc::ffi::CString::new(kind) else {
+        return false;
+    };
+    // SAFETY: a lookup in the libraries' static table of device types by a string ended by a NUL.
+    let kind = unsafe { ffi::av_hwdevice_find_type_by_name(named.as_ptr()) };
+    kind != ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE && surface_on(codec, kind).is_some()
 }
 
 /// FFmpeg 8.1's `AVD3D11VADeviceContext`, as far as read here: the bindings carry no Direct3D header.
@@ -1520,6 +1553,15 @@ pub(crate) fn decode_on(
         (*context).opaque = ffi::AVPixelFormat::from(surface) as c_int as isize as *mut c_void;
         (*context).get_format = Some(pick_surface);
         (*context).extra_hw_frames = c_int::try_from(extra).unwrap_or(8);
+    }
+}
+
+/// Tells an encoder of pictures from memory which device to encode them on. Before it is opened.
+pub(crate) fn encode_on(encoder: &mut ffmpeg::encoder::video::Video, device: &Device) {
+    // SAFETY: the encoder's context is ours and not open yet; it takes a reference of its own to the device, which
+    // it gives up when it is closed.
+    unsafe {
+        (*encoder.as_mut_ptr()).hw_device_ctx = ffi::av_buffer_ref(device.context);
     }
 }
 

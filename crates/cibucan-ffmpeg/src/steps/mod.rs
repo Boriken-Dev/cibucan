@@ -3,16 +3,18 @@
 //! reference-counted packets and frames are the units: a unit holds a reference, a share is another, and nothing is
 //! copied on the way except where a picture leaves its device.
 //!
-//! What is offered is asked of the libraries this process loaded, at run time: an encoder or a device is offered
-//! only after it encoded or decoded a few pictures here ([`Library::found`]). Every edge joins with the engine's
-//! other edges (`joins = "ffmpeg"`), so neighbours the planner hands over as one stage run as one [`Pipeline`].
+//! What is offered is asked of the libraries this process loaded, at run time: a device or a hardware encoder is
+//! offered only after it encoded or decoded a few pictures here, and FFmpeg's own encoders as the build lists them,
+//! each proved when first asked for ([`Library::edges`]; [`Library::found`] proves everything). Every edge joins with
+//! the engine's other edges (`joins = "ffmpeg"`), so neighbours the planner hands over as one stage run as one
+//! [`Pipeline`].
 
 mod apart;
 mod colour;
 pub(crate) mod conversion;
 mod parts;
 mod pipeline;
-mod prove;
+pub(crate) mod prove;
 pub(crate) mod rules;
 pub mod sample;
 mod sets;
@@ -25,8 +27,8 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, OnceLock};
 
 use cibucan::guatiao::Map;
 use cibucan::guatiao::library::{Object, ProviderError};
@@ -47,6 +49,8 @@ pub use prove::{DEADLINE, PROVE, work_proof};
 pub use watch::{Doing, doing};
 pub use worker::{FINISHED, QUIET, WORDS, WorkerFlow, words_of, work_steps};
 
+use crate::hardware::{Api, Hardware};
+use crate::kept::Kept;
 use crate::library::Said;
 use crate::raw;
 use parts::{Asked, Decode, Encode, Part};
@@ -119,8 +123,11 @@ pub struct Proven {
     pub surfaces: Vec<String>,
 }
 
-/// Opens a device of a kind in this process.
-type Opener = fn(&str) -> Result<raw::Device, String>;
+/// Opens a device of a kind in this process: the one named, or the libraries' own choice.
+type Opener = fn(&str, Option<&str>) -> Result<raw::Device, String>;
+
+/// The run's option a whole chain's worker is told the host's named device by, as its id.
+pub(crate) const DEVICE_OPTION: &str = "device_node";
 
 /// A device that proved it decodes. It is opened in this process when a step here first uses it, once, under the
 /// proofs' deadline on a thread of its own: proved in the worker, it may still block here as a proof could.
@@ -132,18 +139,21 @@ pub struct DeviceFound {
     pub surface: String,
     /// The codecs it decoded here, by FFmpeg's names.
     pub decodes: Vec<String>,
+    /// Which one of its kind, when one was named.
+    which: Option<String>,
     device: OnceLock<Result<Arc<raw::Device>, String>>,
     open: Opener,
 }
 
 impl DeviceFound {
-    fn new(kind: &str, decodes: Vec<String>) -> DeviceFound {
+    fn new(kind: &str, which: Option<String>, decodes: Vec<String>) -> DeviceFound {
         DeviceFound {
             kind: kind.to_string(),
             surface: surface_of(kind),
             decodes,
+            which,
             device: OnceLock::new(),
-            open: |kind| raw::Device::open(kind, None),
+            open: raw::Device::open,
         }
     }
 
@@ -155,21 +165,26 @@ impl DeviceFound {
     /// The device, opened on first call within `deadline`; why it did not open, kept.
     fn opening(&self, deadline: Duration) -> Result<Arc<raw::Device>, String> {
         self.device
-            .get_or_init(|| open_within(self.open, &self.kind, deadline))
+            .get_or_init(|| open_within(self.open, &self.kind, self.which.clone(), deadline))
             .clone()
     }
 }
 
 /// Opens a device of `kind` with `open` on a thread of its own, waiting `deadline` for it: one that does not answer
 /// is left behind on its thread, holding what it held.
-fn open_within(open: Opener, kind: &str, deadline: Duration) -> Result<Arc<raw::Device>, String> {
+fn open_within(
+    open: Opener,
+    kind: &str,
+    which: Option<String>,
+    deadline: Duration,
+) -> Result<Arc<raw::Device>, String> {
     let (said, heard) = std::sync::mpsc::channel();
     let named = kind.to_string();
     std::thread::Builder::new()
         .name("cibucan FFmpeg device".to_string())
         .spawn(move || {
             let _doing = watch::doing(|| format!("opening the device `{named}`"));
-            let _ = said.send(open(&named));
+            let _ = said.send(open(&named, which.as_deref()));
         })
         .map_err(|why| format!("the device `{kind}` could not be opened: {why}"))?;
     match heard.recv_timeout(deadline) {
@@ -185,7 +200,7 @@ fn open_within(open: Opener, kind: &str, deadline: Duration) -> Result<Arc<raw::
     }
 }
 
-/// What this build and this machine have, found once for the process.
+/// What this build and this machine have.
 #[derive(Debug, Default)]
 pub struct Found {
     /// Codecs with a decoder.
@@ -200,10 +215,56 @@ pub struct Found {
     pub failed: Vec<String>,
 }
 
-/// What was found, once for the process: made by the first thread that asks, while the others wait for it.
-static FOUND: OnceLock<Result<Found, String>> = OnceLock::new();
+/// What was found, or why the libraries could not be started.
+type Finding = Arc<Result<Found, String>>;
 
-/// Where the candidates that are not FFmpeg's own code on the processor are proved.
+/// A candidate's proof is the one of who made it: the worker, or this process when `None`.
+type ProofBy = (Option<PathBuf>, Candidate);
+
+/// What a finding is of.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FindingOf {
+    /// Whether FFmpeg's own encoders were proved.
+    proved: bool,
+    named: Option<String>,
+    worker: Option<PathBuf>,
+    here: bool,
+}
+
+/// What was learned, each thing once: each candidate's proof, and what they come to, with why when something could
+/// not be asked. Two who ask at once cause one proof.
+#[derive(Debug, Default)]
+struct Known {
+    proofs: Kept<ProofBy, Proof>,
+    finds: Kept<FindingOf, (Finding, Option<String>)>,
+}
+
+/// What did not work of what a finding tried.
+#[derive(Debug, Default)]
+struct Refusals {
+    said: Vec<String>,
+    /// Why, when something could not be asked: what was found is then not all, and is not kept.
+    unasked: Option<String>,
+}
+
+impl Refusals {
+    fn take(&mut self, what: &str, proof: Proof) {
+        let why = match proof {
+            Proof::Yes => return,
+            Proof::No(why) => why,
+            Proof::Unasked(why) => {
+                self.unasked.get_or_insert_with(|| why.clone());
+                why
+            }
+        };
+        self.said.push(format!("{what}: {why}"));
+    }
+}
+
+/// The process's.
+static KNOWN: LazyLock<Arc<Known>> = LazyLock::new(Arc::default);
+
+/// Where candidates are proved.
 #[derive(Debug, Clone, Default)]
 enum Prover {
     /// In the worker program installed beside the running one, when there is one; else on threads.
@@ -215,13 +276,23 @@ enum Prover {
     Threads,
 }
 
-/// The engine's steps on its libraries. What they found is the process's, found once, unless the library was made
-/// to prove for itself ([`Library::proving`]) or to trust a host's edges ([`Library::for_edges`]).
+/// The engine's steps on its libraries. What they learned is the process's, each proof made once by each worker that
+/// is asked for it, unless the library was made to prove for itself ([`Library::proving`]) or to trust a host's edges ([`Library::for_edges`]).
 #[derive(Debug, Default)]
 pub struct Library {
-    own: Option<OnceLock<Result<Found, String>>>,
+    own: Option<Arc<Known>>,
     prover: Prover,
+    /// Whether FFmpeg's own encoders on the processor are proved in this process though there is a worker.
+    here: bool,
+    /// The device the host named: what runs on its kind is that one.
+    named: Option<Hardware>,
     deadline: Option<Duration>,
+    /// Everything, proved.
+    all: OnceLock<Finding>,
+    /// The same with FFmpeg's own encoders as the build lists them.
+    listed: OnceLock<Finding>,
+    /// The device named, opened in this process for an encoder.
+    opened: OnceLock<Result<Arc<raw::Device>, String>>,
     /// A test's candidates proved apart in place of the build's.
     #[cfg(test)]
     apart: Option<Vec<Candidate>>,
@@ -379,20 +450,17 @@ impl Library {
     ///
     /// Why the libraries could not be started, or a device an edge names could not be opened.
     pub fn for_edges(edges: &[String]) -> Result<Self, String> {
+        Library::for_edges_on(edges, None)
+    }
+
+    /// [`Library::for_edges`] where the host named a device.
+    pub(crate) fn for_edges_on(edges: &[String], named: Option<Hardware>) -> Result<Self, String> {
         started()?;
-        let mut found = Found::default();
-        for family in PICTURE_CODECS.iter().chain(&SOUND_CODECS) {
-            if parts::id_of(family)
-                .and_then(ffmpeg::decoder::find)
-                .is_some()
-            {
-                found.decodes.push((*family).to_string());
-            }
-        }
-        found.writes = CONTAINERS
-            .iter()
-            .map(|(essence, _)| essence.to_string())
-            .collect();
+        let library = Library {
+            named,
+            ..Library::default()
+        };
+        let mut found = listing();
         for edge in edges {
             if let Some(name) = edge.strip_prefix("encode.") {
                 let codec = encoder::find_by_name(name)
@@ -407,24 +475,21 @@ impl Library {
             } else if let Some(kind) = edge.strip_prefix("decode.").filter(|kind| *kind != "sound")
             {
                 // The worker's own process: a device that blocks here blocks the worker, which its host ends.
-                let device = DeviceFound::new(kind, Vec::new());
-                let opened = raw::Device::open(kind, None).map(Arc::new);
+                let which = library.which_of_kind(kind);
+                let opened = raw::Device::open(kind, which.as_deref()).map(Arc::new);
                 opened.clone()?;
+                let device = DeviceFound::new(kind, which, Vec::new());
                 let _ = device.device.set(opened);
                 found.devices.push(device);
             }
         }
-        let own = OnceLock::new();
-        let _ = own.set(Ok(found));
-        Ok(Self {
-            own: Some(own),
-            ..Self::default()
-        })
+        let _ = library.all.set(Arc::new(Ok(found)));
+        Ok(library)
     }
 
-    /// The process's library, whose candidates that are not FFmpeg's own code on the processor are proved in
-    /// `worker` when one is given, else as [`Library::default`] does: in the worker beside the running program, or
-    /// on threads. What the first library of the process to look found is every library's.
+    /// The process's library, whose candidates are proved in `worker` when one is given, else as
+    /// [`Library::default`] does: in the worker beside the running program, or on threads. What one library of the
+    /// process learned is every library's whose proofs the same worker makes.
     pub fn with_worker(worker: Option<PathBuf>) -> Self {
         Self {
             prover: worker.map_or(Prover::Beside, Prover::Worker),
@@ -432,35 +497,102 @@ impl Library {
         }
     }
 
-    /// A library that finds for itself, not the process's: each candidate that is not FFmpeg's own code on the
-    /// processor proved in `worker`, or on a thread of its own when `None`, within `deadline`.
+    /// A library that finds for itself, not the process's: each candidate proved in `worker`, or on a thread of its
+    /// own when `None`, within `deadline`.
     pub fn proving(worker: Option<PathBuf>, deadline: Duration) -> Self {
         Self {
-            own: Some(OnceLock::new()),
+            own: Some(Arc::default()),
             prover: worker.map_or(Prover::Threads, Prover::Worker),
             deadline: Some(deadline),
-            #[cfg(test)]
-            apart: None,
+            ..Self::default()
         }
     }
 
-    /// What this build and machine have: found on first call, by running each candidate, and kept. Each candidate
-    /// that is not FFmpeg's own code on the processor is proved apart under a deadline ([`DEADLINE`]).
+    /// The same, proving FFmpeg's own encoders in this process: where the host chose to convert in it.
+    #[must_use]
+    pub(crate) fn in_this_process(mut self) -> Self {
+        self.here = true;
+        self
+    }
+
+    /// The same, where the host named `device`.
+    #[must_use]
+    pub(crate) fn naming(mut self, device: Option<Hardware>) -> Self {
+        self.named = device;
+        self
+    }
+
+    /// Everything this build and machine have: each candidate proved, on first call, and kept. FFmpeg's own encoders
+    /// included, which takes the longest; [`Library::edges`] does not wait for them.
     ///
     /// # Errors
     ///
-    /// Why the libraries could not be started.
+    /// Why the libraries could not be started, or why something could not be asked (the worker does not run, no
+    /// process or thread could be started): nothing is kept then, and the next call asks again.
     pub fn found(&self) -> Result<&Found, String> {
-        let finding = || {
-            started()?;
-            Ok(find(self))
+        let finding = match self.all.get() {
+            Some(finding) => finding,
+            None => {
+                if let Some(why) = self.without_a_worker() {
+                    return Err(why);
+                }
+                let finding = self.finding(true)?;
+                self.all.get_or_init(|| finding)
+            }
         };
-        match &self.own {
-            Some(own) => own.get_or_init(finding),
-            None => FOUND.get_or_init(finding),
+        finding.as_ref().as_ref().map_err(Clone::clone)
+    }
+
+    /// Everything when it was already found; else the devices and hardware encoders proved, and FFmpeg's own
+    /// encoders as the build lists them.
+    fn listed(&self) -> Result<&Found, String> {
+        let finding = match self.all.get().or_else(|| self.listed.get()) {
+            Some(finding) => finding,
+            None => {
+                if let Some(why) = self.without_a_worker() {
+                    return Err(why);
+                }
+                let finding = self.finding(false)?;
+                self.listed.get_or_init(|| finding)
+            }
+        };
+        finding.as_ref().as_ref().map_err(Clone::clone)
+    }
+
+    /// Why the worker everything is proved in does not run, when that is where it is proved and it does not: said,
+    /// and not taken for a machine that has nothing. Nothing of it is kept.
+    fn without_a_worker(&self) -> Option<String> {
+        let worker = self.prover().filter(|_| !self.here)?;
+        prove::trouble_of(&worker, self.deadline.unwrap_or(DEADLINE))
+    }
+
+    /// What this library finds, or why something of it could not be asked.
+    fn finding(&self, proved: bool) -> Result<Finding, String> {
+        let of = FindingOf {
+            proved,
+            named: self.named.as_ref().map(Hardware::id),
+            worker: self.prover(),
+            here: self.here,
+        };
+        let make = || match started() {
+            Ok(()) => {
+                let (found, unasked) = find(self, proved);
+                (Arc::new(Ok(found)), unasked)
+            }
+            Err(why) => (Arc::new(Err(why)), None),
+        };
+        let (finding, unasked) = self
+            .known()
+            .finds
+            .get_unless(&of, make, |(_, unasked)| unasked.is_some());
+        match unasked {
+            Some(why) => Err(why),
+            None => Ok(finding),
         }
-        .as_ref()
-        .map_err(Clone::clone)
+    }
+
+    fn known(&self) -> &Known {
+        self.own.as_deref().unwrap_or_else(|| &KNOWN)
     }
 
     /// The worker candidates are proved in, if any.
@@ -470,6 +602,103 @@ impl Library {
                 .or_else(|| cibucan_kit::beside(crate::library::PACKED_WORKER)),
             Prover::Worker(worker) => Some(worker.clone()),
             Prover::Threads => None,
+        }
+    }
+
+    /// Each candidate's proof, in their order: those not yet made are made now, side by side where they share no
+    /// device, and no other.
+    pub(crate) fn proofs(&self, candidates: &[Candidate]) -> Vec<Proof> {
+        let known = self.known();
+        let deadline = self.deadline.unwrap_or(DEADLINE);
+        let worker = self.prover();
+        // FFmpeg's own encoders in this process are proved one at a time: together they hold the most memory.
+        let here = |candidate: &Candidate| self.proved_here(candidate, worker.as_deref());
+        let key = |candidate: &Candidate| self.proof_by(candidate, worker.as_deref());
+        let one = |candidate: &Candidate| {
+            let worker = worker.as_deref().filter(|_| !here(candidate));
+            known.proofs.get_unless(
+                &key(candidate),
+                || prove::prove(candidate, worker, deadline),
+                |proof| matches!(proof, Proof::Unasked(_)),
+            )
+        };
+        let (alone, together): (Vec<Candidate>, Vec<Candidate>) = candidates
+            .iter()
+            .filter(|candidate| known.proofs.peek(&key(candidate)).is_none())
+            .cloned()
+            .partition(&here);
+        let mut made: Vec<(Candidate, Proof)> = alone
+            .into_iter()
+            .map(|candidate| {
+                let proof = one(&candidate);
+                (candidate, proof)
+            })
+            .collect();
+        let proofs = prove::beside(&together, one);
+        made.extend(together.into_iter().zip(proofs));
+        candidates
+            .iter()
+            .map(|candidate| {
+                made.iter()
+                    .find(|(proved, _)| proved == candidate)
+                    .map(|(_, proof)| proof.clone())
+                    .or_else(|| known.proofs.peek(&key(candidate)))
+                    .unwrap_or_else(|| one(candidate))
+            })
+            .collect()
+    }
+
+    /// Whether `candidate` is proved in this process, where the worker is `worker`.
+    fn proved_here(&self, candidate: &Candidate, worker: Option<&Path>) -> bool {
+        matches!(candidate, Candidate::Encodes { name, .. } if !hardware_encoder(name))
+            && (self.here || worker.is_none())
+    }
+
+    fn proof_by(&self, candidate: &Candidate, worker: Option<&Path>) -> ProofBy {
+        let by = worker.filter(|_| !self.proved_here(candidate, worker));
+        (by.map(Path::to_path_buf), candidate.clone())
+    }
+
+    /// The proof of `candidate` as this library has it made, when it is made already.
+    fn proof_made(&self, candidate: &Candidate) -> Option<Proof> {
+        let key = self.proof_by(candidate, self.prover().as_deref());
+        self.known().proofs.peek(&key)
+    }
+
+    /// Whether `candidate`'s proof is made already.
+    pub(crate) fn proved(&self, candidate: &Candidate) -> bool {
+        self.proof_made(candidate).is_some()
+    }
+
+    /// Forgets a proof, so it is made again when next asked for.
+    pub(crate) fn forget(&self, candidate: &Candidate) {
+        let key = self.proof_by(candidate, self.prover().as_deref());
+        self.known().proofs.forget(&key);
+    }
+
+    /// The device of `api`'s kind the host named, if it did.
+    fn which_of(&self, api: Api) -> Option<String> {
+        let named = self.named.as_ref().filter(|named| named.api == api)?;
+        named.device.clone()
+    }
+
+    fn which_of_kind(&self, kind: &str) -> Option<String> {
+        let named = self.named.as_ref()?;
+        (named.api.hwaccel() == kind)
+            .then(|| named.device.clone())
+            .flatten()
+    }
+
+    fn which_of_encoder(&self, name: &str) -> Option<String> {
+        Api::of_encoder(name).and_then(|api| self.which_of(api))
+    }
+
+    /// The proof that the encoder `name` encodes.
+    fn proof_of(&self, name: &str, picture: bool) -> Candidate {
+        Candidate::Encodes {
+            name: name.to_string(),
+            picture,
+            which: self.which_of_encoder(name),
         }
     }
 
@@ -483,7 +712,7 @@ impl Library {
     /// proved itself, and why when it did not open.
     pub(crate) fn opened_device(&self, kind: &str) -> Result<Option<Arc<raw::Device>>, String> {
         let deadline = self.deadline.unwrap_or(DEADLINE);
-        let found = self.found()?;
+        let found = self.listed()?;
         found
             .devices
             .iter()
@@ -492,13 +721,82 @@ impl Library {
             .transpose()
     }
 
-    pub(crate) fn encodes_pictures(&self, name: &str) -> Option<bool> {
-        let found = self.found().ok()?;
-        found
-            .encoders
-            .iter()
-            .find(|proven| proven.name == name)
-            .map(|proven| proven.picture)
+    /// The device the host named for the encoder `name`, opened for it on first use: `None` when the libraries
+    /// choose.
+    pub(crate) fn device_for_encoder(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<raw::Device>>, String> {
+        let Some(which) = self.which_of_encoder(name) else {
+            return Ok(None);
+        };
+        let Some(api) = Api::of_encoder(name) else {
+            return Ok(None);
+        };
+        let deadline = self.deadline.unwrap_or(DEADLINE);
+        self.opened
+            .get_or_init(|| open_within(raw::Device::open, api.hwaccel(), Some(which), deadline))
+            .clone()
+            .map(Some)
+    }
+
+    /// Whether the device of `kind` that `which` names decodes `family`: one stream of it proved, and no other. Where
+    /// the family is not said, or nothing here makes a stream of it, whether the device decodes anything.
+    pub(crate) fn device_decodes(
+        &self,
+        kind: &str,
+        which: Option<&str>,
+        family: Option<&str>,
+    ) -> bool {
+        if started().is_err() {
+            return false;
+        }
+        let mut makers = makers();
+        let family = family.filter(|family| makers.iter().any(|(have, _)| have == family));
+        if let Some(all) = self.all.get()
+            && which == self.which_of_kind(kind).as_deref()
+        {
+            return all.as_ref().as_ref().is_ok_and(|all| {
+                all.devices.iter().any(|device| {
+                    device.kind == kind
+                        && family
+                            .is_none_or(|family| device.decodes.iter().any(|have| have == family))
+                })
+            });
+        }
+        makers.retain(|(have, _)| family.is_none_or(|family| family == *have));
+        let on = [(kind, which.map(str::to_string))];
+        let decodes = decoding(self, &mut Refusals::default(), &makers, &on);
+        decodes.iter().any(|families| !families.is_empty())
+    }
+
+    /// Whether the encoder `name` works here, proved now when it never was: whether it encodes pictures, or why
+    /// not.
+    pub(crate) fn encodes_pictures(&self, name: &str) -> Result<bool, String> {
+        if let Some(all) = self.all.get() {
+            let found = all.as_ref().as_ref().map_err(Clone::clone)?;
+            return found
+                .encoders
+                .iter()
+                .find(|proven| proven.name == name)
+                .map(|proven| proven.picture)
+                .ok_or_else(|| {
+                    let why = found.failed.iter().find(|why| why.contains(name));
+                    why.cloned()
+                        .unwrap_or_else(|| format!("no encoder `{name}` here"))
+                });
+        }
+        started()?;
+        let picture = PICTURE_ENCODERS.contains(&name);
+        let known = picture || SOUND_ENCODERS.contains(&name);
+        if !known || encoder::find_by_name(name).is_none() {
+            return Err(format!("no encoder `{name}` here"));
+        }
+        match self.proofs(&[self.proof_of(name, picture)]).pop() {
+            Some(Proof::Yes) => Ok(picture),
+            Some(Proof::No(why) | Proof::Unasked(why)) => Err(format!("`{name}`: {why}")),
+            None => Err(format!("`{name}` was not proved")),
+        }
     }
 
     pub(crate) fn part(
@@ -508,18 +806,19 @@ impl Library {
         asked: &Asked,
         wake: Wake,
     ) -> Result<alloc::boxed::Box<dyn Part>, ProviderError> {
-        self.found()
-            .map_err(|why| cibucan::error::not_found(&why))?;
+        started().map_err(|why| cibucan::error::not_found(&why))?;
         pipeline::part_of(self, edge, holds, asked, wake)
     }
 
-    /// The edges this build and machine have.
+    /// The edges this build and machine have. Devices and hardware encoders are proved first; FFmpeg's own encoders
+    /// are offered as the build lists them, and each is proved by the first run that asks for it: one that fails is
+    /// no edge afterwards.
     ///
     /// # Errors
     ///
     /// Never: a build without the libraries answers no edge and says why.
     pub fn edges(&self) -> Result<Edges, ProviderError> {
-        let found = match self.found() {
+        let found = match self.listed() {
             Ok(found) => found,
             Err(why) => {
                 return Ok(Edges {
@@ -529,9 +828,13 @@ impl Library {
                 });
             }
         };
+        let broken = |proven: &Proven| {
+            let proof = self.proof_of(&proven.name, proven.picture);
+            matches!(self.proof_made(&proof), Some(Proof::No(_)))
+        };
         Ok(Edges {
             step: "cibucan_ffmpeg".to_string(),
-            edges: edges_of(found),
+            edges: edges_of(found, broken),
             why: None,
         })
     }
@@ -546,7 +849,13 @@ impl Library {
     }
 }
 
-fn find(library: &Library) -> Found {
+/// Whether the encoder `name` of the libraries writes `family`.
+fn writes(name: &str, family: &str) -> bool {
+    encoder::find_by_name(name).is_some_and(|codec| codec.id().name() == family)
+}
+
+/// What takes no proof: the decoders the build has and the containers it writes.
+fn listing() -> Found {
     let mut found = Found::default();
     for family in PICTURE_CODECS.iter().chain(&SOUND_CODECS) {
         if parts::id_of(family)
@@ -563,13 +872,15 @@ fn find(library: &Library) -> Found {
             found.writes.push(essence.to_string());
         }
     }
-    let worker = library.prover();
-    let worker = worker.as_deref();
-    // FFmpeg's own encoders on the processor are proved here; the others apart, under a deadline.
-    let mut pictures: Vec<Unit> = (0..12)
-        .filter_map(|at| test_picture(320, 240, at))
-        .collect();
-    let picture_description = test_description(320, 240);
+    found
+}
+
+/// What `library` finds; FFmpeg's own encoders proved when `proved` says so, else as the build lists them. With it,
+/// why something could not be asked, when something could not.
+fn find(library: &Library, proved: bool) -> (Found, Option<String>) {
+    let mut found = listing();
+    let mut refused = Refusals::default();
+    let mut own = Vec::new();
     let mut apart = Vec::new();
     for (name, picture) in PICTURE_ENCODERS
         .iter()
@@ -588,55 +899,47 @@ fn find(library: &Library) -> Found {
         };
         if proven.hardware {
             apart.push(proven);
-            continue;
-        }
-        let _doing = watch::doing(|| format!("proving `{name}`"));
-        let proved = if picture {
-            let mut part = Encode::new(name, true, Asked::default());
-            let shares: Vec<Unit> = pictures.iter_mut().filter_map(Unit::share).collect();
-            match run_part(&mut part, &picture_description, shares) {
-                Ok((packets, _)) if !packets.is_empty() => Ok(()),
-                Ok(_) => Err("it gave nothing".to_string()),
-                Err(why) => Err(why),
-            }
         } else {
-            prove_sound(name)
-        };
-        match proved {
-            Ok(()) => found.encoders.push(proven),
-            Err(why) => found.failed.push(format!("`{name}`: {why}")),
+            own.push(proven);
         }
     }
-    let deadline = library.deadline.unwrap_or(DEADLINE);
+    if proved {
+        let candidates: Vec<Candidate> = own
+            .iter()
+            .map(|proven| library.proof_of(&proven.name, proven.picture))
+            .collect();
+        for (proven, proof) in own.into_iter().zip(library.proofs(&candidates)) {
+            match proof {
+                Proof::Yes => found.encoders.push(proven),
+                no => refused.take(&format!("`{}`", proven.name), no),
+            }
+        }
+    } else {
+        found.encoders = own;
+    }
     #[cfg(test)]
     if let Some(candidates) = &library.apart {
-        for (candidate, proof) in candidates
-            .iter()
-            .zip(prove::prove_beside(candidates, worker, deadline))
-        {
-            if let Proof::No(why) = proof {
-                found.failed.push(format!("{}: {why}", candidate.what()));
-            }
+        for (candidate, proof) in candidates.iter().zip(library.proofs(candidates)) {
+            refused.take(&candidate.what(), proof);
         }
-        return found;
+        found.failed = refused.said;
+        return (found, refused.unasked);
     }
-    // The rest apart, side by side where they share no device: the system's and vendors' encoders, and each device
+    // The rest side by side where they share no device: the system's and vendors' encoders, and each device
     // opening; then each device that opened decoding each codec; then each device's encoder taking its surfaces.
     let mut first: Vec<Candidate> = apart
         .iter()
-        .map(|proven| Candidate::Encodes {
-            name: proven.name.clone(),
-            picture: proven.picture,
-        })
+        .map(|proven| library.proof_of(&proven.name, proven.picture))
         .collect();
     first.extend(DEVICES.iter().map(|kind| Candidate::Opens {
         kind: (*kind).to_string(),
+        which: library.which_of_kind(kind),
     }));
-    let mut proofs = prove::prove_beside(&first, worker, deadline).into_iter();
+    let mut proofs = library.proofs(&first).into_iter();
     for (proven, candidate) in apart.into_iter().zip(&first) {
         match proofs.next() {
             Some(Proof::Yes) => found.encoders.push(proven),
-            Some(Proof::No(why)) => found.failed.push(format!("{}: {why}", candidate.what())),
+            Some(no) => refused.take(&candidate.what(), no),
             None => {}
         }
     }
@@ -644,53 +947,27 @@ fn find(library: &Library) -> Found {
     for (kind, candidate) in DEVICES.iter().zip(&first[first.len() - DEVICES.len()..]) {
         match proofs.next() {
             Some(Proof::Yes) => opened.push(*kind),
-            Some(Proof::No(why)) => found.failed.push(format!("{}: {why}", candidate.what())),
+            Some(no) => refused.take(&candidate.what(), no),
             None => {}
         }
     }
-    // A stream for a device to decode is made by FFmpeg's own encoder of its codec.
-    let makers: Vec<(&str, String)> = PICTURE_CODECS
+    let makers: Vec<(&str, Vec<String>)> = PICTURE_CODECS
         .iter()
         .filter_map(|family| {
-            let maker = found
+            let makers: Vec<String> = found
                 .encoders
                 .iter()
-                .find(|proven| proven.picture && !proven.hardware && proven.codec == *family)?;
-            Some((*family, maker.name.clone()))
+                .filter(|proven| proven.picture && !proven.hardware && proven.codec == *family)
+                .map(|proven| proven.name.clone())
+                .collect();
+            (!makers.is_empty()).then_some((*family, makers))
         })
         .collect();
-    let decoding: Vec<Candidate> = opened
+    let on: Vec<(&str, Option<String>)> = opened
         .iter()
-        .flat_map(|kind| {
-            makers.iter().map(|(family, maker)| Candidate::Decodes {
-                kind: (*kind).to_string(),
-                family: (*family).to_string(),
-                maker: maker.clone(),
-            })
-        })
+        .map(|kind| (*kind, library.which_of_kind(kind)))
         .collect();
-    let mut decodes: Vec<Vec<(String, String)>> = alloc::vec![Vec::new(); opened.len()];
-    for (candidate, proof) in decoding
-        .iter()
-        .zip(prove::prove_beside(&decoding, worker, deadline))
-    {
-        let Candidate::Decodes {
-            kind,
-            family,
-            maker,
-        } = candidate
-        else {
-            continue;
-        };
-        match proof {
-            Proof::Yes => {
-                if let Some(at) = opened.iter().position(|opened| opened == kind) {
-                    decodes[at].push((family.clone(), maker.clone()));
-                }
-            }
-            Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
-        }
-    }
+    let decodes = decoding(library, &mut refused, &makers, &on);
     // Proved apart; opened here only when a step here first uses it.
     let hardware: Vec<String> = found
         .encoders
@@ -707,13 +984,11 @@ fn find(library: &Library) -> Found {
                 kind: (*kind).to_string(),
                 maker: maker.clone(),
                 encoder: encoder.clone(),
+                which: library.which_of_kind(kind),
             })
         })
         .collect();
-    for (candidate, proof) in taking
-        .iter()
-        .zip(prove::prove_beside(&taking, worker, deadline))
-    {
+    for (candidate, proof) in taking.iter().zip(library.proofs(&taking)) {
         let Candidate::Takes { kind, encoder, .. } = candidate else {
             continue;
         };
@@ -727,7 +1002,7 @@ fn find(library: &Library) -> Found {
                     proven.surfaces.push(surface_of(kind));
                 }
             }
-            Proof::No(why) => found.failed.push(format!("{}: {why}", candidate.what())),
+            no => refused.take(&candidate.what(), no),
         }
     }
     for (kind, decodes) in opened.into_iter().zip(decodes) {
@@ -736,10 +1011,82 @@ fn find(library: &Library) -> Found {
         }
         found.devices.push(DeviceFound::new(
             kind,
+            library.which_of_kind(kind),
             decodes.into_iter().map(|(family, _)| family).collect(),
         ));
     }
-    found
+    found.failed = refused.said;
+    (found, refused.unasked)
+}
+
+/// FFmpeg's own encoders of pictures the build has, by the codec each writes: what makes a device a stream to decode.
+fn makers() -> Vec<(&'static str, Vec<String>)> {
+    PICTURE_CODECS
+        .iter()
+        .filter_map(|family| {
+            let makers: Vec<String> = PICTURE_ENCODERS
+                .iter()
+                .filter(|name| !hardware_encoder(name) && writes(name, family))
+                .map(ToString::to_string)
+                .collect();
+            (!makers.is_empty()).then_some((*family, makers))
+        })
+        .collect()
+}
+
+/// For each device in `on`, by its kind and which of it, the families of `makers` it decodes, each with the encoder
+/// that made its stream. A family the build's decoder has no way onto that kind for takes no proof.
+fn decoding(
+    library: &Library,
+    refused: &mut Refusals,
+    makers: &[(&str, Vec<String>)],
+    on: &[(&str, Option<String>)],
+) -> Vec<Vec<(String, String)>> {
+    let mut decodes: Vec<Vec<(String, String)>> = alloc::vec![Vec::new(); on.len()];
+    let mut trying: Vec<(usize, &str, &[String])> = Vec::new();
+    for (at, (kind, _)) in on.iter().enumerate() {
+        for (family, makers) in makers {
+            let decoder = parts::id_of(family).and_then(ffmpeg::decoder::find);
+            if decoder.is_some_and(|codec| raw::decodes_onto(&codec, kind)) {
+                trying.push((at, *family, makers.as_slice()));
+            } else {
+                refused.said.push(format!(
+                    "`{kind}` decoding `{family}`: the libraries have no way to"
+                ));
+            }
+        }
+    }
+    while !trying.is_empty() {
+        let candidates: Vec<Candidate> = trying
+            .iter()
+            .map(|(at, family, makers)| Candidate::Decodes {
+                kind: on[*at].0.to_string(),
+                family: (*family).to_string(),
+                maker: makers[0].clone(),
+                which: on[*at].1.clone(),
+            })
+            .collect();
+        let proofs = library.proofs(&candidates);
+        let mut again = Vec::new();
+        for ((at, family, makers), (candidate, proof)) in
+            trying.into_iter().zip(candidates.iter().zip(proofs))
+        {
+            match proof {
+                Proof::Yes => decodes[at].push((family.to_string(), makers[0].clone())),
+                // An encoder only listed may be what failed: the next one makes the stream then.
+                Proof::No(_)
+                    if makers.len() > 1
+                        && library.proofs(&[library.proof_of(&makers[0], true)])
+                            != [Proof::Yes] =>
+                {
+                    again.push((at, family, &makers[1..]));
+                }
+                no => refused.take(&candidate.what(), no),
+            }
+        }
+        trying = again;
+    }
+    decodes
 }
 
 /// Encodes a second of a tone.
@@ -855,8 +1202,8 @@ fn of_medium(form: &str, what: &str) -> Input {
     Input::of(form).accepting(Limit::exactly("medium", what))
 }
 
-/// The edges of what was found.
-fn edges_of(found: &Found) -> Vec<Edge> {
+/// The edges of what was found, without the encoders `broken` says failed since.
+fn edges_of(found: &Found, broken: impl Fn(&Proven) -> bool) -> Vec<Edge> {
     let mut edges = Vec::new();
     let essences: Vec<&str> = CONTAINERS.iter().map(|(essence, _)| *essence).collect();
     edges.push(edge(
@@ -963,7 +1310,7 @@ fn edges_of(found: &Found) -> Vec<Edge> {
         0.1,
         true,
     ));
-    for proven in &found.encoders {
+    for proven in found.encoders.iter().filter(|proven| !broken(proven)) {
         let (takes, cost) = if proven.picture {
             (
                 Input {

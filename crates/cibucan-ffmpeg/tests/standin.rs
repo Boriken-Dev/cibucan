@@ -315,3 +315,33 @@ fn nothing_of_an_items_text_reaches_a_command_line() {
         "{conversion:?}"
     );
 }
+
+#[test]
+fn a_program_that_does_not_answer_is_ended_within_its_time_and_says_what_was_asked() {
+    cibucan::testing::within(120, || {
+        std::thread::scope(|scope| {
+            // A question it is asked of itself.
+            scope.spawn(|| {
+                let (_folder, program) =
+                    standin("hangs-asked", &format!("{BUILD}hangs=-encoders\n"));
+                let abilities = provider(&program, |_| {}).abilities().expect("an answer");
+                let why = abilities.why.expect("why");
+                assert!(why.contains("-hide_banner -encoders` did not end"), "{why}");
+            });
+            // A trial of a device.
+            scope.spawn(|| {
+                let (_folder, program) =
+                    standin("hangs-tried", &format!("{BUILD}hangs=h264_nvenc\n"));
+                let abilities = provider(&program, |_| {}).abilities().expect("an answer");
+                let failed = &abilities.failed[0];
+                assert_eq!(failed.tried, "encode h264");
+                assert!(
+                    failed.reason.contains("-c:v h264_nvenc")
+                        && failed.reason.contains("did not end"),
+                    "{}",
+                    failed.reason
+                );
+            });
+        });
+    });
+}

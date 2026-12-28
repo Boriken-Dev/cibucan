@@ -62,6 +62,16 @@ impl Api {
         }
     }
 
+    /// The API whose encoder FFmpeg names `encoder`, when it is a device's.
+    #[cfg(feature = "library")]
+    pub(crate) fn of_encoder(encoder: &str) -> Option<Api> {
+        let (_, suffix) = encoder.rsplit_once('_')?;
+        match suffix {
+            "nvenc" => Some(Api::Cuda),
+            other => Api::named(other),
+        }
+    }
+
     /// Its encoder of `codec`, by FFmpeg's name.
     pub fn encoder(self, codec: &str) -> Option<&'static str> {
         Some(match (self, codec) {
@@ -91,6 +101,16 @@ impl Api {
     pub fn keeps_frames(self) -> bool {
         matches!(self, Api::Vaapi | Api::Cuda | Api::Qsv | Api::VideoToolbox)
     }
+}
+
+/// Why `which` names no device here: a render node that is not there, or neither a node nor a number.
+pub(crate) fn no_such_device(which: &str) -> Option<String> {
+    if which.starts_with('/') {
+        let absent = !std::path::Path::new(which).exists();
+        return absent.then(|| format!("there is no render node `{which}` here"));
+    }
+    let number = which.parse::<u32>().is_ok();
+    (!number).then(|| format!("`{which}` is neither a render node nor a device's number"))
 }
 
 /// One device.

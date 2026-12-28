@@ -32,6 +32,7 @@ use super::pipeline::Place;
 use super::rules::Clock;
 use super::{picture_property, sound_property};
 use crate::arguments::{Keyframes, audio_encoder, system_decoders, system_encoders};
+use crate::hardware::Api;
 use crate::library::{Conversion, Encoding, Picture, Sound, own_encoder};
 use crate::media::container;
 use crate::raw;
@@ -186,6 +187,23 @@ fn encoders_of(encoding: &Encoding) -> Vec<&str> {
     systems.filter(|_| encoding.system).chain(own).collect()
 }
 
+/// `encode` on the device `encoding` names, where its encoder is told one by the device it is given.
+fn on_its_device(encode: Encode, encoding: &Encoding) -> Result<Encode, String> {
+    let Some(device) = &encoding.device else {
+        return Ok(encode);
+    };
+    let told = ["_qsv", "_nvenc"]
+        .iter()
+        .any(|suffix| device.encoder.ends_with(suffix));
+    match (Api::of_encoder(&device.encoder), &device.which) {
+        (Some(api), Some(which)) if told => {
+            let opened = raw::Device::open(api.hwaccel(), Some(which))?;
+            Ok(encode.on(Arc::new(opened)))
+        }
+        _ => Ok(encode),
+    }
+}
+
 /// What the picture of `encoding` is held to: upright, eight bits and 4:2:0, which every player of it decodes, laid
 /// out as its encoder takes it.
 fn holds_of(encoding: &Encoding) -> Vec<Limit> {
@@ -275,7 +293,7 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                     filter = filter.in_its_first_size();
                 }
                 let filtered = parts.after(decoded, "filter.picture", filter);
-                let encode = Encode::trying(&names, true, asked);
+                let encode = on_its_device(Encode::trying(&names, true, asked), encoding)?;
                 #[cfg(test)]
                 let encode = tests::standing_in(encode, encoding);
                 joined.push(parts.after(filtered, "encode", encode));
@@ -287,7 +305,7 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                 *sound = (blank, 1);
                 let names = encoders_of(encoding);
                 let asked = asked_of_picture(conversion, encoding, None);
-                let encode = Encode::trying(&names, true, asked);
+                let encode = on_its_device(Encode::trying(&names, true, asked), encoding)?;
                 joined.push(parts.after((blank, 0), "encode", encode));
             }
         }

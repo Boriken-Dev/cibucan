@@ -19,7 +19,7 @@ impl FfmpegConverter {
     pub fn new(config: FfmpegConfig) -> Self;     // runs nothing; never fails
     pub fn mode(&self) -> &'static str;           // "worker" | "library" | "command" | "none"
     pub fn running(&self) -> u32;
-    pub fn devices(&self) -> Vec<String>;         // ids of the devices that proved themselves
+    pub fn devices(&self) -> Vec<String>;         // ids of the devices that prove themselves; proves every one first
 }
 impl TryFrom<FfmpegConfig> for FfmpegConverter;   // checks hardware, devices, sound_tracks, mode
 pub struct FfmpegConfig {
@@ -33,10 +33,12 @@ pub struct DeviceBound { device: String, at_once: Option<u32> }
 pub const SOFTWARE: &str = "software";
 ```
 
-- `abilities()`: on first call asks the build (`-version`, `-hwaccels`, `-encoders`, `-decoders`, or the libraries
-  when there is no program). In the modes `worker` and `library` the devices are those `Library::found()` proved, the
-  default one of each `Api`; the command, when allowed, proves the other candidates with a second of a test picture
-  per codec. Failures go to `Abilities::failed` and are kept. No FFmpeg: no ability, `why` says so; `open` is `not found`.
+- `abilities()`: asks the build once (`-version`, `-hwaccels`, `-encoders`, `-decoders`, or the libraries when there
+  is no program), then proves every device for every picture codec, which takes its time; `devices()` and `edges()`
+  do too. On the libraries the devices are the default one of each `Api`, those the config's `devices` bound and the
+  chosen one; the command, when allowed, proves what the libraries do not have, with a second of a test picture per
+  codec. Failures go to `Abilities::failed` and are kept (not what could only not be asked, below). No FFmpeg: no
+  ability, `why` says so; `open` is `not found`.
 - Abilities: `video/*` to `video/mp2t`, `video/mp4`, `video/x-matroska`, lossless and converting (every well-known
   limit), and sound alone to `audio/mpeg` and `audio/aac`. `seek` is `by_input`: a `Spec::range` is refused; give
   the input from the time and say where with `StreamSpec::starts_at_ms`.
@@ -45,6 +47,52 @@ pub const SOFTWARE: &str = "software";
   is not offered again, nor one that was quiet for `quiet_ms`. A device the libraries proved converts on them, in
   the worker in both modes where there is one. `Spec::device = "software"` keeps it off devices and off the system codecs.
 - Device ids: `cuda:N`, `vaapi:<render node>`, `qsv:<render node or adapter>`, `videotoolbox`, `mf`, `mediacodec`.
+- A device that is named, by the config's `hardware` or by `Spec::device` (there any render node), is the one the
+  libraries, the worker and the command open; a render node that is not there is refused saying so, and nothing is
+  asked of it. Another device that only `Spec::device` names (`cuda:1`, a Quick Sync adapter's number) is proved on
+  the libraries only when the config's `devices` lists it. From memory the libraries encode with NVENC and Quick
+  Sync, not VAAPI: on a VAAPI node they decode (in a chain of steps) and the command encodes.
+
+## What is proved, and when
+
+- `new()` proves nothing. `open()` waits only for what its conversion may run on: the encoder of the one codec it
+  encodes, on the asked device or else on each. A copy, or `device = "software"`, proves nothing, and FFmpeg's own
+  encoders are not proved for a byte session. Before a device decodes, one proof more: that it decodes the input's
+  codec. With the command allowed, a device whose codec the libraries refuse and the command takes is tried on the
+  libraries for the other codecs, since one they have for any is not the command's.
+- A chain of steps proves each encoder it names before it starts.
+- Each proof is made once in the process by whoever is asked for it, a worker or this process's threads, and kept:
+  two who ask at once wait for one, and engines with the same worker share it. One worker's answer is never taken for
+  another's, so engines with different workers each prove for themselves.
+- What could not be asked (the worker does not run or did not start, no thread) is not kept, and is asked again. It is
+  said meanwhile: `Abilities::failed` names the device, the codec and why; `Library::found()` is that error, and
+  `edges()` has none, with it as `why`.
+- A device that refuses a codec while a conversion of this engine runs on it may be full (NVENC's sessions): the
+  refusal stands while the device is in use and is asked again once, when it is free.
+- In mode `worker` every proof is a process of the worker's: nothing of it is loaded or held in the host's process,
+  and nothing it writes reaches the host's standard error or output. One that dies or does not answer within
+  `steps::DEADLINE` is that candidate's no, with why.
+- In mode `library` the host chose its own process: FFmpeg's own encoders are proved there, one at a time and only
+  those asked for (a chain's, or all by `Library::found()`). The memory a proof takes stays with the process, 150 to
+  270 MB for all of them as measured on x86-64 Linux, most of it SVT-AV1's, which also writes to standard error.
+  Devices and hardware encoders are proved in the worker where there is one, else on threads.
+- What the machine has is answered at any time, at start too, with no conversion running: `abilities()`, `devices()`,
+  `Library::found()`, `edges()`. A host that would have the waiting over before the first conversion asks then; a
+  conversion asked for meanwhile waits for its own proofs alone, one under way shared.
+
+## A worker that cannot be used
+
+A worker that was wanted and is not there, or does not start, is said as that, with why, and never answers as a
+machine that has nothing. It is wanted when `worker` names one, in mode `worker`, and with no mode said.
+
+- Not there: `TryFrom<FfmpegConfig>` refuses a named one, or mode `worker`, with the path, or with every path looked
+  at beside the running program. `new()` never fails: `Abilities::why` says the same.
+- Does not start (it cannot be spawned, or ends without answering even when asked nothing of a device): in mode
+  `worker` with no command, `Abilities` has no ability and `why` names the program, its exit status and its last line
+  of standard error; `edges()` has none and the same `why`; `Library::found()` is that error; `devices()` is empty.
+  Nothing of it is kept: it is asked again.
+- Where something else converts (mode `library`, the command, or no mode said and no worker found, which converts in
+  the host's process), the abilities are offered and `Abilities::failed` has one entry of device `worker` saying it.
 
 ## Steps on the libraries (feature `library`)
 
@@ -62,20 +110,22 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 | `encode.<encoder>` | pictures (on the surfaces it proved it takes) or sound | packets; `bit_rate` held, and for pictures held anew while it runs |
 | `join.<type>`, `join2.<type>` | one track, or a picture and a sound track | `bytes` of that container |
 
-- `Library::found()` asks the libraries this process loaded, once a process (one thread finds, the others wait):
-  decoders; containers it can write; each encoder in turn encodes 12 test pictures or a second of sound; each device
-  kind in `DEVICES` decodes a stream an encoder just made, and each hardware encoder is tried on its surfaces. Only
-  what worked is an edge; the rest is in `Found::failed`. `Library::for_edges(edges)` trusts edges a host already
-  chose (the worker's way: proving again costs seconds).
-- A candidate that is not FFmpeg's own code on the processor (a device, a hardware encoder, its surfaces) is proved
-  apart, one a process, in the worker (`prove encodes|opens|decodes|takes ...`, beside `steps`), side by side when
-  they share no device (four at most; their answers kept in their order), under `DEADLINE`
-  (10 s); one that does not answer is ended, left out, and `Found::failed` says it did not answer. With no worker it
-  is proved on a thread under the same deadline, and a thread that does not answer is left behind, holding what it
-  held. `Library::with_worker(path)` names the worker; `Library::proving(worker, deadline)` finds for itself alone.
-  Finding opens no device in the host's process: a device is opened there when a step of this process first uses
-  it, once, under the same deadline on a thread of its own (`DeviceFound::opened` says whether it was); one that
-  does not open then fails the run that uses it in words, and every later one with the same words.
+- `Library::found()` asks the libraries this process loaded, and proves everything: each encoder encodes 12 test
+  pictures or a second of sound; each device kind in `DEVICES` opens, decodes a stream an encoder just made (only of
+  the codecs the build's decoder has a way to on that kind) and each hardware encoder is tried on its surfaces. Only
+  what worked is in `Found`; the rest is in `Found::failed`.
+- `Library::edges()` proves the devices and hardware encoders only: FFmpeg's own encoders are offered as the build
+  lists them, each proved by the first run that asks, and one that fails is no edge afterwards.
+  `Library::for_edges(edges)` trusts edges a host already chose (the worker's way).
+- Each candidate is proved apart, one a process, in the worker (`prove encodes|opens|decodes|takes ...`, the device
+  named last when one is, beside `steps`), side by side when they share no device (four at most; their answers kept
+  in their order), under `DEADLINE` (10 s); one that does not answer is ended, left out, and `Found::failed` says it
+  did not answer. With no worker it is proved on a thread under the same deadline, and a thread that does not answer
+  is left behind, holding what it held. `Library::with_worker(path)` names the worker;
+  `Library::proving(worker, deadline)` finds for itself alone. Finding opens no device in the host's process: a
+  device is opened there when a step of this process first uses it, once, under the same deadline on a thread of its
+  own (`DeviceFound::opened` says whether it was); one that does not open then fails the run that uses it in words,
+  and every later one with the same words.
 - Every packet and picture unit holds one of the libraries' references; `share` adds one. A device's picture keeps
   its frame pool alive; a decoder holds at least two pictures in flight.
 - The live contract, by part:
@@ -235,6 +285,9 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
   `encoder_arguments()`, `proof(encoder)`; `Api::{name, named, hwaccel, encoder, keeps_frames}`, `APIS`.
 - `Ffmpeg::new(program)`, `program()`, `version()`, `hwaccels()`, `encoder_names()`, `capabilities()`,
   `proves(&Hardware, encoder) -> Result<(), String>`; `parse_codecs`, `parse_hwaccels`, `render_devices`, `license_of`.
+  Each question to the program ends within `QUESTION` (10 s) and each trial of a device within `TRIAL` (20 s): past
+  that the program is ended with what it started (`cibucan_kit::output_within`), and the error says which command did
+  not end.
 - `library::Conversion::{of, can_be_made, encoders, words, from_words, run}`, `library::Tracks`, `library::work`,
   `library::capabilities`, `library::say`, `WORKER`, `PACKED_WORKER` (feature `library`).
 

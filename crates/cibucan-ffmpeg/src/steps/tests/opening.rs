@@ -13,19 +13,18 @@ use super::super::{DeviceFound, Found, Library, Pipeline};
 
 /// A library that found one device of `kind`, opened by `open`, within a second.
 fn with_device(kind: &str, open: super::super::Opener) -> Library {
-    let mut device = DeviceFound::new(kind, alloc::vec!["h264".to_string()]);
+    let mut device = DeviceFound::new(kind, None, alloc::vec!["h264".to_string()]);
     device.open = open;
     let found = Found {
         devices: alloc::vec![device],
         ..Found::default()
     };
-    let own = std::sync::OnceLock::new();
-    let _ = own.set(Ok(found));
-    Library {
-        own: Some(own),
+    let library = Library {
         deadline: Some(Duration::from_secs(1)),
         ..Library::default()
-    }
+    };
+    let _ = library.all.set(Arc::new(Ok(found)));
+    library
 }
 
 fn decode_on(kind: &str) -> Open {
@@ -39,7 +38,7 @@ fn decode_on(kind: &str) -> Open {
 #[test]
 fn a_device_that_does_not_open_in_its_deadline_fails_the_run_that_uses_it_in_words() {
     cibucan::testing::within(60, || {
-        let library = with_device("d3d11va", |_| {
+        let library = with_device("d3d11va", |_, _| {
             loop {
                 std::thread::park();
             }
@@ -67,7 +66,7 @@ fn a_device_that_does_not_open_in_its_deadline_fails_the_run_that_uses_it_in_wor
 
 #[test]
 fn a_device_that_refuses_to_open_says_why() {
-    let library = with_device("d3d11va", |_| Err("no adapter".to_string()));
+    let library = with_device("d3d11va", |_, _| Err("no adapter".to_string()));
     let refused = Pipeline::open(&library, &decode_on("d3d11va"), Arc::new(|| {}))
         .expect_err("the device does not open");
     assert!(
@@ -92,5 +91,24 @@ fn a_device_proved_here_is_opened_when_a_step_first_uses_it_and_once() {
         assert!(found.devices[0].opened());
         let second = library.device(&kind).expect("it is open");
         assert!(Arc::ptr_eq(&first, &second), "opened once");
+    });
+}
+
+#[test]
+fn on_threads_of_this_process_only_what_is_asked_for_is_proved() {
+    cibucan::testing::within(600, || {
+        let library = Library::proving(None, super::super::DEADLINE);
+        let proved = |name: &str| library.proved(&library.proof_of(name, true));
+        let edges = library.edges().expect("edges").edges;
+        if !edges.iter().any(|edge| edge.name == "encode.mpeg4") {
+            eprintln!("the libraries here lack `mpeg4`");
+            return;
+        }
+        assert!(edges.iter().any(|edge| edge.name == "encode.mpeg2video"));
+        // Listed, and not proved to be.
+        assert!(!proved("mpeg4"));
+        assert_eq!(library.encodes_pictures("mpeg4"), Ok(true));
+        assert!(proved("mpeg4"));
+        assert!(library.found().expect("found").encoders.len() > 1);
     });
 }

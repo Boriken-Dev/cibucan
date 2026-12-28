@@ -3183,6 +3183,8 @@ pub(crate) struct Encode {
     names: Vec<String>,
     picture: bool,
     asked: Asked,
+    /// The device it encodes pictures from memory on; `None` where the libraries choose.
+    device: Option<Arc<raw::Device>>,
     input: Option<Map>,
     encoder: Option<Encoder>,
     /// Pictures in a format the encoder does not take, or sound in blocks it does not take, go through this first.
@@ -3275,6 +3277,7 @@ impl Encode {
             names: names.iter().map(ToString::to_string).collect(),
             picture,
             asked,
+            device: None,
             input: None,
             encoder: None,
             convert: None,
@@ -3303,6 +3306,13 @@ impl Encode {
             timing: Timing::new("encode"),
             converting: Timing::new("copy"),
         }
+    }
+
+    /// The same, encoding on `device`.
+    #[must_use]
+    pub(crate) fn on(mut self, device: Arc<raw::Device>) -> Encode {
+        self.device = Some(device);
+        self
     }
 
     /// Opens the first of its encoders that opens for pictures like `frame`; the last says why none did.
@@ -3358,6 +3368,9 @@ impl Encode {
         // The system's encoders name planar formats they do not take from memory: NV12 is what they do. Android's
         // takes the two colours in one plane, as a device's memory has them.
         let system = self.name.ends_with("_mf") || self.name.ends_with("_mediacodec");
+        if let Some(device) = self.device.as_ref().filter(|_| !on_device) {
+            raw::encode_on(&mut made, device);
+        }
         let format = if on_device {
             raw::encode_from_surfaces(&mut made, frame);
             frame.format()
