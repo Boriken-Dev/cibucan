@@ -18,7 +18,10 @@ use cibucan::unit::{Batch, Unit};
 
 use super::Library;
 use super::colour::Colour;
-use super::parts::{Asked, Decode, Download, Encode, Filter, Join, Part, Split, Timing, Wake};
+use super::parts::{
+    Asked, Decode, Download, Encode, Filter, Join, Part, Reading, Split, Timing, Tracks, Wake,
+};
+use super::subtitles::Cues;
 
 /// Units a run holds ready on each output.
 const READY: usize = 16;
@@ -161,8 +164,36 @@ impl Pipeline {
             one_sound: false,
         };
         let mut parts: Vec<Box<dyn Part>> = Vec::new();
+        // The one subtitle track a split is to give, for `cues`.
+        let text_track = match open.options.get("text_track") {
+            None => None,
+            Some(_) if !open.edges.iter().any(|edge| edge == "split") => {
+                return Err(cibucan::error::bad_value(
+                    "`text_track` is for a run that begins with `split`",
+                ));
+            }
+            Some(value) => Some(
+                u64::from_value(value)
+                    .ok()
+                    .and_then(|number| u32::try_from(number).ok())
+                    .ok_or_else(|| {
+                        cibucan::error::bad_value(
+                            "`text_track` is a number, from 0 among the subtitle tracks",
+                        )
+                    })?,
+            ),
+        };
         for edge in &open.edges {
-            parts.push(library.part(edge, &holds, &asked, Arc::clone(&wake))?);
+            parts.push(match text_track {
+                Some(number) if edge == "split" => {
+                    let reading = Reading {
+                        tracks: Tracks::Text(number),
+                        ..Reading::default()
+                    };
+                    Box::new(Split::with(Arc::clone(&wake), reading)?) as Box<dyn Part>
+                }
+                _ => library.part(edge, &holds, &asked, Arc::clone(&wake))?,
+            });
         }
         if parts.is_empty() {
             return Err(cibucan::error::bad_value("a run of no edges"));
@@ -735,6 +766,9 @@ pub(crate) fn part_of(
     let unknown = || cibucan::error::unsupported(&format!("no edge `{edge}` here"));
     if edge == "split" {
         return Ok(Box::new(Split::start(wake)?));
+    }
+    if edge == "cues" {
+        return Ok(Box::new(Cues::new()));
     }
     if edge == "decode" || edge == "decode.sound" {
         return Ok(Box::new(Decode::new(None)));

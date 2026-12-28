@@ -18,6 +18,7 @@ pub(crate) mod prove;
 pub(crate) mod rules;
 pub mod sample;
 mod sets;
+mod subtitles;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -36,7 +37,7 @@ use cibucan::model::{Cost, Edge, Edges, Input, Limit, Need, Open, Output, compar
 use cibucan::unit::Unit;
 use cibucan::{BYTES, into_run};
 use cibucan_media::formats::medium;
-use cibucan_media::forms::{PACKETS, PICTURE, PictureDescription, SAMPLES, TimeBase, layout};
+use cibucan_media::forms::{CUES, PACKETS, PICTURE, PictureDescription, SAMPLES, TimeBase, layout};
 use ffmpeg::{encoder, format, frame};
 use ffmpeg_next as ffmpeg;
 
@@ -1373,6 +1374,7 @@ fn edges_of(found: &Found, broken: impl Fn(&Proven) -> bool) -> Vec<Edge> {
             false,
         ));
     }
+    edges.extend(subtitles::edge());
     edges
 }
 
@@ -1382,14 +1384,16 @@ pub fn forms_of(edges: &[String]) -> (&'static str, &'static str) {
     let last = edges.last().map(String::as_str).unwrap_or_default();
     let takes = if first == "split" {
         BYTES
-    } else if first.starts_with("decode") || first.starts_with("join") {
+    } else if first.starts_with("decode") || first.starts_with("join") || first == "cues" {
         PACKETS
     } else if first.contains("sound") {
         SAMPLES
     } else {
         PICTURE
     };
-    let gives = if last.starts_with("join") {
+    let gives = if last == "cues" {
+        CUES
+    } else if last.starts_with("join") {
         BYTES
     } else if last == "split" || last.starts_with("encode") {
         PACKETS

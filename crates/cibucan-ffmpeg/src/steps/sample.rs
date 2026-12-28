@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use cibucan::guatiao::Map;
+use cibucan::guatiao::{Bytes, Map};
 use cibucan::unit::{Unit, unit_of_vec};
 use cibucan_media::formats::medium;
 use cibucan_media::forms::{
@@ -18,6 +18,7 @@ use super::Library;
 use super::colour::Colour;
 use super::parts::{Asked, Decode, Encode, Join, Part, Split};
 use crate::raw;
+use crate::raw::subtitles::{Bitmap, Encoder, Rect};
 
 /// What to make.
 #[derive(Debug, Clone)]
@@ -268,6 +269,126 @@ fn seconds(at: i64, time_base: TimeBase) -> f64 {
 /// No encoder of H.264 here (or the one named), an encoder that refuses what is asked (10 bits, a speaker
 /// layout), said in words; or the libraries failed.
 pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
+    make_with(library, sample, Vec::new())
+}
+
+/// A picture of a subtitle to draw.
+#[derive(Debug, Clone, Default)]
+pub struct Drawn {
+    /// Its left edge on the canvas.
+    pub x: u32,
+    /// Its top edge.
+    pub y: u32,
+    /// Its width.
+    pub width: u32,
+    /// Its height.
+    pub height: u32,
+    /// Its colours as red, green, blue and alpha, 256 at most.
+    pub colours: Vec<[u8; 4]>,
+    /// A colour a pixel, row after row.
+    pub indices: Vec<u8>,
+    /// Shown also when no subtitles were asked for.
+    pub forced: bool,
+}
+
+/// One event of a subtitle track to make.
+#[derive(Debug, Clone, Default)]
+pub struct Cue {
+    /// When it begins, in milliseconds.
+    pub at_ms: i64,
+    /// How long it shows.
+    pub for_ms: u32,
+    /// Its words, as the text of an ASS event (`{\i1}`, `\N`); of a track of text.
+    pub text: String,
+    /// Its pictures; of a track of pictures.
+    pub drawn: Vec<Drawn>,
+}
+
+/// A subtitle track: what its packets are, and each.
+#[derive(Debug)]
+pub struct CueTrack {
+    /// The track, in milliseconds.
+    pub description: PacketDescription,
+    /// Its packets.
+    pub packets: Vec<Unit>,
+}
+
+/// The header of an ASS script, which the encoders of text are told.
+const SCRIPT: &str = "[Script Info]\r\nScriptType: v4.00+\r\nPlayResX: 384\r\nPlayResY: 288\r\n\r\n\
+    [V4+ Styles]\r\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, \
+    Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, \
+    MarginL, MarginR, MarginV, Encoding\r\nStyle: Default,Arial,16,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,\
+    1,1,0,2,10,10,10,1\r\n\r\n[Events]\r\n\
+    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n";
+
+/// A track of `codec` (`subrip`, `ass`, `ssa`, `mov_text`, `webvtt`, `dvd_subtitle`, `dvb_subtitle`) made of
+/// `cues` by the libraries' encoder, for a canvas of `canvas` where it is of pictures.
+///
+/// # Errors
+///
+/// A build without the encoder, or a cue it refuses, in words.
+pub fn cue_track(codec: &str, canvas: (u32, u32), cues: &[Cue]) -> Result<CueTrack, String> {
+    let name = match codec {
+        "subrip" => "srt",
+        "dvd_subtitle" => "dvdsub",
+        "dvb_subtitle" => "dvbsub",
+        other => other,
+    };
+    let mut encoder = Encoder::open(name, canvas, SCRIPT)?;
+    let mut packets = Vec::new();
+    for (order, cue) in cues.iter().enumerate() {
+        let mut rects: Vec<Rect> = cue.drawn.iter().map(drawn).collect();
+        if !cue.text.is_empty() {
+            rects.push(Rect::Event(format!(
+                "{order},0,Default,,0,0,0,,{}",
+                cue.text
+            )));
+        }
+        let mut unit = unit_of_vec(encoder.encode(&rects, cue.for_ms)?);
+        unit.set_place(cue.at_ms, u64::from(cue.for_ms));
+        unit.set_order(cue.at_ms);
+        unit.set_flags(unit.flags() | cibucan::unit::flags::BEGINS);
+        packets.push(unit);
+    }
+    let setup = encoder.setup();
+    Ok(CueTrack {
+        description: PacketDescription {
+            codec: codec.to_string(),
+            medium: "text".to_string(),
+            time_base: TimeBase::of(1, 1000),
+            setup: (!setup.is_empty()).then(|| Bytes::from(setup)),
+            ..PacketDescription::default()
+        },
+        packets,
+    })
+}
+
+fn drawn(picture: &Drawn) -> Rect {
+    Rect::Picture(Bitmap {
+        x: i32::try_from(picture.x).unwrap_or(0),
+        y: i32::try_from(picture.y).unwrap_or(0),
+        width: picture.width,
+        height: picture.height,
+        forced: picture.forced,
+        colours: picture
+            .colours
+            .iter()
+            .map(|&[red, green, blue, alpha]| u32::from_be_bytes([alpha, red, green, blue]))
+            .collect(),
+        indices: picture.indices.clone(),
+    })
+}
+
+/// As [`make`], with the subtitle tracks `more` after its own.
+///
+/// # Errors
+///
+/// As [`make`].
+pub fn make_with(
+    library: &Library,
+    sample: &Sample,
+    more: Vec<CueTrack>,
+) -> Result<Vec<u8>, String> {
     let found = library.found()?;
     let _doing = super::watch::doing(|| format!("making a sample {}", sample.container));
     let global_header = !sample.container.ends_with("mp2t");
@@ -410,6 +531,10 @@ pub fn make(library: &Library, sample: &Sample) -> Result<Vec<u8>, String> {
         };
         tracks.push((described.to_map(), packets));
     }
+    tracks.extend(
+        more.into_iter()
+            .map(|track| (track.description.to_map(), track.packets)),
+    );
 
     let inputs = u32::try_from(tracks.len()).unwrap_or(1);
     let mut join = Join::new(&sample.container, inputs, Arc::new(|| {}))

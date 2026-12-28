@@ -713,6 +713,8 @@ pub(crate) enum Tracks {
         picture: Option<u32>,
         sounds: Sounds,
     },
+    /// The subtitle track of this number alone, counted from 0 among them.
+    Text(u32),
 }
 
 /// Which of a container's sounds a split gives.
@@ -994,9 +996,15 @@ fn split(
         options.set("analyzeduration", &look.to_string());
         options.set("probesize", &look.to_string());
     }
-    let mut input = raw::input_from(reader, options)
-        .map_err(|why| format!("the container could not be read: {why}"))?;
-    let order = chosen(&input, &reading.tracks)?;
+    let (mut input, order) = match reading.tracks {
+        Tracks::Text(number) => super::subtitles::alone(reader, options, number)?,
+        _ => {
+            let input = raw::input_from(reader, options)
+                .map_err(|why| format!("the container could not be read: {why}"))?;
+            let order = chosen(&input, &reading.tracks)?;
+            (input, order)
+        }
+    };
     let count = input.nb_streams() as usize;
     let mut places = alloc::vec![None; count];
     let mut bases = alloc::vec![Rational(1, 90_000); count];
@@ -1355,6 +1363,7 @@ fn describe_stream(stream: &format::stream::Stream<'_>, said: Option<[u8; 2]>) -
         alone: raw::intra_only(parameters.id()).then_some(true),
         ..PacketDescription::default()
     };
+    super::subtitles::said_of_track(stream, &mut packets);
     framed(&mut packets, false);
     if picture {
         Colour::of_parameters(&parameters).into_packets(&mut packets);

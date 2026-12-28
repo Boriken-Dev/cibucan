@@ -25,6 +25,12 @@ All notable changes to this project are documented here. The format is based on
   container finished; a `Chain` gives its drains all of it before it ends. `cibucan-kit`:
   `ProcessSession::failing_as` and `PipedSession::spawn_failing` carry a status, and `Fallback` passes this one on
   without blaming the device.
+- `cibucan-media`: `cues`, subtitles as what shows (form `text.cues`): a unit is the whole screen from its time on,
+  plain text with italics or PNG pictures on a canvas. `PacketDescription` says a track's `title`, `forced`,
+  `hearing_impaired` and `default`.
+- `cibucan-ffmpeg`: the edge `cues` reads SubRip, ASS, SSA, `mov_text`, WebVTT, Blu-ray, DVD and DVB subtitles
+  with FFmpeg's decoders, and the split option `text_track` gives one subtitle track alone. `steps::sample::cue_track`
+  and `make_with` make such tracks for tests.
 - `cibucan`: flows of units with open forms. A `repr(C)` unit of up to four parts, given back exactly once; pools,
   lent memory and surfaces with a readiness poll or a fence; batches as `&mut [u8]` behind `Batch`. The step kind
   `cibucan_converter` (edges with limits, needs, cost, seek, streams and joins; `open` to a `Run` that is offered,

@@ -46,6 +46,10 @@ this one, behind the same kind.
   once, ends in words.
 - **Tracks**: a picture and a sound track by number, or every sound track in a transport stream; sound mixed down
   to stereo by ITU-R BS.775.
+- **Subtitles read** (the steps): `split` gives one subtitle track alone (the option `text_track`), and `cues`
+  turns it into screens, the whole of what shows from each time on: plain text with italics, or PNG pictures placed
+  on a canvas. SubRip, ASS and SSA, `mov_text`, WebVTT, Blu-ray (PGS), DVD and DVB, as far as the build decodes
+  them.
 - **Pace**: a conversion runs as fast as it can and no faster than whoever reads it: an output nobody reads stops
   it.
 - **Safe command lines**: arguments are a list, never a shell, and nothing of an item's name, path or text reaches

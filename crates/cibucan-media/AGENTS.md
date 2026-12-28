@@ -159,6 +159,8 @@ which clears it. Whoever draws it, or arrives at a time, needs the last screen a
 - `CueDescription { time_base, codec, content, track, language, title, forced, hearing_impaired, default }`
   (`to_map`, `of`), `content` `"text"` or `"pictures"` (`cues::content`). Screens are said to stand alone.
 - A unit flagged `GAP` says something was passed over before it.
+- **Begun at a time** (an input sliced there, a channel joined), a track does not say what already shows: nothing is
+  given until its next screen. A host that needs the screen of a time begins some seconds before it.
 
 ## Surfaces and fences (`surface`)
 

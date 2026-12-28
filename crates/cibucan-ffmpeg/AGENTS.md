@@ -7,7 +7,7 @@ Feature `library` (default): conversions on FFmpeg's libraries through `ffmpeg-n
 Without it, the `ffmpeg` command alone, when allowed. The `ffmpeg` program runs only when the host says so:
 `mode = "command"`, or `command = true` beside the libraries' modes. Otherwise mode `none` answers no ability. The bin
 `cibucan-ffmpeg-standin` is what the tests run in place of `ffmpeg`. `unsafe` is denied everywhere but
-`src/raw.rs` (forbidden without the feature).
+`src/raw.rs` and the modules under it (forbidden without the feature).
 
 ## Provider
 
@@ -111,6 +111,30 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 | `filter.sound` | sound | `sample_rate`, `channels` (down-mixed), `format` |
 | `encode.<encoder>` | pictures (on the surfaces it proved it takes) or sound | packets; `bit_rate` held, and for pictures held anew while it runs |
 | `join.<type>`, `join2.<type>` | one track, or a picture and a sound track | `bytes` of that container |
+| `cues` | packets of one subtitle track (`medium` = `text`) | `text.cues`: screens, as `cibucan_media::cues` says |
+
+- `split` with the option `text_track` (a number, from 0 among the subtitle tracks) gives that track alone, for
+  `split`, `cues`: the reader passes over every other track, and a Matroska file or an MP4 is not read into before
+  its packets (its head says what the track is). No `text track N`: the run fails; a value that is no such
+  number, or a run without `split`, is refused. Without the option `split` gives
+  every track, the picture first, which `cues` refuses. The description of a subtitle track also says its `title`,
+  `forced`, `hearing_impaired` and `default`, where the container marks them.
+- `cues` reads `subrip`, `ass`, `ssa`, `mov_text`, `webvtt`, `hdmv_pgs_subtitle`, `dvd_subtitle` and `dvb_subtitle`,
+  each where the build decodes it (`ssa` not in FFmpeg 8, which calls such a track `ass`; pictures also where it
+  writes PNG): the edge's `codec` limit lists them. Teletext is not read. Output: a `CueDescription`; each unit a
+  `CueScreen`.
+  - A screen is given when its packet is read, never held for its end. Text's clears and overlaps are given once
+    the next packet shows nothing comes before them, or at the end of input; a screen's `length` says them sooner.
+  - No side of a canvas or picture is over 8192, and a screen's pictures (a broadcast's regions too) hold no more
+    in all than 8192 by 8192.
+  - A packet that cannot be read, or claims more than its canvas holds, is passed over: the next screen is flagged
+    `GAP`, `state()` counts them, and the run goes on. A track begun in the middle gives nothing until it says a
+    whole screen.
+  - A time that goes back, or a unit flagged `GAP`, opens the decoder anew.
+  - Every style but italics, and ASS drawings, are taken off; positions of text are not said.
+  - A broadcast's page says `time_out`, not an end. FFmpeg's DVB decoder takes a canvas size from the first display
+    definition only (720x576 with none), and gives the regions of a page seen before its page was whole in part.
+  - A split that begins a track at a time is not there: begin the input there (`cibucan_kit::slice`).
 
 - `Library::found()` asks the libraries this process loaded, and proves everything: each encoder encodes 12 test
   pictures or a second of sound; each device kind in `DEVICES` opens, decodes a stream an encoder just made (only of
@@ -234,10 +258,12 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   back: each track's medium, codec, count, times, sizes, shape and turn;
   `steps::sample::plain_mp4` writes one again as a plain MP4, its `moov` first or last,
   and `cued_matroska` as a Matroska file with cues (what `make` gives is a stream and has none).
+  `sample::cue_track(codec, canvas, &[Cue])` makes a subtitle track with the libraries' encoders (every codec `cues`
+  reads but PGS, which FFmpeg does not write), and `make_with` puts such tracks in a sample.
 - An encoder that took units and gave no packet by its end, or fewer than half as many packets as it took
   pictures, fails the run in words (at its end, or when `give_held` or a new description ends it): never `Finished`.
 - An encoder's packet that holds nothing (Media Foundation gives one now and then) is not handed on. A join adds a
-  track of subtitles as what its codec is; a decoder refuses one in words. Interlaced pictures are encoded as
+  track of subtitles as what its codec is; `decode` refuses one in words (`cues` reads it). Interlaced pictures are encoded as
   fields (`INTERLACED_DCT`, `INTERLACED_ME`).
 - Two designs looked equal for where a chain's description comes from at run time: a slot to describe a run's input
   late, or opening whole chains. The second needs nothing new in the core's kinds and is simpler to bind from a

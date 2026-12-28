@@ -39,6 +39,8 @@ cibucan = { workspace = true, features = ["testing"] }
 # Reads the captions of a broadcast converted in a test.
 cibucan-captions = { workspace = true }
 cibucan-media = { workspace = true, features = ["testing"] }
+# Reads back the PNG pictures of subtitles in a test.
+image = { workspace = true }
 sysinfo = { workspace = true }
 
 # How fast a chain of the steps runs, in this process and in the worker, against the `ffmpeg` program itself: inputs

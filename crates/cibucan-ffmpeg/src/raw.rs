@@ -1,16 +1,15 @@
 //! What the published bindings to FFmpeg's libraries have no word for,
 //! said to the libraries directly.
 //!
-//! This is the one file of the crate that is `unsafe`, and it is kept
-//! to what a stream handed on as it is into MP4 or Matroska needs: both
-//! want a stream described once, up front, in their own terms, and the
-//! bindings can neither forget what another container called a codec
-//! nor write a description into a stream's parameters. Each function
-//! here is safe to call: what it is given owns what it points at.
+//! This file and the modules under it are the crate's `unsafe`, kept
+//! to what the bindings leave out. Each function here is safe to call:
+//! what it is given owns what it points at.
 
 use ffmpeg_next as ffmpeg;
 
 use ffmpeg::{codec, ffi, format};
+
+pub(crate) mod subtitles;
 
 /// What FFmpeg asks to be left zeroed after any description it is to
 /// read (`AV_INPUT_BUFFER_PADDING_SIZE`), in bytes.
@@ -224,6 +223,16 @@ impl Drop for IoInput {
 
 /// Opens an input that reads `reader`, with `options`, and looks at its streams.
 pub(crate) fn input_from(reader: Reading, options: Dictionary) -> Result<IoInput, ffmpeg::Error> {
+    input_looked_at(reader, options, |_| true)
+}
+
+/// As [`input_from`], reading into its streams only when `look` says so of the container, by its reader's name.
+/// Looking decodes pictures of some containers whose head already says what each stream is.
+pub(crate) fn input_looked_at(
+    reader: Reading,
+    options: Dictionary,
+    look: fn(&[u8]) -> bool,
+) -> Result<IoInput, ffmpeg::Error> {
     let mut io = Io::new(reader, false, Some(read_shim), None)?;
     // SAFETY: a format context of our own, given the I/O context, which it is told not to close; on failure
     // `avformat_open_input` frees the format context, and the I/O is freed here.
@@ -247,7 +256,12 @@ pub(crate) fn input_from(reader: Reading, options: Dictionary) -> Result<IoInput
             io.free();
             return Err(ffmpeg::Error::from(opened));
         }
-        let found = ffi::avformat_find_stream_info(context, core::ptr::null_mut());
+        let name = core::ffi::CStr::from_ptr((*(*context).iformat).name);
+        let found = if look(name.to_bytes()) {
+            ffi::avformat_find_stream_info(context, core::ptr::null_mut())
+        } else {
+            0
+        };
         if found < 0 {
             ffi::avformat_close_input(&mut context);
             io.free();
