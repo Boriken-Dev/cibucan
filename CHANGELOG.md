@@ -10,9 +10,11 @@ All notable changes to this project are documented here. The format is based on
 
 - `cibucan-ffmpeg`: `video/*` and `audio/*` as `Spec::from`, for an input whose container is not known: FFmpeg finds
   it out, on the libraries and by the command.
+- `cibucan-media`: `StreamSpec::keep_size`, which holds every picture to the size of the first, in a transport stream
+  too; off unless asked.
 - `cibucan-kit`: `mpegts::shown_at`, the time of the frame a transport stream's packet starts, in 90 kHz ticks, and
   `mpegts::TsTracker::packet_size`.
-- `cibucan-ffmpeg`: `media::ProcessSpec` gained `keep_fields`.
+- `cibucan-ffmpeg`: `media::ProcessSpec` gained `keep_fields` and `keep_size`, `library::Conversion` `keep_size`.
 - `cibucan`: a status of its own for a conversion that stopped because the input's clock went back where the output
   keeps it (`error::CLOCK_WENT_BACK`, `clock_went_back`, `is_clock_went_back`). FFmpeg's libraries answer it from a
   byte session, its step, a device and the worker, once everything read from before the jump is written and the

@@ -243,6 +243,8 @@ pub struct Conversion {
     /// The longest a fragment of an MP4 is, in milliseconds, when one
     /// is to end more often than at each keyframe.
     pub fragment_ms: Option<u32>,
+    /// Whether encoded pictures keep the dimensions and pixel shape of the first.
+    pub keep_size: bool,
     /// Which tracks are taken, and where on the item's clock the input
     /// begins.
     pub tracks: Tracks,
@@ -355,6 +357,7 @@ impl Conversion {
             every_sound,
             keep_clock,
             fragment_ms: spec.fragment_ms.filter(|ms| *ms > 0),
+            keep_size: spec.keep_size,
             tracks: Tracks {
                 picture: spec.picture_track,
                 sound: spec.sound_track,
@@ -475,6 +478,7 @@ impl Conversion {
         say("sounds", self.every_sound.then(|| "all".to_string()));
         say("clock", self.keep_clock.then(|| "kept".to_string()));
         say("fragment", self.fragment_ms.map(|ms| ms.to_string()));
+        say("size", self.keep_size.then(|| "first".to_string()));
         let track = |number: u32| (number > 0).then(|| number.to_string());
         say("picture_track", track(self.tracks.picture));
         say("sound_track", track(self.tracks.sound));
@@ -494,6 +498,7 @@ impl Conversion {
             every_sound: false,
             keep_clock: false,
             fragment_ms: None,
+            keep_size: false,
             tracks: Tracks::default(),
         };
         let mut encoding = Encoding {
@@ -598,6 +603,7 @@ impl Conversion {
                 "sounds" => conversion.every_sound = true,
                 "clock" => conversion.keep_clock = true,
                 "fragment" => conversion.fragment_ms = number()?,
+                "size" if value == "first" => conversion.keep_size = true,
                 "picture_track" => conversion.tracks.picture = number()?.unwrap_or(0),
                 "sound_track" => conversion.tracks.sound = number()?.unwrap_or(0),
                 "began" => {
@@ -742,6 +748,7 @@ mod tests {
                 every_sound: false,
                 keep_clock: false,
                 fragment_ms: None,
+                keep_size: false,
                 tracks: Tracks::default(),
             }
         );
@@ -1140,6 +1147,7 @@ mod tests {
     #[test]
     fn a_conversion_of_a_second_track_from_a_time_is_read_back_from_its_words() {
         let conversion = Conversion {
+            keep_size: true,
             tracks: Tracks {
                 picture: 1,
                 sound: 2,
@@ -1150,6 +1158,7 @@ mod tests {
         let words = conversion.words();
         assert!(words.contains(&"picture_track=1".to_string()), "{words:?}");
         assert!(words.contains(&"began=600000".to_string()), "{words:?}");
+        assert!(words.contains(&"size=first".to_string()), "{words:?}");
         assert_eq!(Conversion::from_words(words), Ok(conversion));
     }
 }

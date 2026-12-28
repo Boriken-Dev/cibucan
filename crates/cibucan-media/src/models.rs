@@ -139,6 +139,9 @@ pub struct StreamSpec {
     /// in a codec that codes them. Not said, an engine makes those it encodes progressive wherever the codec's players
     /// want them so, whatever `input` says of them.
     pub deinterlace: Option<bool>,
+    /// `Some(true)`: pictures keep the size of the first one, later ones fitted into it, also in a container that
+    /// could say a new size. A picture that could be handed on is then encoded.
+    pub keep_size: Option<bool>,
     /// `Some(false)`: leave the picture out. `Some(true)`: make a blank one for an input that has none.
     pub picture: Option<bool>,
     /// The picture track to take, counted from 0 among the input's pictures; the first when absent.

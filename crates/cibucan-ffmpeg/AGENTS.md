@@ -255,6 +255,9 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - Only a transport stream has its setup in the stream, so only there an encoder opens anew at a new size. MP4 and
   Matroska keep the size and pixel shape of the first pictures: later ones are fitted into it, whole, with black
   beside or above.
+- `StreamSpec::keep_size` of `Some(true)` keeps the first size in a transport stream too. A picture it could have
+  handed on is encoded, since that is the only way to hold its size. It is `Conversion::keep_size` on the libraries and
+  `size=first` in the worker's words; the command keeps the first size whenever it encodes.
 - A transport stream of several sounds waits 2 s for one that is quiet, not the muxer's 10.
 - A track that was away is placed where the others are when it comes back.
 - A jump of the input's clock (back by over 1 s, ahead by over 10 s) is closed where the output counts for itself or

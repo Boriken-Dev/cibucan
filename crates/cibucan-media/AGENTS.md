@@ -52,11 +52,12 @@ before it is refused at load.
 - `Spec { from, to, limits, range: Option<Range>, device, options, stream: Option<StreamSpec> }`.
 - `Spec::from`, and `Media::format` of a planner's input, may be `video/*` or `audio/*`: an item whose container is not
   known, for an engine whose ability takes that pattern to find out. `Spec::to` is never one.
-- `StreamSpec { input: StreamInfo, keep_clock, starts_at_ms, fragment_ms, deinterlace, picture, picture_track,
+- `StreamSpec { input: StreamInfo, keep_clock, starts_at_ms, fragment_ms, deinterlace, keep_size, picture, picture_track,
   sound_track, every_sound, downmix, input_again, whole }`; `StreamInfo { width, height, rate_kbps, frame_rate, interlaced,
   has_picture }`.
   `starts_at_ms` is the time of the input's first picture, one a decoder can begin at (of its first sound where it has
   none); with `keep_clock` that picture is shown there, and an input whose times say so already is not moved.
+  `keep_size`: every picture is given the size of the first, also in a container that could say a new one.
 - `Media { format, properties: Limits }`, `SessionInfo { output: Media, device, again: Option<Range> }`,
   `Notice { component, version, license, text }`.
 - `seek`: `none`, `by_input`, `by_time`, `by_units`. `downmix::STEREO` is ITU-R BS.775.

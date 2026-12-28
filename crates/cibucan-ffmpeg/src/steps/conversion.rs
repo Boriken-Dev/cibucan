@@ -288,8 +288,7 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                 let mut filter = Filter::new(true, holds_of(encoding), Colour::default())
                     .in_multiples(multiples_for(&names));
                 let asked = asked_of_picture(conversion, encoding, Some(&track));
-                if asked.global_header {
-                    // The container says the size once.
+                if asked.global_header || conversion.keep_size {
                     filter = filter.in_its_first_size();
                 }
                 let filtered = parts.after(decoded, "filter.picture", filter);

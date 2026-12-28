@@ -86,6 +86,8 @@ pub struct ProcessSpec {
     pub deinterlace: bool,
     /// Whether the fields of pictures of two are asked to be kept in H.264 or MPEG-2, the codecs that code them.
     pub keep_fields: bool,
+    /// Whether to encode at the first output picture's dimensions throughout.
+    pub keep_size: bool,
     /// `Some(false)`: no picture. `Some(true)`: a blank one for an input that has none.
     pub video: Option<bool>,
     /// Whether the output keeps the item's clock.
@@ -237,6 +239,7 @@ impl ProcessSpec {
             max_sample_rate: limit(MAX_SAMPLE_RATE),
             deinterlace: stream.deinterlace == Some(true),
             keep_fields: false,
+            keep_size: stream.keep_size == Some(true),
             video: wants_picture,
             keep_clock: stream.keep_clock,
             starts_at_ms: stream.starts_at_ms,

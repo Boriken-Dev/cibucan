@@ -389,6 +389,7 @@ pub(crate) fn recodes_video(spec: &ProcessSpec) -> bool {
         || spec.max_fps_milli.is_some()
         || spec.quality.is_some()
         || spec.deinterlace
+        || spec.keep_size
 }
 
 /// The container the output is in: the one asked for, else the input's,

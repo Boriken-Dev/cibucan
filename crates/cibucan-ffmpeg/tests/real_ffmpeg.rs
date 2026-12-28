@@ -875,6 +875,55 @@ fn the_engine_detects_an_unknown_picture_or_sound_container() {
 
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn transport_stream_size_can_be_held_to_the_first_output_picture() {
+    let _alone = alone();
+    let picture = |source: &str, offset| {
+        made(&[
+            "-f",
+            "lavfi",
+            "-i",
+            source,
+            "-c:v",
+            "mpeg2video",
+            "-output_ts_offset",
+            offset,
+            "-muxdelay",
+            "0",
+            "-f",
+            "mpegts",
+        ])
+    };
+    let mut input = picture("testsrc2=s=320x240:r=25:d=2", "0");
+    input.extend(picture("testsrc2=s=160x120:r=25:d=2", "2"));
+    for mode in modes() {
+        for fixed in [false, true] {
+            let output = convert(
+                &engine(mode),
+                spec(
+                    "video/mp2t; codecs=mp4v.61",
+                    "video/mp2t; codecs=avc1",
+                    Limits::new(),
+                    StreamSpec {
+                        keep_size: fixed.then_some(true),
+                        ..StreamSpec::default()
+                    },
+                ),
+                &input,
+            );
+            let sizes = probed("frame=width,height", "v:0", &output);
+            assert!(sizes.len() > 90, "{mode}: {} frames", sizes.len());
+            assert!(sizes[0].starts_with("320,240"), "{mode}: {sizes:?}");
+            assert_eq!(
+                sizes.iter().any(|row| row.starts_with("160,120")),
+                !fixed && mode != "command",
+                "{mode}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_picture_already_h264_is_copied_not_encoded_again_each_way() {
     let _alone = alone();
     let input = reordered(6);
