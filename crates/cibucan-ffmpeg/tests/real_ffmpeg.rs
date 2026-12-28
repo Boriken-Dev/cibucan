@@ -795,6 +795,45 @@ fn a_source_key_frame_of_a_picture_left_out_goes_to_the_next_each_way() {
 
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn fields_survive_scaling_when_field_coding_is_requested() {
+    let _alone = alone();
+    let input = broadcast(2);
+    for mode in modes() {
+        let engine = engine(mode);
+        let mut codecs = vec!["mp4v.61"];
+        if h264()[1] == "libx264" {
+            codecs.push("avc1");
+        }
+        for codec in codecs {
+            let out = convert(
+                &engine,
+                spec(
+                    "video/mp2t; codecs=\"mp4v.61, ac-3\"",
+                    &format!("video/mp2t; codecs=\"{codec}, ac-3\""),
+                    Limits::new().with(MAX_HEIGHT, 360),
+                    StreamSpec {
+                        deinterlace: Some(false),
+                        ..StreamSpec::default()
+                    },
+                ),
+                &input,
+            );
+            let fields = probed("frame=height,interlaced_frame,top_field_first", "v:0", &out);
+            assert!(
+                fields.iter().any(|row| row.starts_with("360,1,1")),
+                "{mode}/{codec}: {fields:?}"
+            );
+            assert!(
+                !fields
+                    .iter()
+                    .any(|row| row.starts_with("360,0,") || row.starts_with("360,1,0"))
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_picture_already_h264_is_copied_not_encoded_again_each_way() {
     let _alone = alone();
     let input = reordered(6);

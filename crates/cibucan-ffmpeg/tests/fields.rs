@@ -1,6 +1,6 @@
 //! A broadcast asked for with `deinterlace` false, and one in MPEG-2 said not to be interlaced, keeps what its
-//! pictures are: the libraries encode them as fields, each scaled by itself. The command is told nothing of them and
-//! writes them as whole pictures, so it is not held here.
+//! pictures are: the fields are scaled separately and encoded in their original order. The command marks every picture
+//! or none, so it writes whole pictures for an input said not to be interlaced.
 
 #![cfg(feature = "library")]
 
@@ -30,7 +30,7 @@ fn a_picture_kept_in_fields_is_scaled_field_by_field() {
     });
 
     let mut wrong = Vec::new();
-    for way in ways().into_iter().filter(|way| *way != "command") {
+    for way in ways() {
         let engine = engine(way, |_| {});
         for codec in made_codecs(way, X264) {
             let in_fields = |said, asked, height: Option<u64>| -> Spec {
@@ -43,13 +43,15 @@ fn a_picture_kept_in_fields_is_scaled_field_by_field() {
                 spec
             };
             let mut cases = vec![
-                (Some(false), Some(false), None),
                 (Some(true), Some(false), None),
                 (None, Some(false), None),
                 (None, Some(false), Some(240)),
             ];
-            if codec == MPEG2 {
-                cases.push((Some(false), None, None));
+            if way != "command" {
+                cases.push((Some(false), Some(false), None));
+                if codec == MPEG2 {
+                    cases.push((Some(false), None, None));
+                }
             }
             for (said, asked, height) in cases {
                 let what = format!(

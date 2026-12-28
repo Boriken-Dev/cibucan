@@ -10,6 +10,7 @@ All notable changes to this project are documented here. The format is based on
 
 - `cibucan-kit`: `mpegts::shown_at`, the time of the frame a transport stream's packet starts, in 90 kHz ticks, and
   `mpegts::TsTracker::packet_size`.
+- `cibucan-ffmpeg`: `media::ProcessSpec` gained `keep_fields`.
 - `cibucan`: a status of its own for a conversion that stopped because the input's clock went back where the output
   keeps it (`error::CLOCK_WENT_BACK`, `clock_went_back`, `is_clock_went_back`). FFmpeg's libraries answer it from a
   byte session, its step, a device and the worker, once everything read from before the jump is written and the
@@ -176,6 +177,8 @@ All notable changes to this project are documented here. The format is based on
   before, so a sound before the picture makes the picture that much late.
 - `cibucan-ffmpeg`: a key frame of the input whose picture a frame rate limit dropped was lost on the libraries: the
   next picture given takes its place. By the command FFmpeg carries it itself, up to two pictures late.
+- `cibucan-ffmpeg`: pictures kept in fields (`deinterlace` of `Some(false)`) are coded and marked as fields by the
+  command too, each field scaled by itself.
 - `cibucan-ffmpeg`: a conversion that encodes sound, or a picture converted for its encoder, lost the memory of each
   frame: about 14 MB for a minute of sound.
 - `cibucan-ffmpeg`: a change of the picture, in its size for one, could reach the encoder one picture late when it came

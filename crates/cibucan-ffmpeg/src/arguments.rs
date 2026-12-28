@@ -579,7 +579,10 @@ pub(crate) fn arguments_at(
                 if spec.deinterlace {
                     filters.push(DEINTERLACE.to_string());
                 }
-                filters.extend(scaled("scale", spec.max_width, spec.max_height));
+                // Each of a picture's two fields by itself, where it says it has them.
+                let fields = if spec.keep_fields { ":interl=-1" } else { "" };
+                let scale = scaled("scale", spec.max_width, spec.max_height);
+                filters.extend(scale.map(|scale| format!("{scale}{fields}")));
             }
         }
         if !filters.is_empty() {
@@ -587,6 +590,14 @@ pub(crate) fn arguments_at(
         }
 
         push(&["-c:v", encoder]);
+        // These mark every picture as two fields, so not for an input said to have none; the order of the fields is
+        // the pictures' own, and no other encoder here codes them.
+        if spec.keep_fields
+            && spec.input.interlaced != Some(false)
+            && matches!(encoder, "libx264" | "mpeg2video")
+        {
+            push(&["-flags:v", "+ildct+ilme"]);
+        }
         match encoder {
             "libx264" | "libx265" => {
                 push(&["-preset", &settings.preset]);
@@ -1377,6 +1388,32 @@ mod tests {
         };
         assert!(line(&mpeg2, 90_000).contains("-copyts"));
         assert!(!line(&mpeg2, 90_000).contains("-enc_time_base"));
+    }
+
+    #[test]
+    fn the_command_keeps_fields_where_they_are_asked_kept() {
+        let kept = |codec: &str, interlaced| {
+            let asked = ProcessSpec {
+                video_codec: Some(codec.to_string()),
+                max_height: Some(360),
+                keep_fields: true,
+                input: StreamInfo {
+                    interlaced,
+                    ..broadcast()
+                },
+                ..spec()
+            };
+            line(&asked)
+        };
+        for codec in [video::H264, video::MPEG2] {
+            let said = kept(codec, Some(true));
+            assert!(said.contains(":interl=-1"), "{said}");
+            assert!(said.contains("-flags:v +ildct+ilme"), "{said}");
+            assert!(!said.contains("bwdif"), "{said}");
+            // Marked, every picture would be two fields.
+            let progressive = kept(codec, Some(false));
+            assert!(!progressive.contains("ildct"), "{progressive}");
+        }
     }
 
     #[test]

@@ -84,6 +84,8 @@ pub struct ProcessSpec {
     pub max_sample_rate: Option<u32>,
     /// Whether to make the pictures that say they are two fields progressive; any other is not touched.
     pub deinterlace: bool,
+    /// Whether the fields of pictures of two are asked to be kept in H.264 or MPEG-2, the codecs that code them.
+    pub keep_fields: bool,
     /// `Some(false)`: no picture. `Some(true)`: a blank one for an input that has none.
     pub video: Option<bool>,
     /// Whether the output keeps the item's clock.
@@ -228,6 +230,7 @@ impl ProcessSpec {
             max_channels: channels.filter(|channels| *channels != 2),
             max_sample_rate: limit(MAX_SAMPLE_RATE),
             deinterlace: stream.deinterlace == Some(true),
+            keep_fields: false,
             video: wants_picture,
             keep_clock: stream.keep_clock,
             starts_at_ms: stream.starts_at_ms,
@@ -247,10 +250,14 @@ impl ProcessSpec {
         if crate::arguments::recodes_video(&process) {
             // MPEG-2's players show fields; those of the other codecs refuse them, or are not told of them. What is
             // said of the input is of all of it, and some of its pictures may be otherwise.
-            let shown_in_fields = crate::arguments::output_video_codec(&process) == codec::MPEG2;
+            let codec = crate::arguments::output_video_codec(&process);
+            let shown_in_fields = codec == codec::MPEG2;
             process.deinterlace = stream
                 .deinterlace
                 .unwrap_or(!shown_in_fields || process.input.interlaced != Some(false));
+            process.keep_fields = stream.deinterlace == Some(false)
+                && matches!(codec.as_str(), codec::H264 | codec::MPEG2)
+                && !crate::arguments::blank(&process);
         }
         Ok(process)
     }

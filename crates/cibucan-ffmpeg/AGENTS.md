@@ -245,6 +245,11 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - Pictures marked interlaced are made progressive, by the command as well, and no other is touched, whatever is said of
   the input. They keep their fields when `deinterlace` is `Some(false)`, and in MPEG-2, whose players show fields, when
   the input is said not to be interlaced.
+- Fields kept are coded and marked as such in H.264 (libx264) and MPEG-2, each field scaled by itself, in their order.
+  The libraries do so picture by picture. The command does so where `deinterlace` is `Some(false)`, and marks every
+  picture or none: all of them, unless the input is said not to be interlaced, when it writes whole pictures. HEVC and
+  AV1 come out as whole pictures both ways, as does anything libopenh264 encodes. A graphics device's scaler and
+  encoder do with fields what they do: by the command they are not told of them.
 - Only a transport stream has its setup in the stream, so only there an encoder opens anew at a new size. MP4 and
   Matroska keep the size and pixel shape of the first pictures: later ones are fitted into it, whole, with black
   beside or above.
@@ -328,8 +333,6 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
   libraries alone, and convert them in the modes `library` and `worker`; `CIBUCAN_TEST_FFMPEG` adds `command`,
   `CIBUCAN_TEST_MODES` keeps some. Without `libx264` they say what they did not try.
 - The command drops the captions of pictures a `frame_rate` limit drops.
-- The command writes a picture kept in two fields as whole pictures; the libraries mark the
-  fields in H.264 and MPEG-2. HEVC and AV1 have whole pictures either way.
 - The command takes a stream that returns after 10 s for a jump of the input's clock.
 - The command fills a time without pictures with the last one under a `frame_rate` limit (`-fpsmax` makes a constant
   rate, and FFmpeg refuses it with any other `-fps_mode`): on a kept clock that jumps ahead, all of the jump.
