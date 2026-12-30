@@ -38,6 +38,19 @@ pub const WORDS: &str = "steps";
 /// host knows its output whole when it read them all, whether or not the process then ends.
 pub const FINISHED: &str = "the chain finished, bytes written:";
 
+/// What the worker says last on standard error when its chain failed, before the error's status as a number, `: ` and
+/// why: the host answers with that status. A worker that ends without a word of either kind failed itself.
+pub const FAILED: &str = "the chain failed, status";
+
+/// The error a line of [`FAILED`] says.
+fn failure_said(line: &str) -> Option<ProviderError> {
+    let (status, why) = line.strip_prefix(FAILED)?.split_once(": ")?;
+    match Status::from(status.trim().parse::<u32>().ok()?) {
+        Status::GUATIAO_OK => None,
+        status => Some(ProviderError::new(status, why)),
+    }
+}
+
 /// The bytes of one unit read from the worker.
 const UNIT_BYTES: usize = 256 * 1024;
 /// Units waiting each way.
@@ -321,8 +334,8 @@ impl Drain for Frames {
 }
 
 /// What the worker program does with words that begin with [`WORDS`]: the chain, from standard input to standard
-/// output. Why it could not is said on standard error, last, and for `split` to `cues` in a failure's frame as well;
-/// when it finished, [`FINISHED`] and the bytes written.
+/// output. Why it could not is said on standard error, last, after [`FAILED`], and for `split` to `cues` in a failure's
+/// frame as well; when it finished, [`FINISHED`] and the bytes written.
 pub fn work_steps(words: &[String]) -> std::process::ExitCode {
     let written = Arc::new(core::sync::atomic::AtomicU64::new(0));
     let failure = Failure::default();
@@ -407,7 +420,9 @@ pub fn work_steps(words: &[String]) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Err(why) => {
-            eprintln!("{}", why.message());
+            // One line, whatever the message holds.
+            let said = why.message().replace(['\r', '\n'], " ");
+            eprintln!("{FAILED} {}: {said}", u32::from(why.status));
             std::process::ExitCode::FAILURE
         }
     }
@@ -634,6 +649,12 @@ impl WorkerFlow {
                         drop(state);
                         telling.changed.notify_all();
                         (telling.wake)();
+                    } else if let Some(error) = failure_said(line) {
+                        let mut state = telling.state();
+                        if state.failed.is_none() {
+                            state.refused = Some(error.status);
+                            state.failed = Some(error.message().to_string());
+                        }
                     } else if !line.is_empty() {
                         last = Some(line.to_string());
                     }
@@ -643,14 +664,9 @@ impl WorkerFlow {
                 if state.whole.is_none()
                     && let Some(last) = last
                 {
-                    let framed = state.framed;
-                    state.failed.get_or_insert_with(|| {
-                        if framed {
-                            format!("the worker failed: {last}")
-                        } else {
-                            last
-                        }
-                    });
+                    state
+                        .failed
+                        .get_or_insert_with(|| format!("the worker failed: {last}"));
                 }
                 drop(state);
                 telling.changed.notify_all();
@@ -1044,12 +1060,10 @@ impl Flow for WorkerFlow {
             Some(false) if framed && count > 0 => Ok(count | changed),
             Some(false) => {
                 let why = failed.unwrap_or_else(|| "the worker failed".to_string());
-                // A refusal keeps its status. A worker that failed answers a track's run as it does a
-                // conversion's: an internal error.
+                // What the chain says keeps its status; a worker that failed is an internal error, as for a conversion.
                 Err(match refused {
                     Some(status) => ProviderError::new(status, &why),
-                    None if framed => cibucan::error::internal(&why),
-                    None => cibucan::error::bad_value(&why),
+                    None => cibucan::error::internal(&why),
                 })
             }
             None => Ok(count | changed),

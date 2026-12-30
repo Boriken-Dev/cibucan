@@ -12,6 +12,7 @@
 //! `refuses`, for which it answers `no`, or in the list `silent`, for which it never answers, or in the list
 //! `breaks`, at which it sets `broken=yes` and ends without answering; given `steps` words it reads its input and never writes, as a worker whose device stopped answering, or with `steps=finishes` copies
 //! it, says it finished as the worker does, and never exits, as a worker whose driver hangs while the process ends,
+//! or with `steps=ends` reads some of its input, says the line of `says` on standard error, if any, and ends as failed,
 //! or with `steps=cut`, `large` or `rubbish` writes a frame cut short, too large or unreadable; given a conversion's
 //! words that name a device it does as `device` says: `silent`, it reads its input and never
 //! writes, or `fails`, it says so and ends. Any other conversion it copies. Each run's arguments are added to
@@ -153,6 +154,12 @@ fn main() -> ExitCode {
                 let copied = std::io::copy(&mut std::io::stdin().lock(), &mut out).unwrap_or(0);
                 let _ = out.flush();
                 eprintln!("{FINISHED} {copied}");
+            } else if config.get("steps").map(String::as_str) == Some("ends") {
+                let _ = std::io::stdin().lock().read(&mut [0; 1024]);
+                if let Some(says) = config.get("says") {
+                    eprintln!("{says}");
+                }
+                return ExitCode::FAILURE;
             } else {
                 let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
             }

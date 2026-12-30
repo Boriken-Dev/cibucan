@@ -19,7 +19,7 @@ use cibucan::run::{Chain, Drain, Ended, Feed, Gone, Options, Waker};
 use cibucan::testing::Folder;
 use cibucan::unit::{Slots, Unit, unit_of_vec};
 use cibucan::{BYTES, Source, into_run};
-use cibucan_ffmpeg::steps::{DEVICES, Library, WorkerFlow};
+use cibucan_ffmpeg::steps::{DEVICES, FAILED, Library, WorkerFlow};
 
 /// The stand-in in a directory of its own for `name`, with `config` beside it.
 fn standin(name: &str, config: &str) -> (Folder, PathBuf) {
@@ -193,5 +193,67 @@ fn a_worker_that_wrote_all_it_had_and_never_exits_is_ended_and_its_run_finishes(
         assert!(matches!(ended, Ended::Finished), "{ended:?}");
         assert_eq!(*counted.lock().unwrap(), 8 * 188 * 100);
         assert!(began.elapsed() < Duration::from_secs(60));
+    });
+}
+
+/// How a whole chain ends whose worker is the stand-in with `config`.
+fn failure_of(name: &str, config: &str) -> ProviderError {
+    let (_folder, worker) = standin(name, config);
+    let open = Open {
+        edges: vec!["split".to_string(), "join.video/mp2t".to_string()],
+        inputs: vec![Described::new(BYTES)],
+        holds: vec![Vec::<Limit>::new()],
+        ..Open::default()
+    };
+    let waker = Waker::new();
+    let wake = {
+        let waker = waker.clone();
+        Arc::new(move || waker.wake())
+    };
+    let flow = WorkerFlow::start(&worker, &open, wake).expect("started");
+    let mut chain = Chain::new(Options::default());
+    let units = (0..8).map(|_| unit_of_vec(vec![0x47; 188 * 100])).collect();
+    let fed = chain.feed(Box::new(Bytes(units)));
+    let stage = chain.stage(
+        into_run(flow),
+        vec![Source {
+            stage: None,
+            at: fed,
+        }],
+        waker,
+    );
+    chain.drain(
+        Source {
+            stage: Some(stage),
+            at: 0,
+        },
+        Box::new(Nothing),
+        0,
+    );
+    match chain.start().expect("started").wait() {
+        Ended::Failed { error, .. } => error,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_worker_that_failed_is_no_mistake_of_the_host_and_a_refusal_keeps_its_status() {
+    cibucan::testing::within(120, || {
+        let internal = cibucan::error::internal("").status;
+        let killed = failure_of("killed", "steps=ends\n");
+        assert_eq!(killed.status, internal, "{}", killed.message());
+        let crashed = failure_of("crashed", "steps=ends\nsays=the driver fell over\n");
+        assert_eq!(crashed.status, internal);
+        assert_eq!(crashed.message(), "the worker failed: the driver fell over");
+        let refusal = cibucan::error::bad_value("");
+        let refused = failure_of(
+            "refused",
+            &format!(
+                "steps=ends\nsays={FAILED} {}: no picture: in it\n",
+                u32::from(refusal.status)
+            ),
+        );
+        assert_eq!(refused.status, refusal.status);
+        assert_eq!(refused.message(), "no picture: in it");
     });
 }

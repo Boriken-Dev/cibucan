@@ -188,6 +188,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: a chain of containers in the worker answered `bad value` for every failure. What the chain refuses keeps
+  its status, and a worker that crashed or was killed answers `internal`.
 - `cibucan`: a `Chain` with a stage that ends before its input does ends with it; a feed with more to give kept it
   waiting for ever.
 - `cibucan-kit`: a process the system killed, as it does for memory, is said to have been killed; the error named what the

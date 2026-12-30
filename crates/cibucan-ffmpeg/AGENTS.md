@@ -257,7 +257,8 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   16 MiB, a unit 80 MiB (a screen's pictures hold 8192 by 8192 pixels in all, a byte each before PNG), a failure
   64 KiB: a longer one is refused before anything of it is held. The host holds 64 MiB of screens not yet taken,
   and one frame more.
-- A chain of containers whose worker fails answers `bad value`, whatever the failure.
+- What a chain in the worker refuses keeps its status: a chain of containers says it last on standard error
+  (`steps::FAILED`, the status as a number, `: ` and why). A worker that crashed or was killed answers `internal`.
 - A worker that stopped answering is ended, and the run fails in words: while its output is read, it neither took
   the input offered to it nor gave output for `QUIET` (30 s; `WorkerFlow::quiet_for`), or gave nothing for that time
   after its input ended. The time begins anew whenever it takes input or gives output, as the kit's `Fallback`

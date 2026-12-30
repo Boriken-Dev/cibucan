@@ -50,7 +50,7 @@ pub use pipeline::Pipeline;
 pub use prove::{DEADLINE, PROVE, work_proof};
 #[doc(hidden)]
 pub use watch::{Doing, doing};
-pub use worker::{FINISHED, QUIET, WORDS, WorkerFlow, words_of, work_steps};
+pub use worker::{FAILED, FINISHED, QUIET, WORDS, WorkerFlow, words_of, work_steps};
 
 use crate::hardware::{Api, Hardware};
 use crate::kept::Kept;
