@@ -2106,6 +2106,1103 @@
       "length_ms"
     ]
   },
+  "Range": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "axis": {
+        "type": "string"
+      },
+      "start": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "end": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "axis",
+      "start"
+    ]
+  },
+  "ReceiversInfo": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "title": {
+        "type": "string"
+      },
+      "options": {}
+    },
+    "additionalProperties": false,
+    "required": [
+      "id",
+      "title"
+    ]
+  },
+  "Found": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "receivers": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "shape": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "screen",
+                    "speaker",
+                    "group",
+                    "other"
+                  ],
+                  "x-enum-labels": {
+                    "screen": "A device with a screen.",
+                    "speaker": "A device with a speaker.",
+                    "group": "Several devices acting together.",
+                    "other": "The provider cannot name the shape."
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "addresses": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "takes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "format": {
+                    "type": "string"
+                  },
+                  "piece_format": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tracks": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string"
+                        },
+                        "encoding": {
+                          "type": "string"
+                        },
+                        "limits": {
+                          "type": "object",
+                          "additionalProperties": {},
+                          "default": {}
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "kind",
+                        "encoding"
+                      ]
+                    },
+                    "default": []
+                  },
+                  "limits": {
+                    "type": "object",
+                    "additionalProperties": {},
+                    "default": {}
+                  },
+                  "live": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "ends_at": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "not_sure": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "format"
+                ]
+              },
+              "default": []
+            },
+            "busy_with": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "facts": {
+              "type": "object",
+              "additionalProperties": {},
+              "default": {}
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "name"
+          ]
+        }
+      },
+      "looking": {
+        "type": "boolean"
+      },
+      "why": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "why": {
+            "type": "string",
+            "enum": [
+              "no_network",
+              "not_allowed",
+              "not_supported",
+              "other"
+            ],
+            "x-enum-labels": {
+              "no_network": "No network is available.",
+              "not_allowed": "Discovery was denied.",
+              "not_supported": "Discovery is unavailable on this provider or system.",
+              "other": "Another or unknown cause."
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "why",
+          "reason"
+        ]
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "receivers",
+      "looking"
+    ]
+  },
+  "FindFailure": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "why": {
+        "type": "string",
+        "enum": [
+          "no_network",
+          "not_allowed",
+          "not_supported",
+          "other"
+        ],
+        "x-enum-labels": {
+          "no_network": "No network is available.",
+          "not_allowed": "Discovery was denied.",
+          "not_supported": "Discovery is unavailable on this provider or system.",
+          "other": "Another or unknown cause."
+        }
+      },
+      "reason": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "why",
+      "reason"
+    ]
+  },
+  "FindCause": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "string",
+    "enum": [
+      "no_network",
+      "not_allowed",
+      "not_supported",
+      "other"
+    ],
+    "x-enum-labels": {
+      "no_network": "No network is available.",
+      "not_allowed": "Discovery was denied.",
+      "not_supported": "Discovery is unavailable on this provider or system.",
+      "other": "Another or unknown cause."
+    },
+    "properties": {}
+  },
+  "Receiver": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "model": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "shape": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "screen",
+              "speaker",
+              "group",
+              "other"
+            ],
+            "x-enum-labels": {
+              "screen": "A device with a screen.",
+              "speaker": "A device with a speaker.",
+              "group": "Several devices acting together.",
+              "other": "The provider cannot name the shape."
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "addresses": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "takes": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "format": {
+              "type": "string"
+            },
+            "piece_format": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tracks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  },
+                  "encoding": {
+                    "type": "string"
+                  },
+                  "limits": {
+                    "type": "object",
+                    "additionalProperties": {},
+                    "default": {}
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "encoding"
+                ]
+              },
+              "default": []
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": {},
+              "default": {}
+            },
+            "live": {
+              "type": "boolean",
+              "default": false
+            },
+            "ends_at": {
+              "type": "boolean",
+              "default": false
+            },
+            "not_sure": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "format"
+          ]
+        },
+        "default": []
+      },
+      "busy_with": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "facts": {
+        "type": "object",
+        "additionalProperties": {},
+        "default": {}
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "id",
+      "name"
+    ]
+  },
+  "Shape": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "string",
+    "enum": [
+      "screen",
+      "speaker",
+      "group",
+      "other"
+    ],
+    "x-enum-labels": {
+      "screen": "A device with a screen.",
+      "speaker": "A device with a speaker.",
+      "group": "Several devices acting together.",
+      "other": "The provider cannot name the shape."
+    },
+    "properties": {}
+  },
+  "Takes": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "format": {
+        "type": "string"
+      },
+      "piece_format": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "tracks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "encoding": {
+              "type": "string"
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": {},
+              "default": {}
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "encoding"
+          ]
+        },
+        "default": []
+      },
+      "limits": {
+        "type": "object",
+        "additionalProperties": {},
+        "default": {}
+      },
+      "live": {
+        "type": "boolean",
+        "default": false
+      },
+      "ends_at": {
+        "type": "boolean",
+        "default": false
+      },
+      "not_sure": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "format"
+    ]
+  },
+  "TrackTakes": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "kind": {
+        "type": "string"
+      },
+      "encoding": {
+        "type": "string"
+      },
+      "limits": {
+        "type": "object",
+        "additionalProperties": {},
+        "default": {}
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "kind",
+      "encoding"
+    ]
+  },
+  "Media": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "address": {
+        "type": "string",
+        "x-sensitive": true,
+        "writeOnly": true
+      },
+      "format": {
+        "type": "string"
+      },
+      "piece_format": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "live": {
+        "type": "boolean",
+        "default": false
+      },
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "secondary_title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "artwork": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "x-sensitive": true,
+        "writeOnly": true,
+        "default": []
+      },
+      "range": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "axis": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "end": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "axis",
+          "start"
+        ]
+      },
+      "start_unix_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "start_behind_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "length_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "tracks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "address": {
+              "type": "string",
+              "x-sensitive": true,
+              "writeOnly": true
+            },
+            "kind": {
+              "type": "string"
+            },
+            "format": {
+              "type": "string"
+            },
+            "language": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "address",
+            "kind",
+            "format"
+          ]
+        },
+        "x-sensitive": true,
+        "writeOnly": true,
+        "default": []
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "address",
+      "format"
+    ]
+  },
+  "MediaTrack": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "address": {
+        "type": "string",
+        "x-sensitive": true,
+        "writeOnly": true
+      },
+      "kind": {
+        "type": "string"
+      },
+      "format": {
+        "type": "string"
+      },
+      "language": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "address",
+      "kind",
+      "format"
+    ]
+  },
+  "Action": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "string",
+    "enum": [
+      "play",
+      "pause",
+      "seek",
+      "live_edge",
+      "volume",
+      "mute",
+      "track",
+      "stop",
+      "other"
+    ],
+    "x-enum-labels": {
+      "play": "Resume.",
+      "pause": "Pause.",
+      "seek": "Go to a position.",
+      "live_edge": "Go to live.",
+      "volume": "Set the level.",
+      "mute": "Mute or unmute.",
+      "track": "Select a track.",
+      "stop": "End playback.",
+      "other": "A command this caller does not know."
+    },
+    "properties": {}
+  },
+  "RemoteState": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "phase": {
+        "type": "string",
+        "enum": [
+          "idle",
+          "loading",
+          "playing",
+          "waiting",
+          "paused",
+          "ended",
+          "failed",
+          "other"
+        ],
+        "x-enum-labels": {
+          "idle": "No item is playing.",
+          "loading": "Preparing the item.",
+          "playing": "Playing.",
+          "waiting": "Waiting for more of the item.",
+          "paused": "Paused.",
+          "ended": "The item played to its end.",
+          "failed": "The item could not play.",
+          "other": "The phase is unknown."
+        }
+      },
+      "at_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "at_unix_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "length_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "live_range": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "axis": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "end": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "axis",
+          "start"
+        ]
+      },
+      "behind_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "shown_unix_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 18446744073709551615
+      },
+      "speed": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 4294967295
+      },
+      "volume": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 0,
+        "maximum": 4294967295
+      },
+      "muted": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "media": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "live": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "by_others": {
+        "type": "boolean",
+        "default": false
+      },
+      "can": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "play",
+            "pause",
+            "seek",
+            "live_edge",
+            "volume",
+            "mute",
+            "track",
+            "stop",
+            "other"
+          ],
+          "x-enum-labels": {
+            "play": "Resume.",
+            "pause": "Pause.",
+            "seek": "Go to a position.",
+            "live_edge": "Go to live.",
+            "volume": "Set the level.",
+            "mute": "Mute or unmute.",
+            "track": "Select a track.",
+            "stop": "End playback.",
+            "other": "A command this caller does not know."
+          }
+        },
+        "default": []
+      },
+      "failed": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "why": {
+            "type": "string",
+            "enum": [
+              "not_reached",
+              "certificate",
+              "format",
+              "refused",
+              "gone",
+              "other"
+            ],
+            "x-enum-labels": {
+              "not_reached": "The device could not reach the item.",
+              "certificate": "A certificate could not be accepted.",
+              "format": "The device refused the format.",
+              "refused": "The device refused to play the item.",
+              "gone": "The device went away.",
+              "other": "Another or unknown cause."
+            }
+          },
+          "reason": {
+            "type": "string"
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "why",
+          "reason"
+        ]
+      },
+      "tracks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "language": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "chosen": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "kind"
+          ]
+        },
+        "default": []
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "phase"
+    ]
+  },
+  "Playing": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "format": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "live": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "additionalProperties": false
+  },
+  "RemoteTrack": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "kind": {
+        "type": "string"
+      },
+      "language": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "chosen": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "id",
+      "kind"
+    ]
+  },
+  "Phase": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "string",
+    "enum": [
+      "idle",
+      "loading",
+      "playing",
+      "waiting",
+      "paused",
+      "ended",
+      "failed",
+      "other"
+    ],
+    "x-enum-labels": {
+      "idle": "No item is playing.",
+      "loading": "Preparing the item.",
+      "playing": "Playing.",
+      "waiting": "Waiting for more of the item.",
+      "paused": "Paused.",
+      "ended": "The item played to its end.",
+      "failed": "The item could not play.",
+      "other": "The phase is unknown."
+    },
+    "properties": {}
+  },
+  "Failure": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "why": {
+        "type": "string",
+        "enum": [
+          "not_reached",
+          "certificate",
+          "format",
+          "refused",
+          "gone",
+          "other"
+        ],
+        "x-enum-labels": {
+          "not_reached": "The device could not reach the item.",
+          "certificate": "A certificate could not be accepted.",
+          "format": "The device refused the format.",
+          "refused": "The device refused to play the item.",
+          "gone": "The device went away.",
+          "other": "Another or unknown cause."
+        }
+      },
+      "reason": {
+        "type": "string"
+      },
+      "format": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "why",
+      "reason"
+    ]
+  },
+  "FailureCause": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "string",
+    "enum": [
+      "not_reached",
+      "certificate",
+      "format",
+      "refused",
+      "gone",
+      "other"
+    ],
+    "x-enum-labels": {
+      "not_reached": "The device could not reach the item.",
+      "certificate": "A certificate could not be accepted.",
+      "format": "The device refused the format.",
+      "refused": "The device refused to play the item.",
+      "gone": "The device went away.",
+      "other": "Another or unknown cause."
+    },
+    "properties": {}
+  },
   "Answer": [
     {
       "answer": "Text",
@@ -2131,6 +3228,37 @@
     },
     {
       "answer": "Missing"
+    }
+  ],
+  "Command": [
+    {
+      "command": "play"
+    },
+    {
+      "command": "pause"
+    },
+    {
+      "command": "seek",
+      "ms": 10
+    },
+    {
+      "command": "live_edge"
+    },
+    {
+      "command": "volume",
+      "level": 500
+    },
+    {
+      "command": "mute",
+      "muted": true
+    },
+    {
+      "command": "track",
+      "kind": "text",
+      "id": "one"
+    },
+    {
+      "command": "stop"
     }
   ]
 }

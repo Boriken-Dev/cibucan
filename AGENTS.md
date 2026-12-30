@@ -7,7 +7,7 @@ the repository fits together and how to work in it.
 
 | Path | What |
 | --- | --- |
-| `crates/cibucan/` | the core: units, pools, batches, the kinds `Step`, `Run`, `Signal` and `Outlet`, the planner, the runner, `testing` |
+| `crates/cibucan/` | the core: units, pools, batches, the kinds `Step`, `Run`, `Signal`, `Outlet` and `Receivers`, the planner, the runner, `testing` |
 | `crates/cibucan-media/` | media on top of the core: formats, limits, typed views over a unit, the byte session kind, `plan` |
 | `crates/cibucan-kit/` | sessions over processes and threads, fallback across devices, trackers, the 2 s cutter, slicing, `ByteStep` |
 | `crates/cibucan-ffmpeg/` | the FFmpeg engine, its `plugin/` (one `providers!` line) and its worker and stand-in programs |

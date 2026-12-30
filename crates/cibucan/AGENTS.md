@@ -119,9 +119,34 @@ pub enum Answer {                                       // as a map: tag `answer
   begin. It still begins where a client that starts there cannot read a few units shown before its first whole one,
   and drops them.
 
+## Receivers (`receivers`)
+
+- `Receivers::{describe -> ReceiversInfo, found -> Found, watch(Object<dyn FoundEvents>) -> Object<dyn FoundWatch>,
+  add(&str) -> Receiver, open(id, Object<dyn RemoteEvents>) -> Object<dyn Remote>}`. The first `found` starts discovery
+  and returns immediately. A watch receives whole snapshots until it is released or dropped. The host remembers any
+  addresses it wants to add again and controls who can add them.
+- `Remote::{load(Media), next(Media), command(Command), state -> RemoteState, leave(stop)}`. Opening observes the
+  device. Loading replaces its item. Queuing is optional. Leaving with `stop = false` or dropping leaves it playing.
+  `RemoteEvents::{changed, away, back, gone}` reports state, retrying, resumption, and the end of observation.
+- `Receiver::takes` lists media types, piece types and encodings by track kind. Limits are as the format or converter
+  names them. `not_sure` marks an estimate. `busy_with` is device data whose audience the host chooses.
+- `Media::range` is on `model::axis::TIME`, from the item's own beginning, with an exclusive end. On an item still
+  being made, the clock is that of the list handed to the device. There is at most one start: `range.start` above 0,
+  `start_unix_ms` or `start_behind_ms` (the last two only of a live item); beside one of those, `range` gives the end.
+  `Media::validate` says so.
+  `RemoteState` reports positions when known. `at_unix_ms` dates `at_ms`. For live hand-over, use `shown_unix_ms`
+  where known, then `behind_ms`. `speed` and volume are in thousandths. `can` lists available commands.
+- Fetch addresses can hold credentials. The request models hide them from `Debug`. `RemoteState::media` carries no
+  addresses. Only a failure whose `why` is `Format` asks the host to try another format.
+- With `testing`, `testing::receivers::MockReceivers::new(Receiver, now_unix_ms)` makes one device. `advance(ms)`
+  moves its clock, `refuse(format)` rejects future loads, `by_others(state)` simulates another controller,
+  `busy_with(what)` says the device is in use, and `away`, `back` and `vanish` drive availability. `testing::receivers::suite(provider, id, media, wait)` checks
+  open, load, leave without stopping, and leave with stop through the object kinds.
+
 ## Models (setup only, never per unit)
 
 - `Described { form, description: Map }`, `new(form)`, `with(property, value)`, `property(name)`.
+- `Range { axis, start: u64, end: Option<u64> }` (which part of an item, `end` excluded), `axis::{TIME, UNITS, BYTES}`.
 - `Limit { property, compare, value }`: `at_most`, `at_least`, `exactly`, `one_of`; `holds(&Map)` (a property the
   description lacks does not hold), `holds_for(&Value)`, `apply(&mut Map)`. `compare::{AT_MOST, AT_LEAST, EXACTLY,
   ONE_OF, ALL}`. Numbers compare by value, text by bytes.

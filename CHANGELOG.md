@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- `cibucan`: receiver kinds for finding devices, controlling playback by address, and watching device and
+  playback changes, with a clock-driven mock and contract suite.
+
 - `cibucan`: a host can say how long the piece being made will be (`Making::length_ms`) and how long those
   after it (`Pieces::ahead_ms`). Both are optional, and an outlet that is told neither lists what it did.
 - `cibucan-dash`: a live item in parts whose host says those lengths is listed from its first part on: a

@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use cibucan::guatiao::library::Kind;
 use cibucan::guatiao::library::kind::{kind_document, undescribed_kinds};
 use cibucan::guatiao::{Alloc, List, Map, Schema, ToValue, Value};
-use cibucan::{KINDS, Listing, Outlet, Run, Signal, Step, Target};
+use cibucan::{
+    FoundEvents, FoundWatch, KINDS, Listing, Outlet, Receivers, Remote, RemoteEvents, Run, Signal,
+    Step, Target,
+};
 use guatiao_serde::Presentation;
 use guatiao_serde::text::json;
 
@@ -137,6 +140,11 @@ fn every_kind_has_the_table_built_steps_were_built_against() {
         table::<dyn Target>(),
         table::<dyn Outlet>(),
         table::<dyn Listing>(),
+        table::<dyn Receivers>(),
+        table::<dyn Remote>(),
+        table::<dyn RemoteEvents>(),
+        table::<dyn FoundEvents>(),
+        table::<dyn FoundWatch>(),
     ];
     assert_eq!(
         tables, PINNED,
@@ -144,13 +152,18 @@ fn every_kind_has_the_table_built_steps_were_built_against() {
     );
 }
 
-const PINNED: [(&str, bool, u32); 6] = [
+const PINNED: [(&str, bool, u32); 11] = [
     ("cibucan_converter", false, 2_246_187_106),
     ("cibucan_run", true, 2_210_935_257),
     ("cibucan_signal", true, 285_977_336),
     ("cibucan_target", true, 1_993_324_860),
     ("cibucan_outlet", false, 3_837_283_314),
     ("cibucan_listing", true, 2_561_230_587),
+    ("cibucan_receivers", false, 2_915_310_128),
+    ("cibucan_remote", true, 2_510_913_913),
+    ("cibucan_remote_events", true, 2_110_123_486),
+    ("cibucan_found_events", true, 1_008_618_378),
+    ("cibucan_found_watch", true, 3_614_811_017),
 ];
 
 fn required<T: Schema>() -> Vec<String> {
@@ -269,6 +282,7 @@ fn models() -> String {
         Answer, Asked, Item, Making, OutletInfo, Part, Piece, Pieces, Rendition, Track,
     };
     use cibucan::plan::{Plan, Request, Source, Stage, Tee, Want};
+    use cibucan::receivers::*;
     let mut all = Map::new();
     macro_rules! schemas {
         ($($model:ident),* $(,)?) => {$(
@@ -277,9 +291,52 @@ fn models() -> String {
         )*};
     }
     schemas!(
-        Described, Limit, Obeys, Input, Output, Need, Cost, Edge, Edges, Open, Ask, Progress,
-        Notice, Want, Request, Source, Stage, Tee, Plan, OutletInfo, Asked, Item, Rendition, Track,
-        Pieces, Piece, Making, Part,
+        Described,
+        Limit,
+        Obeys,
+        Input,
+        Output,
+        Need,
+        Cost,
+        Edge,
+        Edges,
+        Open,
+        Ask,
+        Progress,
+        Notice,
+        Want,
+        Request,
+        Source,
+        Stage,
+        Tee,
+        Plan,
+        OutletInfo,
+        Asked,
+        Item,
+        Rendition,
+        Track,
+        Pieces,
+        Piece,
+        Making,
+        Part,
+        Range,
+        ReceiversInfo,
+        Found,
+        FindFailure,
+        FindCause,
+        Receiver,
+        Shape,
+        Takes,
+        TrackTakes,
+        Media,
+        MediaTrack,
+        Action,
+        RemoteState,
+        Playing,
+        RemoteTrack,
+        Phase,
+        Failure,
+        FailureCause,
     );
     let rendition = || "a".to_string();
     let answers = [
@@ -307,6 +364,28 @@ fn models() -> String {
         .iter()
         .map(|answer| answer.to_value().expect("an answer is a value"));
     all.set("Answer", Value::from(answers.collect::<List>()));
+    let commands = [
+        Command::Play,
+        Command::Pause,
+        Command::Seek { ms: 10 },
+        Command::LiveEdge,
+        Command::Volume { level: 500 },
+        Command::Mute { muted: true },
+        Command::Track {
+            kind: "text".into(),
+            id: Some("one".into()),
+        },
+        Command::Stop,
+    ];
+    all.set(
+        "Command",
+        Value::from(
+            commands
+                .iter()
+                .map(|command| command.to_value().expect("command"))
+                .collect::<List>(),
+        ),
+    );
     pretty(&Value::from(all))
 }
 
@@ -368,6 +447,11 @@ fn the_committed_description_is_what_this_build_describes() {
         "cibucan_target",
         "cibucan_outlet",
         "cibucan_listing",
+        "cibucan_receivers",
+        "cibucan_remote",
+        "cibucan_remote_events",
+        "cibucan_found_events",
+        "cibucan_found_watch",
     ];
     assert_eq!(
         undescribed_kinds(&kind_document(KINDS), names).expect("a document"),
