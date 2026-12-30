@@ -794,6 +794,13 @@ pub fn cued_matroska(bytes: &[u8]) -> Result<Vec<u8>, String> {
     written_again(bytes, "matroska", false)
 }
 
+/// `bytes` written again as a transport stream whose sound frames share packets, as a broadcast's do and the
+/// program's: what [`make`] writes has one to a packet.
+#[cfg(test)]
+pub(crate) fn packed_ts(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    written_again(bytes, "mpegts", false)
+}
+
 /// `bytes` written again as `container`, through files, since its writer goes back in what it wrote.
 fn written_again(bytes: &[u8], container: &str, moov_first: bool) -> Result<Vec<u8>, String> {
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -840,6 +847,10 @@ fn write_plain(
         map.push(Some((made.index(), stream.time_base())));
     }
     let mut options = ffmpeg::Dictionary::new();
+    // How long a transport stream's writer may hold sound to fill a packet: the program's own.
+    if container == "mpegts" {
+        options.set("max_delay", "700000");
+    }
     if moov_first {
         options.set("movflags", "faststart");
     }

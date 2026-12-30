@@ -2,15 +2,19 @@
 //! container a broadcast damaged.
 
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::io::Read;
 
 use cibucan_media::formats::medium;
 
-use super::super::parts::{Reading, Sounds, Split, Tracks};
+use super::super::parts::{Reading, Sounds, Split, Tracks, options_of};
 use super::super::rules::Clock;
 use super::super::sample::{self, Sample};
 use super::clock::split_all;
 use super::library;
+use crate::raw;
 
 /// The mediums and codecs of the tracks `reading` gives of `bytes`, and how many packets.
 fn given(bytes: &[u8], reading: Reading) -> Result<Vec<(String, String, usize)>, String> {
@@ -25,6 +29,80 @@ fn of(picture: Option<u32>, sounds: Sounds) -> Reading {
         tracks: Tracks::Of { picture, sounds },
         ..Reading::default()
     }
+}
+
+/// A reader that hands out a little at a time and counts what was taken of it.
+struct Counted(std::io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
+
+impl Read for Counted {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let most = into.len().min(4096);
+        let taken = self.0.read(&mut into[..most])?;
+        self.1.fetch_add(taken, Ordering::Relaxed);
+        Ok(taken)
+    }
+}
+
+#[test]
+fn a_live_input_is_looked_at_for_fewer_pictures() {
+    let made = sample::make(
+        library(),
+        &Sample {
+            busy: true,
+            ..Sample::new("video/mp2t", 320, 180)
+        },
+    )
+    .expect("made");
+    let looked = |live: bool| {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let reader = Counted(std::io::Cursor::new(made.clone()), Arc::clone(&taken));
+        let reading = Reading {
+            look: Some(2_000_000),
+            live,
+            ..Reading::default()
+        };
+        let input = raw::input_from(Box::new(reader), options_of(&reading)).expect("opened");
+        let rate = input.streams().next().expect("a picture").rate();
+        (taken.load(Ordering::Relaxed), rate)
+    };
+    let ((live, live_rate), (whole, whole_rate)) = (looked(true), looked(false));
+    assert!(
+        live < whole,
+        "{live} bytes looked at live, {whole} of one all there"
+    );
+    assert_eq!(live_rate, whole_rate);
+}
+
+/// Frames of sound that share a transport stream's packet have no time of their own, and a short look ends before the
+/// libraries know their length: the split times them.
+#[test]
+fn every_frame_of_sound_has_its_time_after_a_short_look() {
+    // At 60 pictures a second, the pictures looked at are over before the second packet of sound.
+    let made = sample::make(
+        library(),
+        &Sample {
+            rate: 60,
+            pictures: 120,
+            ..Sample::new("video/mp2t", 320, 180)
+        },
+    )
+    .expect("made");
+    let made = sample::packed_ts(&made).expect("packed");
+    let sound = |live: bool| {
+        let reading = Reading {
+            look: Some(2_000_000),
+            live,
+            ..Reading::default()
+        };
+        let tracks = split_all(&made, reading).expect("split");
+        let sound = tracks
+            .into_iter()
+            .find(|(described, _)| described.medium == medium::SOUND);
+        sound.expect("sound").1
+    };
+    let (live, whole) = (sound(true), sound(false));
+    assert!(live.windows(2).all(|two| two[1].1 > two[0].1), "{live:?}");
+    assert_eq!(live, whole);
 }
 
 #[test]
@@ -125,6 +203,7 @@ fn a_damaged_broadcast_is_read_on_to_its_end_and_pictures_begin_where_one_can_be
         look: Some(2_000_000),
         damaged: true,
         shown: true,
+        live: false,
     };
     let sent = given(&whole, reading.clone()).expect("split")[0].2;
     let pictures = given(&damaged, reading.clone()).expect("read on")[0].2;

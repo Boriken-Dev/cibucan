@@ -700,6 +700,8 @@ pub(crate) struct Reading {
     /// The picture is placed by when it is shown, as what decodes it needs, and one that comes before any a decoder
     /// can begin at, or needs one that did, is not given; else by when it is decoded.
     pub shown: bool,
+    /// The input comes as it is made: fewer pictures are waited for to know their rate.
+    pub live: bool,
 }
 
 /// Which of a container's tracks a split gives. A still picture attached to a file is never one of its pictures.
@@ -977,12 +979,8 @@ fn next_packet(
     }
 }
 
-fn split(
-    reader: Box<dyn std::io::Read + Send>,
-    shared: &Arc<SplitShared>,
-    timing: &Mutex<Timing>,
-    reading: &Reading,
-) -> Result<(), String> {
+/// What a container is opened with for `reading`.
+pub(super) fn options_of(reading: &Reading) -> Dictionary<'static> {
     let mut options = Dictionary::new();
     options.set(
         "fflags",
@@ -996,6 +994,19 @@ fn split(
         options.set("analyzeduration", &look.to_string());
         options.set("probesize", &look.to_string());
     }
+    if reading.live {
+        options.set("fpsprobesize", crate::arguments::RATE_PICTURES);
+    }
+    options
+}
+
+fn split(
+    reader: Box<dyn std::io::Read + Send>,
+    shared: &Arc<SplitShared>,
+    timing: &Mutex<Timing>,
+    reading: &Reading,
+) -> Result<(), String> {
+    let options = options_of(reading);
     let (mut input, order) = match reading.tracks {
         Tracks::Text(number) => super::subtitles::alone(reader, options, number)?,
         _ => {
@@ -1011,6 +1022,8 @@ fn split(
     let mut framed = alloc::vec![false; count];
     // The sound that primes a decoder, in the stream's ticks.
     let mut primed = alloc::vec![0; count];
+    // How long a frame of sound lasts, in the stream's ticks; 0 where the stream does not say, and for a picture.
+    let mut lasts = alloc::vec![0; count];
     for (place, index) in order.iter().enumerate() {
         let stream = input.stream(*index).ok_or("a stream went away")?;
         places[*index] = Some(place);
@@ -1020,6 +1033,8 @@ fn split(
         if rate > 0 {
             primed[*index] =
                 raw::priming_of(&stream.parameters()).rescale(Rational(1, rate), bases[*index]);
+            lasts[*index] = raw::frame_samples_of(&stream.parameters())
+                .rescale(Rational(1, rate), bases[*index]);
         }
     }
     // Framed AAC is handed on bare, its headers skipped, with the setup its first frame says: the container's own
@@ -1121,6 +1136,8 @@ fn split(
     let mut gave: Vec<Option<i64>> = alloc::vec![None; order.len()];
     let mut jump: Option<Jump> = None;
     let mut waited = Duration::ZERO;
+    // When the sound that follows each track's last frame is due, on the input's own clock.
+    let mut follows: Vec<Option<i64>> = alloc::vec![None; count];
     loop {
         let packet = match early.pop_front() {
             Some(packet) => Some(packet),
@@ -1156,6 +1173,19 @@ fn split(
                 None if said[of].is_some() => continue,
                 None => {}
             }
+        }
+        // Frames after the first in one of a transport stream's packets have no time of their own. The libraries give
+        // them one by their length, which they may not know yet when the look at the input was short.
+        if lasts[of] > 0 {
+            if packet.pts().is_none()
+                && packet.dts().is_none()
+                && let Some(at) = follows[of]
+            {
+                packet.set_pts(Some(at));
+                packet.set_dts(Some(at));
+                packet.set_duration(lasts[of]);
+            }
+            follows[of] = packet.dts().or(packet.pts()).map(|at| at + lasts[of]);
         }
         // The libraries put the last minute before a stream's clock is at zero again below zero, where an output that
         // keeps the clock has no place for it: it is put where the stream says.
@@ -1532,6 +1562,8 @@ pub(crate) struct Decode {
     device: Option<(Arc<raw::Device>, String)>,
     /// Decoders of the system's tried first, quietly, by name; FFmpeg's own after.
     system: Vec<String>,
+    /// The input comes as it is made: a picture held back is a picture's time waited.
+    live: bool,
     /// The decoder open is one of the system's and has given nothing yet: some open where the machine has none and
     /// refuse the first packet, so what it is given is kept for FFmpeg's own until it gives a picture.
     unproven: bool,
@@ -1586,6 +1618,7 @@ impl Decode {
         Decode {
             device,
             system: Vec::new(),
+            live: false,
             unproven: false,
             damaged: false,
             refused: (0, String::new()),
@@ -1626,6 +1659,22 @@ impl Decode {
         Decode {
             system: names.iter().map(ToString::to_string).collect(),
             ..Decode::new(None)
+        }
+    }
+
+    /// The same decoder, of an input that comes as it is made when `live`: its pictures are held back little.
+    pub(crate) fn live(mut self, live: bool) -> Decode {
+        self.live = live;
+        self
+    }
+
+    /// The threads of the open decoder.
+    #[cfg(test)]
+    pub(crate) fn threads(&self) -> Option<usize> {
+        match &self.decoder {
+            Some(Decoder::Picture(decoder)) => Some(decoder.threading().count),
+            Some(Decoder::Sound(decoder)) => Some(decoder.threading().count),
+            None => None,
         }
     }
 
@@ -1740,9 +1789,16 @@ impl Decode {
         }
         let mut context =
             codec::Context::from_parameters(parameters).map_err(|why| failed("a decoder", why))?;
+        // Sound gains nothing from threads. A picture from an input that is all there has as many as FFmpeg takes by
+        // itself; a live one's few, since each frame thread gives its picture one later.
+        let count = match (picture, self.live) {
+            (false, _) => 1,
+            (true, false) => 0,
+            (true, true) => crate::arguments::live_threads(packets.width, packets.height),
+        };
         context.set_threading(ffmpeg::threading::Config {
             kind: ffmpeg::threading::Type::Frame,
-            count: 0,
+            count,
         });
         let mut made = context.decoder();
         made.set_packet_time_base(self.time_base);

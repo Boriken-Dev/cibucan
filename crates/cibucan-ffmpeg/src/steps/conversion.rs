@@ -114,7 +114,7 @@ fn essence(conversion: &Conversion) -> &'static str {
 }
 
 /// How `conversion` reads its input.
-fn reading(conversion: &Conversion) -> Reading {
+pub(super) fn reading(conversion: &Conversion) -> Reading {
     let clock = match (conversion.keep_clock, conversion.tracks.began_ms) {
         (true, Some(began_ms)) => Clock::Began(began_ms),
         (true, None) => Clock::Kept,
@@ -139,6 +139,8 @@ fn reading(conversion: &Conversion) -> Reading {
         }),
         damaged: true,
         shown: matches!(conversion.picture, Picture::Encoded(_)),
+        // Only an encoder is told that the input is all there; a picture handed on is taken as it comes.
+        live: !matches!(&conversion.picture, Picture::Encoded(encoding) if encoding.ahead),
     }
 }
 
@@ -175,6 +177,20 @@ fn asked_of_picture(
         language: track.and_then(|track| track.language.clone()),
         ..Asked::default()
     }
+}
+
+/// The decoder of the picture `encoding` encodes: on `device` when one is given, else one of `systems` or FFmpeg's.
+pub(super) fn picture_decoder(
+    device: Option<(Arc<raw::Device>, String)>,
+    systems: &[&str],
+    encoding: &Encoding,
+) -> Decode {
+    let decode = match device {
+        Some(device) => Decode::new(Some(device)),
+        None => Decode::trying_system(systems),
+    };
+    // An encoder that may not look ahead is fed as the input is made: nothing before it holds pictures back.
+    decode.over_damage().live(!encoding.ahead)
 }
 
 /// The encoders tried for `encoding`, FFmpeg's own last; on a device, its alone.
@@ -276,13 +292,13 @@ fn pipeline_of(conversion: &Conversion, split: Split, wake: Wake) -> Result<Pipe
                 let decoded = match device.and_then(|on| Some((on.decoder.as_ref()?, &on.which))) {
                     Some((kind, which)) => {
                         let device = raw::Device::open(kind, which.as_deref())?;
-                        let decode = Decode::new(Some((Arc::new(device), kind.clone())));
-                        let surfaces =
-                            parts.after(from, "decode on a device", decode.over_damage());
+                        let device = Some((Arc::new(device), kind.clone()));
+                        let decode = picture_decoder(device, systems, encoding);
+                        let surfaces = parts.after(from, "decode on a device", decode);
                         parts.after(surfaces, "download", Download::new())
                     }
                     None => {
-                        let decode = Decode::trying_system(systems).over_damage();
+                        let decode = picture_decoder(None, systems, encoding);
                         let decode = Apart::new(decode, Arc::clone(&wake)).map_err(said)?;
                         parts.after(from, "decode", decode)
                     }

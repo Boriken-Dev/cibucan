@@ -1022,6 +1022,73 @@ fn d3d11_pictures_say_what_a_receiver_needs() {
     });
 }
 
+/// The decoder of a live conversion has few frame threads, so it gives its first picture after few packets; that of a
+/// whole one has as many as FFmpeg takes by itself. A sound decoder has one either way.
+#[test]
+fn only_a_live_conversions_decoder_holds_few_pictures_back() {
+    cibucan::testing::within(600, || {
+        let made = sample::make(
+            library(),
+            &Sample {
+                b_frames: Some(2),
+                ..Sample::new("video/mp4", 320, 180)
+            },
+        )
+        .expect("a sample");
+        let conversion = |words: &[&str]| {
+            let words = words.iter().map(ToString::to_string);
+            crate::library::Conversion::from_words(words).expect("words")
+        };
+        let decoded = |track: usize, words: &[&str]| {
+            let conversion = conversion(words);
+            let crate::library::Picture::Encoded(encoding) = &conversion.picture else {
+                panic!("a picture that is encoded");
+            };
+            let (described, packets) = tracks_of(&made).swap_remove(track);
+            let mut decode = match track {
+                0 => super::conversion::picture_decoder(None, &[], encoding),
+                _ => Decode::new(None),
+            };
+            decode.described(0, &described).expect("described");
+            for (before, unit) in packets.into_iter().enumerate() {
+                assert!(decode.put(0, unit).expect("put").is_none());
+                if decode.take(0).expect("taken").is_some() {
+                    return (before + 1, decode.threads().expect("open"));
+                }
+            }
+            panic!("nothing was decoded");
+        };
+        let live: &[&str] = &["to=mp4", "picture=h264"];
+        let whole: &[&str] = &["to=mp4", "picture=h264", "ahead=yes"];
+        let cores = std::thread::available_parallelism().map_or(2, |cores| cores.get());
+        let (live_packets, live_threads) = decoded(0, live);
+        let (whole_packets, whole_threads) = decoded(0, whole);
+        assert_eq!(live_threads, cores.min(2));
+        let by_itself = {
+            let mut decode = Decode::new(None);
+            let (described, packets) = tracks_of(&made).swap_remove(0);
+            decode.described(0, &described).expect("described");
+            let first = packets.into_iter().next().expect("a packet");
+            assert!(decode.put(0, first).expect("put").is_none());
+            decode.threads().expect("open")
+        };
+        assert_eq!(whole_threads, by_itself);
+        // A machine of one or two cores holds no more back for a whole input than for a live one.
+        if cores > 2 {
+            assert!(whole_threads > live_threads, "{whole_threads}");
+            assert!(
+                live_packets < whole_packets,
+                "{live_packets} packets live, {whole_packets} whole"
+            );
+        }
+        assert_eq!(decoded(1, live).1, 1);
+        // Its split waits for fewer pictures, and so does one that hands them on: nothing says those are all there.
+        assert!(super::conversion::reading(&conversion(live)).live);
+        assert!(!super::conversion::reading(&conversion(whole)).live);
+        assert!(super::conversion::reading(&conversion(&["to=mp4", "picture=copy"])).live);
+    });
+}
+
 /// What a container holds: each track's description and its packets.
 fn tracks_of(bytes: &[u8]) -> Vec<(Map, Vec<Unit>)> {
     let mut split = Split::start(Arc::new(|| {})).expect("a split");

@@ -1735,6 +1735,12 @@ pub(crate) fn priming_of(parameters: &codec::Parameters) -> i64 {
     i64::from(unsafe { (*parameters.as_ptr()).initial_padding }).max(0)
 }
 
+/// Samples a frame of sound of `parameters` holds; 0 where they do not say.
+pub(crate) fn frame_samples_of(parameters: &codec::Parameters) -> i64 {
+    // SAFETY: the parameters are alive for the borrow; a plain field is read.
+    i64::from(unsafe { (*parameters.as_ptr()).frame_size }).max(0)
+}
+
 /// The profile parameters name, as the libraries number it.
 pub(crate) fn profile_of(parameters: &codec::Parameters) -> i32 {
     // SAFETY: the parameters are alive for the borrow; a plain field is read.

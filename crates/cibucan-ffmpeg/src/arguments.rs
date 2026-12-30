@@ -542,6 +542,20 @@ pub fn encoders(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<&'static 
     Ok(needed)
 }
 
+/// Pictures looked at to know their rate where the input comes as it is made. FFmpeg's own twenty are most of a
+/// second of it.
+pub(crate) const RATE_PICTURES: &str = "8";
+
+/// The frame threads the picture's decoder of a live input asks for: each holds a picture back, so as few as still
+/// decode well above real time. More than 1920x1088, or a size not said, wants more. Never more than the machine has.
+pub(crate) fn live_threads(width: Option<u32>, height: Option<u32>) -> usize {
+    let small = width
+        .zip(height)
+        .is_some_and(|(width, height)| u64::from(width) * u64::from(height) <= 1920 * 1088);
+    let wanted = if small { 2 } else { 8 };
+    std::thread::available_parallelism().map_or(wanted, |cores| wanted.min(cores.get()))
+}
+
 /// The arguments that make `ffmpeg` perform `spec`, reading standard input
 /// and writing standard output.
 pub fn arguments(spec: &ProcessSpec, settings: &Settings) -> Result<Vec<String>, Refusal> {
@@ -580,11 +594,34 @@ pub(crate) fn arguments_at(
     let container = output_container(spec);
     // Two seconds of looking at the input, not the default five: this is
     // the wait before the first output byte. Video copied into a container
-    // that describes it first is looked at until it has shown its size,
-    // which it does at a keyframe; looking stops as soon as it has.
+    // that describes it first may need longer, to a keyframe, which says
+    // its size.
     let copied_whole = recoded.is_none() && describes_streams_first(&container);
     let look = if copied_whole { "6000000" } else { "2000000" };
     push(&["-analyzeduration", look, "-probesize", look]);
+    // AAC as it is broadcast and streamed carries its description in
+    // every frame, where MP4 and Matroska want it once, up front. Copied
+    // into MP4 it is moved there; Matroska writes its header before the
+    // first frame has given it up, so there the sound is encoded again.
+    let framed = spec.input.audio_codec.as_deref() == Some(audio::AAC)
+        && !describes_streams_first(spec.input.container.as_deref().unwrap_or_default());
+    let again = (framed && container == container::MATROSKA).then_some(audio::AAC);
+    // An input that comes as it is made is not waited for longer than it takes to know it, and its decoders hold
+    // little back. The program waits out the whole look at a transport stream, for programs that may yet be named,
+    // unless told not to scan for them.
+    if !spec.whole {
+        if spec.input.container.as_deref() == Some(container::MPEG_TS) {
+            push(&["-scan_all_pmts", "0"]);
+        }
+        push(&["-fpsprobesize", RATE_PICTURES]);
+        if recoded.is_some() && !blank(spec) {
+            let threads = live_threads(spec.input.width, spec.input.height);
+            push(&["-threads:v", &threads.to_string()]);
+        }
+        if spec.audio_codec.is_some() || again.is_some() {
+            push(&["-threads:a", "1"]);
+        }
+    }
     let on_device = settings
         .hardware
         .as_ref()
@@ -740,13 +777,6 @@ pub(crate) fn arguments_at(
         push(&["-c:v", "copy"]);
     }
 
-    // AAC as it is broadcast and streamed carries its description in
-    // every frame, where MP4 and Matroska want it once, up front. Copied
-    // into MP4 it is moved there; Matroska writes its header before the
-    // first frame has given it up, so there the sound is encoded again.
-    let framed = spec.input.audio_codec.as_deref() == Some(audio::AAC)
-        && !describes_streams_first(spec.input.container.as_deref().unwrap_or_default());
-    let again = (framed && container == container::MATROSKA).then_some(audio::AAC);
     let moved = spec.audio_codec.is_none() && framed && container == container::MP4;
     match spec.audio_codec.as_deref().or(again) {
         Some(codec) => {
@@ -1104,10 +1134,90 @@ mod tests {
         }
     }
 
-    fn line(spec: &ProcessSpec) -> String {
+    fn words(spec: &ProcessSpec) -> String {
         arguments(spec, &Settings::default())
             .expect("a command")
             .join(" ")
+    }
+
+    /// The command without what it says only of a live input.
+    fn line(spec: &ProcessSpec) -> String {
+        let threads = live_threads(spec.input.width, spec.input.height);
+        words(spec)
+            .replace("-scan_all_pmts 0 ", "")
+            .replace(&format!("-fpsprobesize {RATE_PICTURES} "), "")
+            .replace(&format!("-threads:v {threads} "), "")
+            .replace("-threads:a 1 ", "")
+    }
+
+    #[test]
+    fn a_live_input_is_not_looked_at_longer_than_it_takes_to_know_it() {
+        // Copied, so that what is looked for longer is here too.
+        let live = ProcessSpec {
+            container: Some(container::MP4.to_string()),
+            ..spec()
+        };
+        let said = words(&live);
+        assert!(
+            said.contains(" -probesize 6000000 -scan_all_pmts 0 -fpsprobesize 8 "),
+            "{said}"
+        );
+        // An option of the transport stream reader's: any other input would be refused it.
+        let other = words(&ProcessSpec {
+            input: StreamInfo {
+                container: Some(container::MATROSKA.to_string()),
+                ..spec().input
+            },
+            ..live.clone()
+        });
+        assert!(!other.contains("-scan_all_pmts"), "{other}");
+        assert!(other.contains(" -fpsprobesize 8 "), "{other}");
+        // All there: nothing is waited for, and the program looks as it does.
+        let whole = words(&ProcessSpec {
+            whole: true,
+            ..live
+        });
+        assert!(!whole.contains("-scan_all_pmts"), "{whole}");
+        assert!(!whole.contains("-fpsprobesize"), "{whole}");
+    }
+
+    #[test]
+    fn only_a_live_input_s_decoders_are_asked_for_few_threads() {
+        let sized = |size: Option<(u32, u32)>| ProcessSpec {
+            video_codec: Some(video::H264.to_string()),
+            audio_codec: Some(audio::AAC.to_string()),
+            input: StreamInfo {
+                width: size.map(|(width, _)| width),
+                height: size.map(|(_, height)| height),
+                ..spec().input
+            },
+            ..spec()
+        };
+        let cores = std::thread::available_parallelism().map_or(8, |cores| cores.get());
+        for (size, threads) in [
+            (Some((1280, 720)), 2),
+            (Some((1920, 1088)), 2),
+            (Some((3840, 2160)), 8),
+            (None, 8),
+        ] {
+            let live = words(&sized(size));
+            let (input, output) = live.split_once(" -i pipe:0 ").expect("an input");
+            let asked = format!(" -threads:v {} -threads:a 1 ", threads.min(cores));
+            assert!(input.contains(&asked), "{size:?}: {live}");
+            assert!(!output.contains("-threads"), "{live}");
+            // All there: what the program takes by itself, as ever.
+            let whole = words(&ProcessSpec {
+                whole: true,
+                ..sized(size)
+            });
+            assert!(!whole.contains("-threads"), "{whole}");
+        }
+        // Nothing decoded, nothing said.
+        let copied = words(&ProcessSpec {
+            container: Some(container::MATROSKA.to_string()),
+            ..spec()
+        });
+        assert!(!copied.contains("-threads"), "{copied}");
     }
 
     const INPUT: &str = "-hide_banner -loglevel error -fflags +genpts+discardcorrupt \
