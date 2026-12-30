@@ -315,6 +315,10 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
 - `StreamSpec::keep_size` of `Some(true)` keeps the first size in a transport stream too. A picture it could have
   handed on is encoded, since that is the only way to hold its size. It is `Conversion::keep_size` on the libraries and
   `size=first` in the worker's words; the command keeps the first size whenever it encodes.
+- With `keep_clock` and `starts_at_ms` an encoded picture's keyframes are the first picture of every two seconds of that
+  clock where the input is in another codec, or where `StreamSpec::clock_keyframes` asks for it. Else a picture encoded
+  in the codec it is in keeps the input's. `SessionInfo::clock_keyframes` is `Some(true)` where they are the clock's for
+  certain: not for an input whose codec nobody said, unless it was asked, and never for a picture handed on.
 - A transport stream of several sounds waits 2 s for one that is quiet, not the muxer's 10.
 - A track that was away is placed where the others are when it comes back.
 - A jump of the input's clock (back by over 1 s, ahead by over 10 s) is closed where the output counts for itself or

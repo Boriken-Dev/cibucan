@@ -13,6 +13,10 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-dash`: a live item in parts whose host says those lengths is listed from its first part on: a
   `SegmentTimeline` with the piece being made at the length it will have, and as many after it as the host
   names. `minimumUpdatePeriod` is then half of what is named past the next piece, and never under a part.
+- `cibucan-media`: `StreamSpec::clock_keyframes` asks for keyframes at the first picture of every two seconds of the
+  kept clock whatever codec the input's picture is in, and `SessionInfo::clock_keyframes` says that they are there. Both
+  are optional: not asked, a picture encoded in the codec it is in keeps the input's keyframes, as before.
+- `cibucan-ffmpeg`: does so on the libraries, in the worker and by the command (`media::ProcessSpec::clock_keyframes`).
 - `cibucan-ffmpeg`: `video/*` and `audio/*` as `Spec::from`, for an input whose container is not known: FFmpeg finds
   it out, on the libraries and by the command.
 - `cibucan-media`: `StreamSpec::keep_size`, which holds every picture to the size of the first, in a transport stream
