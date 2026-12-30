@@ -51,6 +51,12 @@ this one, behind the same kind.
   on a canvas. SubRip, ASS and SSA, `mov_text`, WebVTT, Blu-ray (PGS), DVD and DVB, as far as the build decodes
   them. In mode `worker` a track is read out of its container in the worker, so a decoder that crashes on a damaged
   file fails that run alone; the run is otherwise the one the host's process gives. `command` has no way to do it.
+- **A live input starts soon**: an input not said to be all there (`StreamSpec::whole`) is waited for no longer
+  than it takes to know it. Its picture's decoder has 2 frame threads up to 1920x1088 and 8 above, never more than
+  the machine has cores, since each one gives its picture one later; a sound decoder has one. The rate of its
+  pictures is taken from 8 of them, not FFmpeg's 20, and by the command a transport stream is not looked at any
+  longer once its tracks are known (`-scan_all_pmts 0`). A whole input's picture is decoded and encoded as before.
+  The steps of a chain keep FFmpeg's own threads and look.
 - **Pace**: a conversion runs as fast as it can and no faster than whoever reads it: an output nobody reads stops
   it.
 - **Safe command lines**: arguments are a list, never a shell, and nothing of an item's name, path or text reaches

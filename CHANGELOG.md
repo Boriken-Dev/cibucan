@@ -139,6 +139,10 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- `cibucan-ffmpeg`: a conversion of an input not said to be whole gives its first output sooner. Its picture's
+  decoder has 2 frame threads up to 1920x1088 and 8 above, not one per core; its rate is taken from 8 pictures, not
+  20; and by the command a transport stream is no longer looked at for the whole of the look once its tracks are
+  known. Sound decoders ask for no threads. A whole input's picture is decoded and encoded as before.
 - `cibucan-ffmpeg`: what a machine has is proved only as far as it is asked. A conversion waits for the encoder of
   its one codec, and none when it copies; FFmpeg's own encoders are no longer proved for it, and `edges()` offers them
   as the build lists them, each proved by the first run that asks. A decoder the build has no way to put on a kind of
@@ -167,6 +171,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: on the libraries, sound frames that share a transport stream's packet could come without a time
+  and be lost from the output, where the look at the input ended before FFmpeg knew their length (a picture of a
+  high rate filling it, for one). The split gives each the time after the frame before it.
 - `cibucan-ffmpeg`: HEVC by `libkvazaar`, which takes only sides that are a multiple of 8, stopped with "Video
   dimensions are not a multiple of 8" for any other size, scaled or not. The sides are now what the encoder takes: a
   side made smaller is rounded down, and a picture not otherwise scaled is scaled to fit, its shape kept.

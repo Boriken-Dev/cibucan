@@ -291,6 +291,14 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 `Split` over the input with a reader thread of its own, the parts between by hand-made routes, a `Join`, and the
 output written on the caller's thread, which waits on a `Bell` the parts ring. What a part does holds for a session:
 
+- An input that comes as it is made (the word `ahead` not said, so `StreamSpec::whole` was not `Some(true)`): the
+  picture's decoder has `arguments::live_threads` frame threads (2 up to 1920x1088, 8 above or with no size said,
+  never more than the cores), a split waits for 8 pictures to know their rate (`fpsprobesize`), and the command also
+  gets `-threads:v`, `-threads:a 1` for sound it encodes, `-fpsprobesize` and, for a transport stream,
+  `-scan_all_pmts 0`, without which the program waits out its whole look. A sound decoder of the steps has one
+  thread always. A picture handed on has no such word: its split waits for 8 pictures either way. Never
+  `-flags low_delay`: it breaks the order of B pictures. The system's decoders are opened as before, and the steps of
+  a chain (`decode`, `split`) are not told whether their input is live.
 - An encoded picture is held to `rotation` 0, 4:2:0 of 8 bits (`nv12` for a device's encoder) and the limits, by
   `filter.picture`; one handed on keeps its turn and shape.
 - Pictures marked interlaced are made progressive, by the command as well, and no other is touched, whatever is said of
@@ -401,5 +409,8 @@ output written on the caller's thread, which waits on a `Bell` the parts ring. W
   jumps ahead or back.
 - `CIBUCAN_FFMPEG_WATCH=<seconds>` prints every so often what each thread of the steps is doing (`steps::doing`),
   for a run that stops.
+- A look at a transport stream that ends early leaves the frames after the first of a sound's packet with no time
+  and no length (FFmpeg's; `ffprobe -scan_all_pmts 0 -fpsprobesize 8` shows `N/A`). The `ffmpeg` program times them
+  itself; `split` does the same, so anything else that reads packets after a short look has to.
 - Speed: `CIBUCAN_BENCH_FFMPEG=<ffmpeg> cargo bench -p cibucan-ffmpeg --bench speed`; numbers in
   this crate's `benches/README.md`.
