@@ -1,0 +1,32 @@
+[package]
+name = "cibucan-chromecast"
+description = "Synchronous Google Cast discovery and default media receiver control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[features]
+default = []
+mdns = ["dep:mdns-sd"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+cibucan.workspace = true
+cibucan-cast.workspace = true
+cibucan-media.workspace = true
+mdns-sd = { workspace = true, optional = true }
+
+[dev-dependencies]
+cibucan = { workspace = true, features = ["testing"] }
+rcgen.workspace = true
+serde_json.workspace = true
+rustls.workspace = true
+
+[lints]
+workspace = true

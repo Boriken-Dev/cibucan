@@ -1,0 +1,420 @@
+//! The provider against a scripted device on loopback.
+
+mod scripted;
+
+extern crate alloc;
+
+use alloc::sync::Arc;
+use core::time::Duration;
+use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::Instant;
+
+use cibucan::error;
+use cibucan::guatiao::Status;
+use cibucan::guatiao::library::{Object, ProviderError};
+use cibucan::receivers::{
+    Action, Command, FailureCause, Found, FoundEvents, Media, MediaTrack, Phase, Receivers, Remote,
+    RemoteEvents, RemoteState, Shape,
+};
+use cibucan_chromecast::{Chromecast, Record};
+
+use scripted::Scripted;
+
+const ID: &str = "0123456789abcdef0123456789abcdef";
+
+enum Event {
+    Changed(RemoteState),
+    Away,
+    Back(RemoteState),
+    Gone,
+}
+
+struct Events(mpsc::Sender<Event>);
+
+impl RemoteEvents for Events {
+    fn changed(&mut self, state: RemoteState) -> Result<(), ProviderError> {
+        let _ = self.0.send(Event::Changed(state));
+        Ok(())
+    }
+    fn away(&mut self, _: &str) {
+        let _ = self.0.send(Event::Away);
+    }
+    fn back(&mut self, state: RemoteState) -> Result<(), ProviderError> {
+        let _ = self.0.send(Event::Back(state));
+        Ok(())
+    }
+    fn gone(&mut self, _: &str) {
+        let _ = self.0.send(Event::Gone);
+    }
+}
+
+/// The first event `wanted` picks, others passed over.
+fn event<T>(events: &mpsc::Receiver<Event>, mut wanted: impl FnMut(Event) -> Option<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let event = events.recv_timeout(left).expect("the event");
+        if let Some(found) = wanted(event) {
+            return found;
+        }
+    }
+}
+
+fn changed(events: &mpsc::Receiver<Event>, wanted: impl Fn(&RemoteState) -> bool) -> RemoteState {
+    event(events, |event| match event {
+        Event::Changed(state) if wanted(&state) => Some(state),
+        _ => None,
+    })
+}
+
+fn provider() -> Chromecast {
+    Chromecast::builder()
+        .search(false)
+        .answer_timeout(Duration::from_secs(2))
+        .ping_every(Duration::from_millis(100))
+        .silence_limit(Duration::from_millis(600))
+        .give_up_after(Duration::from_secs(20))
+        .build()
+}
+
+fn added(provider: &Chromecast, device: &Scripted) {
+    let receiver = provider.add(&device.address.to_string()).expect("added");
+    assert_eq!(receiver.id, ID);
+}
+
+fn open(provider: &Chromecast) -> (Object<dyn Remote>, mpsc::Receiver<Event>) {
+    let (send, events) = mpsc::channel();
+    let remote = provider
+        .open(ID, Events(send).into_object())
+        .expect("opened");
+    (remote, events)
+}
+
+fn movie() -> Media {
+    Media {
+        address: "https://203.0.113.7/item.mp4?ticket=secret".into(),
+        format: "video/mp4".into(),
+        title: Some("A film".into()),
+        length_ms: Some(600_000),
+        ..Media::default()
+    }
+}
+
+#[test]
+fn a_device_at_a_typed_address_says_who_it_is() {
+    let device = Scripted::start();
+    let provider = provider();
+    let receiver = provider.add(&device.address.to_string()).expect("added");
+    assert_eq!(receiver.id, ID);
+    assert_eq!(receiver.name, "Living room");
+    assert_eq!(receiver.shape, Some(Shape::Screen));
+    assert_eq!(receiver.addresses, [device.address.to_string()]);
+    assert!(receiver.takes.iter().all(|takes| takes.not_sure));
+    assert!(receiver.takes.iter().any(|t| t.format == "video/mp4"));
+    assert_eq!(provider.found().expect("found").receivers, [receiver]);
+    assert!(provider.add("http://203.0.113.7/").is_err());
+}
+
+#[test]
+fn the_contract_every_receiver_keeps() {
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    cibucan::testing::receivers::suite(&provider, ID, movie(), || {
+        thread::sleep(Duration::from_millis(100));
+    });
+}
+
+#[test]
+fn opening_stops_and_starts_nothing_and_commands_reach_the_device() {
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    let idle = remote.state().expect("state");
+    assert_eq!(idle.phase, Phase::Idle);
+    assert_eq!(idle.volume, Some(500));
+    assert_eq!(idle.can, [Action::Volume, Action::Mute]);
+    assert!(device.requests("LAUNCH").is_empty() && device.requests("LOAD").is_empty());
+
+    assert!(remote.command(Command::Pause).is_err());
+    let mut media = movie();
+    media.tracks = vec![MediaTrack {
+        address: "https://203.0.113.7/en.vtt".into(),
+        kind: "text".into(),
+        format: "text/vtt".into(),
+        language: Some("en".into()),
+        title: Some("English".into()),
+    }];
+    remote.load(media).expect("loaded");
+    let loading = changed(&events, |state| state.phase == Phase::Loading);
+    assert_eq!(
+        loading.media.and_then(|m| m.title).as_deref(),
+        Some("A film")
+    );
+    let playing = remote.state().expect("state");
+    assert_eq!(playing.phase, Phase::Playing);
+    assert_eq!(playing.length_ms, Some(600_000));
+    assert!(!playing.by_others);
+    for action in [Action::Pause, Action::Seek, Action::Track, Action::Stop] {
+        assert!(playing.can.contains(&action), "{action:?}");
+    }
+    assert!(!format!("{playing:?}").contains("secret"));
+    let load = &device.requests("LOAD")[0];
+    assert_eq!(load["media"]["streamType"], "BUFFERED");
+    assert_eq!(load["media"]["tracks"][0]["trackContentType"], "text/vtt");
+
+    remote.command(Command::Pause).expect("paused");
+    assert_eq!(remote.state().expect("state").phase, Phase::Paused);
+    remote.command(Command::Play).expect("resumed");
+    remote
+        .command(Command::Seek { ms: 90_500 })
+        .expect("sought");
+    assert_eq!(remote.state().expect("state").at_ms, Some(90_500));
+    assert_eq!(device.requests("SEEK")[0]["currentTime"], 90.5);
+    remote
+        .command(Command::Volume { level: 250 })
+        .expect("turned");
+    remote
+        .command(Command::Mute { muted: true })
+        .expect("muted");
+    let state = remote.state().expect("state");
+    assert_eq!((state.volume, state.muted), (Some(250), Some(true)));
+    assert!(remote.command(Command::Volume { level: 1001 }).is_err());
+
+    let track = Command::Track {
+        kind: "text".into(),
+        id: Some("1".into()),
+    };
+    remote.command(track).expect("chosen");
+    assert!(remote.state().expect("state").tracks[0].chosen);
+    let none = Command::Track {
+        kind: "text".into(),
+        id: None,
+    };
+    remote.command(none).expect("off");
+    assert!(!remote.state().expect("state").tracks[0].chosen);
+    let missing = Command::Track {
+        kind: "text".into(),
+        id: Some("9".into()),
+    };
+    assert!(remote.command(missing).is_err());
+
+    assert_eq!(
+        remote.next(movie()).expect_err("no queue").status,
+        Status::GUATIAO_ERR_UNSUPPORTED
+    );
+    remote.command(Command::Stop).expect("stopped");
+    assert_eq!(remote.state().expect("state").phase, Phase::Idle);
+    remote.leave(false).expect("left");
+    assert!(remote.state().is_err());
+}
+
+#[test]
+fn what_somebody_else_does_is_told() {
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    remote.load(movie()).expect("loaded");
+
+    device.another_sets("PAUSED", 12.0);
+    let paused = changed(&events, |state| state.phase == Phase::Paused);
+    assert!(paused.by_others);
+    assert_eq!(paused.at_ms, Some(12_000));
+    device.another_turns(0.9);
+    let turned = changed(&events, |state| state.volume == Some(900));
+    assert!(turned.by_others);
+    remote.command(Command::Play).expect("resumed");
+    assert!(!remote.state().expect("state").by_others);
+    device.finish();
+    let ended = changed(&events, |state| state.phase == Phase::Ended);
+    assert!(!ended.can.contains(&Action::Pause));
+
+    // A session that did not load the item sees it as another's.
+    remote.load(movie()).expect("loaded");
+    remote.leave(false).expect("left");
+    let (mut again, _events) = open(&provider);
+    let state = again.state().expect("state");
+    assert_eq!(state.phase, Phase::Playing);
+    assert!(state.by_others);
+    assert_eq!(device.requests("LAUNCH").len(), 1);
+    assert!(device.requests("STOP").is_empty());
+}
+
+#[test]
+fn a_refused_format_says_to_try_another() {
+    let device = Scripted::start();
+    device.refuse("video/webm");
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    let mut media = movie();
+    media.format = "video/webm".into();
+    let refused = remote.load(media).expect_err("refused");
+    assert_eq!(refused.status, Status::GUATIAO_ERR_UNSUPPORTED);
+    let failed = changed(&events, |state| state.phase == Phase::Failed);
+    let failure = failed.failed.expect("a cause");
+    assert_eq!(failure.why, FailureCause::Format);
+    assert_eq!(failure.format.as_deref(), Some("video/webm"));
+    assert!(!failure.reason.contains("secret"));
+    remote.load(movie()).expect("another is taken");
+    assert_eq!(remote.state().expect("state").phase, Phase::Playing);
+}
+
+#[test]
+fn a_device_that_will_not_start_its_receiver_refuses() {
+    let device = Scripted::start();
+    device.refuse_launch();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, _events) = open(&provider);
+    assert!(remote.load(movie()).is_err());
+    let failure = remote.state().expect("state").failed.expect("a cause");
+    assert_eq!(failure.why, FailureCause::Refused);
+}
+
+#[test]
+fn a_live_item_starts_as_far_behind_as_asked() {
+    let device = Scripted::start();
+    device.live_range(10.0, 100.0);
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    let media = Media {
+        address: "https://203.0.113.7/live.mpd".into(),
+        format: "application/dash+xml".into(),
+        live: true,
+        start_behind_ms: Some(5_000),
+        ..Media::default()
+    };
+    remote.load(media).expect("loaded");
+    let seek = &device.wait_for("SEEK", 1)[0];
+    assert_eq!(seek["currentTime"], 95.0);
+    assert!(device.requests("LOAD")[0].get("currentTime").is_none());
+    let state = changed(&events, |state| state.at_ms == Some(95_000));
+    assert_eq!(state.behind_ms, Some(5_000));
+    remote.command(Command::LiveEdge).expect("to the newest");
+    assert_eq!(device.requests("SEEK")[1]["currentTime"], 100.0);
+}
+
+/// The link is lost by `lose` and found again by `find`, with nothing sent that would disturb what plays.
+fn lost_and_found(lose: impl Fn(&Scripted), find: impl Fn(&Scripted)) {
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    remote.load(movie()).expect("loaded");
+    lose(&device);
+    event(&events, |e| matches!(e, Event::Away).then_some(()));
+    let away = remote.state().expect_err("away");
+    assert!(error::is_busy(&away), "{away:?}");
+    assert!(remote.command(Command::Pause).is_err());
+    find(&device);
+    let back = event(&events, |e| match e {
+        Event::Back(state) => Some(state),
+        _ => None,
+    });
+    assert_eq!(back.phase, Phase::Playing);
+    assert!(!back.by_others);
+    assert_eq!(remote.state().expect("state").phase, Phase::Playing);
+    assert_eq!(device.requests("LOAD").len(), 1);
+    assert_eq!(device.requests("LAUNCH").len(), 1);
+    assert!(device.requests("STOP").is_empty());
+    remote.command(Command::Pause).expect("paused");
+}
+
+#[test]
+fn a_dead_heartbeat_is_away_until_it_answers() {
+    lost_and_found(|device| device.silent(true), |device| device.silent(false));
+}
+
+#[test]
+fn a_link_that_drops_is_made_again() {
+    lost_and_found(Scripted::drop_links, |_| {});
+}
+
+#[test]
+fn a_frame_too_large_or_broken_ends_the_link() {
+    lost_and_found(|device| device.send_raw(&[0xff; 4]), |_| {});
+    lost_and_found(
+        |device| device.send_raw(&[0, 0, 0, 3, 0x12, 0xff, 0x01]),
+        |_| {},
+    );
+}
+
+#[test]
+fn a_device_that_does_not_come_back_ends_the_session() {
+    let device = Scripted::start();
+    let provider = Chromecast::builder()
+        .search(false)
+        .answer_timeout(Duration::from_millis(500))
+        .ping_every(Duration::from_millis(100))
+        .give_up_after(Duration::from_secs(1))
+        .build();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    device.vanish();
+    event(&events, |e| matches!(e, Event::Away).then_some(()));
+    event(&events, |e| matches!(e, Event::Gone).then_some(()));
+    let gone = remote.state().expect_err("gone");
+    assert_eq!(gone.status, Status::GUATIAO_ERR_GONE);
+    assert!(remote.command(Command::Pause).is_err());
+    assert!(remote.leave(true).is_err());
+}
+
+struct Lists(Arc<Mutex<Vec<Found>>>);
+
+impl FoundEvents for Lists {
+    fn changed(&mut self, found: Found) -> Result<(), ProviderError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(found);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_watch_is_told_of_records_that_come_go_and_run_out() {
+    let provider = provider();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let count = || seen.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let mut watch = provider
+        .watch(Lists(Arc::clone(&seen)).into_object())
+        .expect("watching");
+    let record = Record {
+        name: "Speaker-1._googlecast._tcp.local.".into(),
+        addresses: vec!["192.168.9.30".parse().expect("an address")],
+        port: 8009,
+        txt: [("id", "abc123"), ("fn", "Hall"), ("ca", "4")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+        ttl: None,
+    };
+    // Nothing is told before the first `found`.
+    provider.heard(&record).expect("heard");
+    assert_eq!(count(), 0);
+    let found = provider.found().expect("found");
+    assert!(!found.looking && found.why.is_none());
+    assert_eq!(found.receivers[0].id, "abc123");
+    provider.lost(&record.name);
+    assert_eq!(count(), 1);
+
+    let mut short = record;
+    short.ttl = Some(Duration::from_millis(100));
+    provider.heard(&short).expect("heard");
+    assert_eq!(count(), 2);
+    let until = Instant::now() + Duration::from_secs(10);
+    while count() < 3 {
+        assert!(Instant::now() < until, "the record did not run out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(provider.found().expect("found").receivers.is_empty());
+    watch.leave();
+    short.ttl = None;
+    provider.heard(&short).expect("heard");
+    assert_eq!(count(), 3);
+}

@@ -1,0 +1,19 @@
+[package]
+name = "cibucan-chromecast-plugin"
+description = "The Chromecast receiver provider as a library a host loads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+exclude = [".*", "*.local.*"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cibucan.workspace = true
+cibucan-chromecast = { workspace = true, features = ["mdns"] }
+
+[lints]
+workspace = true

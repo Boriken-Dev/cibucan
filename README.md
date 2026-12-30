@@ -21,6 +21,10 @@ medium and no engine; media, FFmpeg, pictures and text are crates on top of it.
   **[`cibucan-text`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-text)**: two small engines.
 - **[`cibucan-hls`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-hls)** and **[`cibucan-dash`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-dash)**: outlets that write an item's
   playlists and manifest, whole or live, and say what each name below its address is.
+- **[`cibucan-chromecast`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-chromecast)**: Google Cast
+  devices found, handed an address to play and controlled, over
+  **[`cibucan-cast`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-cast)**, the Cast v2 protocol by
+  itself.
 - **[`cibucan-kit`](https://github.com/Boriken-Dev/cibucan/tree/main/crates/cibucan-kit)**: a child
   process or a worker as a session, a conversion that falls back to the next device from the same time, MPEG-TS and
   fragmented MP4 followed and cut on a two-second clock, and a Matroska file read from a time.
@@ -47,6 +51,7 @@ cibucan-ffmpeg = { git = "https://github.com/Boriken-Dev/cibucan", default-featu
 | --- | --- | --- |
 | `cibucan/testing` | queues, pools, counting drains, a mock device, the step suite | testing a step |
 | `cibucan-media/testing` | the byte converter suite and mocks | testing a media engine |
+| `cibucan-chromecast/mdns` | `mdns-sd` | finding Cast devices on the network |
 | `cibucan-ffmpeg/library` (default) | `ffmpeg-next` | conversions on FFmpeg's libraries; their development files to build |
 
 ## Quick start
@@ -67,6 +72,8 @@ with its output on the item's clock, and the pieces it is cut into on the two-se
 | `cibucan-kit` | what engines of byte sessions and hosts share |
 | `cibucan-pictures`, `cibucan-text` | two engines, each with its `plugin/` |
 | `cibucan-hls`, `cibucan-dash` | two outlets, each with its `plugin/` |
+| `cibucan-chromecast` | Google Cast devices as receivers, with its `plugin/` |
+| `cibucan-cast` | the Cast v2 channel and messages; a library by itself |
 | `cibucan-captions` | the captions a broadcast carries inside its picture, as words; a library by itself |
 | `cibucan-ffmpeg` | the FFmpeg engine; `plugin/` is the library a host loads |
 | `cibucan-mf` | the Media Foundation decoder engine, for Windows, with its `plugin/` |

@@ -16,6 +16,8 @@ the repository fits together and how to work in it.
 | `crates/cibucan-cli/` | the program `cibucan`: `ways`, `convert`, `engines`, over the plugin libraries beside it |
 | `crates/cibucan-text/` | lines of text, split by a key into outputs found while running, and its `plugin/` |
 | `crates/cibucan-hls/`, `crates/cibucan-dash/` | the outlets: playlists and manifests over an item's pieces, each with its `plugin/` |
+| `crates/cibucan-chromecast/` | Google Cast devices as `Receivers`, and its `plugin/`; its tests run a scripted device on loopback and search nothing |
+| `crates/cibucan-cast/` | the Cast v2 channel and messages the above speaks; knows no kind |
 | `crates/cibucan-captions/` | CEA-608 and CEA-708 captions read out of a transport stream or its pictures as words; depends on nothing, the core included |
 | `testing/plugins/` | plugin libraries the proofs load: an invented form known to two of them, a pass-through step |
 | `testing/proofs/` | the proofs across plugin boundaries: invented form, allocations, endings, a mock device, the outlets and a real reader of them |

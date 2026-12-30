@@ -1,0 +1,883 @@
+//! A session on a device: one thread that owns the connection and the host's events.
+
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::time::Duration;
+use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use cibucan::error;
+use cibucan::guatiao::library::{Object, ProviderError};
+use cibucan::receivers::{
+    Command, Failure, FailureCause, Media, Remote, RemoteEvents, RemoteState,
+};
+use cibucan_cast::channel::{
+    CONNECTION, Channel, Error, HEARTBEAT, MEDIA, PLATFORM, Packet, RECEIVER,
+};
+use cibucan_cast::coqui_sslcontext::Tls;
+use cibucan_cast::message::{DEFAULT_MEDIA_RECEIVER, Reply, Request, Volume};
+
+use crate::address::Address;
+use crate::load::{self, Load, seconds};
+use crate::registry::{Registry, lock};
+use crate::state::{Loaded, Observed};
+
+/// How long a step of the thread waits on the socket before it looks at its calls.
+const TICK: Duration = Duration::from_millis(20);
+/// The longest wait between two tries at a device that is away.
+const RETRY_MOST: Duration = Duration::from_secs(30);
+
+/// The waits of a session.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timing {
+    pub answer: Duration,
+    pub ping: Duration,
+    pub silence: Duration,
+    pub give_up: Duration,
+}
+
+/// What `state` answers, kept by the thread.
+enum View {
+    Here(Box<RemoteState>),
+    Away,
+    Over,
+}
+
+enum Call {
+    Load(Box<Media>),
+    Command(Command),
+    Leave(bool),
+}
+
+type Done = SyncSender<Result<(), ProviderError>>;
+
+/// The host's end of a session.
+pub(crate) struct Session {
+    calls: Option<mpsc::Sender<(Call, Done)>>,
+    view: Arc<Mutex<View>>,
+    worker: Option<JoinHandle<()>>,
+    worker_id: ThreadId,
+}
+
+/// Connects to the device and hands back the session once it said what it is doing.
+pub(crate) fn open(
+    tls: Arc<Tls>,
+    registry: Arc<Registry>,
+    id: &str,
+    timing: Timing,
+    events: Object<dyn RemoteEvents>,
+) -> Result<Session, ProviderError> {
+    let view = Arc::new(Mutex::new(View::Away));
+    let (calls, asked) = mpsc::channel::<(Call, Done)>();
+    let (ready, connected) = mpsc::sync_channel(1);
+    let first = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_micros())
+        + 1;
+    let mut worker = Worker {
+        tls,
+        registry,
+        id: id.into(),
+        timing,
+        events,
+        view: Arc::clone(&view),
+        link: None,
+        observed: Observed::default(),
+        told: RemoteState::default(),
+        quiet: true,
+        first_request: first,
+        next_request: first,
+        load_request: None,
+        seek_behind: None,
+        addresses: Vec::new(),
+        away_since: Instant::now(),
+        retry_at: Instant::now(),
+        backoff: Duration::ZERO,
+    };
+    let thread = thread::Builder::new()
+        .name("cast-session".into())
+        .spawn(move || {
+            let result = worker.connect();
+            let connected = result.is_ok();
+            let _ = ready.send(result);
+            if connected {
+                worker.run(&asked);
+            }
+        })
+        .map_err(|_| error::internal("no thread could be started"))?;
+    let result = connected
+        .recv()
+        .unwrap_or_else(|_| Err(error::internal("the session ended as it began")));
+    if let Err(failed) = result {
+        let _ = thread.join();
+        return Err(failed);
+    }
+    Ok(Session {
+        calls: Some(calls),
+        view,
+        worker_id: thread.thread().id(),
+        worker: Some(thread),
+    })
+}
+
+fn ended() -> ProviderError {
+    error::gone("the session ended")
+}
+
+impl Session {
+    fn on_worker(&self) -> bool {
+        thread::current().id() == self.worker_id
+    }
+
+    fn call(&mut self, call: Call) -> Result<(), ProviderError> {
+        if self.on_worker() {
+            return Err(error::busy(
+                "a session cannot be called from its own events",
+            ));
+        }
+        let calls = self.calls.as_ref().ok_or_else(ended)?;
+        let (done, result) = mpsc::sync_channel(1);
+        calls.send((call, done)).map_err(|_| ended())?;
+        result.recv().map_err(|_| ended())?
+    }
+
+    /// Ends the thread, which leaves the device as it is.
+    fn release(&mut self) {
+        self.calls = None;
+        if let Some(worker) = self.worker.take()
+            && !self.on_worker()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Remote for Session {
+    fn load(&mut self, media: Media) -> Result<(), ProviderError> {
+        media.validate()?;
+        self.call(Call::Load(Box::new(media)))
+    }
+
+    fn next(&mut self, _: Media) -> Result<(), ProviderError> {
+        Err(error::unsupported(
+            "an item cannot be queued on this device",
+        ))
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), ProviderError> {
+        self.call(Call::Command(command))
+    }
+
+    fn state(&mut self) -> Result<RemoteState, ProviderError> {
+        if self.calls.is_none() {
+            return Err(ended());
+        }
+        match &*lock(&self.view) {
+            View::Here(state) => Ok((**state).clone()),
+            View::Away => Err(error::busy("the device is away")),
+            View::Over => Err(ended()),
+        }
+    }
+
+    fn leave(&mut self, stop: bool) -> Result<(), ProviderError> {
+        if self.calls.is_none() {
+            return Ok(());
+        }
+        let result = if stop {
+            self.call(Call::Leave(true))
+        } else if self.on_worker() {
+            Ok(())
+        } else {
+            // A thread that already ended has nothing to be told.
+            let _ = self.call(Call::Leave(false));
+            Ok(())
+        };
+        self.release();
+        result
+    }
+}
+
+struct Link {
+    channel: Channel,
+    /// The running application's endpoint, once a connection to it was opened.
+    transport: Option<String>,
+    /// The request for the media status of an application just joined.
+    media_asked: Option<u32>,
+    heard: Instant,
+    pinged: Instant,
+}
+
+struct Worker {
+    tls: Arc<Tls>,
+    registry: Arc<Registry>,
+    id: String,
+    timing: Timing,
+    events: Object<dyn RemoteEvents>,
+    view: Arc<Mutex<View>>,
+    link: Option<Link>,
+    observed: Observed,
+    /// The state last given to the events.
+    told: RemoteState,
+    /// While connecting, the state is kept and not yet told.
+    quiet: bool,
+    first_request: u32,
+    next_request: u32,
+    load_request: Option<u32>,
+    /// How far behind the newest point to go, once the device says where that is.
+    seek_behind: Option<u64>,
+    /// Where the device was last known to be.
+    addresses: Vec<Address>,
+    away_since: Instant,
+    retry_at: Instant,
+    backoff: Duration,
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// What a call answers when the link failed under it.
+fn unanswered(failed: Error) -> ProviderError {
+    match failed {
+        Error::Timeout => error::busy("the device did not answer in time"),
+        _ => error::busy("the connection to the device was lost"),
+    }
+}
+
+impl Worker {
+    fn run(&mut self, calls: &mpsc::Receiver<(Call, Done)>) {
+        loop {
+            let wait = if self.link.is_some() {
+                Duration::ZERO
+            } else {
+                self.retry_at
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100))
+            };
+            match calls.recv_timeout(wait) {
+                Ok((Call::Leave(stop), done)) => {
+                    let result = self.leave(stop);
+                    *lock(&self.view) = View::Over;
+                    let _ = done.send(result);
+                    return;
+                }
+                Ok((call, done)) => {
+                    let result = match call {
+                        Call::Load(media) => self.load(&media),
+                        Call::Command(command) => self.command(command),
+                        Call::Leave(_) => Ok(()),
+                    };
+                    let _ = done.send(result);
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.link.is_some() {
+                if self.step().is_err() {
+                    self.lost();
+                }
+            } else if Instant::now() >= self.retry_at && !self.reconnect() {
+                break;
+            }
+        }
+        let _ = self.leave(false);
+        *lock(&self.view) = View::Over;
+    }
+
+    fn connect(&mut self) -> Result<(), ProviderError> {
+        let known = self.registry.addresses(&self.id);
+        if !known.is_empty() {
+            self.addresses = known;
+        }
+        let mut failed = error::not_found("no receiver with that id");
+        for address in self.addresses.clone() {
+            let deadline = Instant::now() + self.timing.answer;
+            let sockets = match address.resolve(deadline) {
+                Ok(sockets) => sockets,
+                Err(why) => {
+                    failed = why;
+                    continue;
+                }
+            };
+            for socket in sockets {
+                let deadline = Instant::now() + self.timing.answer;
+                let joined = Channel::connect(&self.tls, socket, deadline)
+                    .and_then(|channel| self.join(channel));
+                match joined {
+                    Ok(()) => {
+                        self.settle();
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        self.link = None;
+                        failed = error::not_found("the device does not answer");
+                    }
+                }
+            }
+        }
+        Err(failed)
+    }
+
+    /// Over a new channel, asks the device what it is doing.
+    fn join(&mut self, channel: Channel) -> Result<(), Error> {
+        let now = Instant::now();
+        self.quiet = true;
+        self.observed = Observed {
+            loaded: self.observed.loaded.take(),
+            changed_by_others: self.observed.changed_by_others,
+            ..Observed::default()
+        };
+        self.link = Some(Link {
+            channel,
+            transport: None,
+            media_asked: None,
+            heard: now,
+            pinged: now,
+        });
+        self.send(CONNECTION, PLATFORM, &Request::Connect, None)?;
+        let asked = self.ask(RECEIVER, PLATFORM, &Request::GetStatus)?;
+        self.answer(asked)?;
+        if let Some(asked) = self.link.as_mut().and_then(|link| link.media_asked.take()) {
+            // An application that says nothing of its media is still a session with the device.
+            match self.answer(asked) {
+                Ok(_) | Err(Error::Timeout) => {}
+                Err(failed) => return Err(failed),
+            }
+        }
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        namespace: &str,
+        destination: &str,
+        request: &Request,
+        id: Option<u32>,
+    ) -> Result<(), Error> {
+        let deadline = Instant::now() + self.timing.answer;
+        let link = self.link.as_mut().ok_or(Error::Link)?;
+        link.channel
+            .send(namespace, destination, &request.body(id), deadline)
+    }
+
+    /// Sends a request that asks for an answer, and says which answer that will be.
+    fn ask(&mut self, namespace: &str, destination: &str, request: &Request) -> Result<u32, Error> {
+        let id = self.next_request;
+        self.next_request = id.wrapping_add(1).max(1);
+        self.send(namespace, destination, request, Some(id))?;
+        Ok(id)
+    }
+
+    fn beat(&mut self) -> Result<(), Error> {
+        let now = Instant::now();
+        let link = self.link.as_mut().ok_or(Error::Link)?;
+        if now.duration_since(link.heard) >= self.timing.silence {
+            return Err(Error::Link);
+        }
+        if now.duration_since(link.pinged) >= self.timing.ping {
+            link.pinged = now;
+            self.send(HEARTBEAT, PLATFORM, &Request::Ping, None)?;
+        }
+        Ok(())
+    }
+
+    /// Takes messages until `done` answers, keeping the heartbeat, for at most `patience`.
+    fn until<T>(
+        &mut self,
+        patience: Duration,
+        mut done: impl FnMut(&Self, u32, &Reply) -> Option<T>,
+    ) -> Result<T, Error> {
+        let deadline = Instant::now() + patience;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Timeout);
+            }
+            self.beat()?;
+            let link = self.link.as_mut().ok_or(Error::Link)?;
+            match link.channel.receive(deadline.min(now + TICK)) {
+                Ok(packet) => {
+                    if let Some((id, reply)) = self.take(packet)?
+                        && let Some(done) = done(self, id, &reply)
+                    {
+                        return Ok(done);
+                    }
+                }
+                Err(Error::Timeout) => {}
+                Err(failed) => return Err(failed),
+            }
+        }
+    }
+
+    fn answer(&mut self, asked: u32) -> Result<Reply, Error> {
+        self.until(self.timing.answer, |_, id, reply| {
+            (id == asked).then(|| reply.clone())
+        })
+    }
+
+    fn step(&mut self) -> Result<(), Error> {
+        self.beat()?;
+        let link = self.link.as_mut().ok_or(Error::Link)?;
+        match link.channel.receive(Instant::now() + TICK) {
+            Ok(packet) => {
+                self.take(packet)?;
+            }
+            Err(Error::Timeout) => {}
+            Err(failed) => return Err(failed),
+        }
+        self.seek_if_due()
+    }
+
+    fn seek_if_due(&mut self) -> Result<(), Error> {
+        let Some(behind) = self.seek_behind else {
+            return Ok(());
+        };
+        let Some(transport) = self.link.as_ref().and_then(|link| link.transport.clone()) else {
+            return Ok(());
+        };
+        let Some(session) = &self.observed.session else {
+            return Ok(());
+        };
+        let Some((start, end)) = session.live_range else {
+            return Ok(());
+        };
+        if self.observed.loading {
+            return Ok(());
+        }
+        let request = Request::Seek {
+            media_session_id: session.id,
+            current_time: seconds(end.saturating_sub(behind).max(start)),
+        };
+        self.seek_behind = None;
+        self.ask(MEDIA, &transport, &request)?;
+        Ok(())
+    }
+
+    /// Takes one message in, and answers what it replies to.
+    fn take(&mut self, packet: Packet) -> Result<Option<(u32, Reply)>, Error> {
+        let link = self.link.as_mut().ok_or(Error::Link)?;
+        link.heard = Instant::now();
+        if packet.destination != "*" && packet.destination != link.channel.sender() {
+            return Ok(None);
+        }
+        let Some((id, reply)) = packet.body.as_ref().and_then(Reply::read) else {
+            return Ok(None);
+        };
+        let ours = id >= self.first_request && id < self.next_request;
+        let theirs = id != 0 && !ours;
+        let from_platform = packet.source == PLATFORM;
+        let from_app = link.transport.as_deref() == Some(packet.source.as_str());
+        match (packet.namespace.as_str(), &reply) {
+            (HEARTBEAT, Reply::Ping) => {
+                self.send(HEARTBEAT, &packet.source, &Request::Pong, None)?;
+            }
+            (CONNECTION, Reply::Close) if from_platform => return Err(Error::Link),
+            (CONNECTION, Reply::Close) if from_app => {
+                link.transport = None;
+                self.observed.app = None;
+                self.observed.session = None;
+            }
+            (RECEIVER, Reply::ReceiverStatus(status)) if from_platform => {
+                self.observed.level(status.volume.clone(), theirs);
+                let app = status
+                    .applications
+                    .iter()
+                    .find(|app| !app.is_idle_screen && !app.transport_id.is_empty());
+                self.follow(app.cloned(), theirs)?;
+            }
+            (MEDIA, Reply::MediaStatus(statuses)) if from_app => {
+                self.observed
+                    .media(statuses.clone(), theirs, ours, unix_ms());
+            }
+            (MEDIA, Reply::LoadFailed(code)) if from_app && Some(id) == self.load_request => {
+                self.refused(load::failure(*code, true, self.loaded_format()));
+            }
+            (MEDIA, Reply::Error(code)) if from_app && self.load_request.is_some() => {
+                self.refused(load::failure(*code, false, self.loaded_format()));
+            }
+            _ => {}
+        }
+        self.publish();
+        Ok(Some((id, reply)))
+    }
+
+    fn loaded_format(&self) -> Option<&str> {
+        self.observed.loaded.as_ref().map(|l| l.format.as_str())
+    }
+
+    fn refused(&mut self, failure: Failure) {
+        // The more exact of two words about one failure is kept.
+        let known = self.observed.failed.as_ref();
+        if known.is_none_or(|known| known.why == load::unknown()) {
+            self.observed.failed = Some(failure);
+        }
+        self.seek_behind = None;
+    }
+
+    /// Joins the application that runs now, where it is another than before.
+    fn follow(
+        &mut self,
+        app: Option<cibucan_cast::message::Application>,
+        theirs: bool,
+    ) -> Result<(), Error> {
+        let link = self.link.as_mut().ok_or(Error::Link)?;
+        let before = link.transport.clone();
+        let speaks_media = app.as_ref().is_some_and(|app| {
+            app.app_id == DEFAULT_MEDIA_RECEIVER
+                || app.namespaces.iter().any(|spoken| spoken.name == MEDIA)
+        });
+        let now = app
+            .as_ref()
+            .filter(|_| speaks_media)
+            .map(|app| app.transport_id.clone());
+        self.observed.app = app;
+        if now == before {
+            return Ok(());
+        }
+        link.transport.clone_from(&now);
+        self.observed.session = None;
+        // Another application in place of ours makes our failure a thing of the past.
+        if now.is_some() && !self.observed.loading {
+            self.observed.failed = None;
+        }
+        if theirs {
+            self.observed.changed_by_others = true;
+        }
+        if let Some(transport) = now {
+            self.send(CONNECTION, &transport, &Request::Connect, None)?;
+            let asked = self.ask(MEDIA, &transport, &Request::GetStatus)?;
+            if let Some(link) = self.link.as_mut() {
+                link.media_asked = Some(asked);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the state as it is now, and tells the events of a change.
+    fn publish(&mut self) {
+        if self.quiet {
+            return;
+        }
+        let state = self.observed.state();
+        *lock(&self.view) = View::Here(Box::new(state.clone()));
+        if state != self.told {
+            self.told = state.clone();
+            let _ = self.events.changed(state);
+        }
+    }
+
+    /// Keeps the state found on connecting, which no event announces.
+    fn settle(&mut self) {
+        self.quiet = false;
+        self.told = self.observed.state();
+        *lock(&self.view) = View::Here(Box::new(self.told.clone()));
+    }
+
+    fn here(&self) -> Result<(), ProviderError> {
+        if self.link.is_some() {
+            Ok(())
+        } else {
+            Err(error::busy("the device is away"))
+        }
+    }
+
+    fn load(&mut self, media: &Media) -> Result<(), ProviderError> {
+        let item = load::load(media, unix_ms())?;
+        self.here()?;
+        self.observed.loaded = Some(Loaded {
+            content_id: item.information.content_id.clone(),
+            format: item.information.content_type.clone(),
+            title: media.title.clone(),
+            live: media.live,
+        });
+        self.observed.failed = None;
+        self.observed.changed_by_others = false;
+        self.observed.loading = true;
+        self.load_request = None;
+        self.seek_behind = None;
+        self.publish();
+        let behind = item.behind_ms;
+        let result = self.start(item);
+        self.observed.loading = false;
+        let result = match result {
+            Ok(()) => match &self.observed.failed {
+                Some(failure) => Err(load::refusal(failure)),
+                None => {
+                    self.seek_behind = behind;
+                    Ok(())
+                }
+            },
+            Err(failed) => {
+                if self.observed.failed.is_none() {
+                    self.observed.failed = Some(Failure {
+                        why: load::unknown(),
+                        reason: "the item was not loaded".to_string(),
+                        format: self.loaded_format().map(ToString::to_string),
+                    });
+                }
+                match failed {
+                    Error::Timeout => Err(unanswered(failed)),
+                    _ => {
+                        self.lost();
+                        return Err(unanswered(failed));
+                    }
+                }
+            }
+        };
+        self.publish();
+        result
+    }
+
+    /// Starts the default media receiver where it does not run, and loads the item.
+    fn start(&mut self, item: Load) -> Result<(), Error> {
+        let running = |worker: &Self| {
+            let app = worker.observed.app.as_ref();
+            app.is_some_and(|app| app.app_id == DEFAULT_MEDIA_RECEIVER)
+                && worker
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| link.transport.is_some())
+        };
+        if !running(self) {
+            let launch = Request::Launch {
+                app_id: DEFAULT_MEDIA_RECEIVER.to_string(),
+            };
+            let asked = self.ask(RECEIVER, PLATFORM, &launch)?;
+            let started = self.until(self.timing.answer * 3, |worker, id, reply| {
+                if running(worker) {
+                    return Some(true);
+                }
+                let refused = matches!(reply, Reply::LaunchError | Reply::Invalid);
+                (id == asked && refused).then_some(false)
+            })?;
+            if !started {
+                self.observed.failed = Some(Failure {
+                    why: FailureCause::Refused,
+                    reason: "the device did not start its media receiver".to_string(),
+                    format: None,
+                });
+                return Ok(());
+            }
+        }
+        let link = self.link.as_mut().ok_or(Error::Link)?;
+        link.media_asked = None;
+        let transport = link.transport.clone().ok_or(Error::Link)?;
+        let request = Request::Load {
+            media: item.information,
+            autoplay: true,
+            current_time: item.current_time,
+        };
+        let asked = self.ask(MEDIA, &transport, &request)?;
+        self.load_request = Some(asked);
+        let reply = self.answer(asked)?;
+        match reply {
+            Reply::LoadCancelled | Reply::Invalid => {
+                self.observed.failed = Some(Failure {
+                    why: load::unknown(),
+                    reason: "the device did not take the load".to_string(),
+                    format: self.loaded_format().map(ToString::to_string),
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, command: Command) -> Result<(), ProviderError> {
+        self.here()?;
+        let state = self.observed.state();
+        if !state.can.contains(&command.action()) {
+            return Err(error::unsupported("the command is unavailable"));
+        }
+        let transport = self.link.as_ref().and_then(|link| link.transport.clone());
+        let session = self.observed.session.as_ref();
+        let media = session.map(|session| session.id);
+        let of_media = || media.ok_or_else(|| error::unsupported("nothing plays"));
+        let seek = |ms: u64| -> Result<Request, ProviderError> {
+            Ok(Request::Seek {
+                media_session_id: of_media()?,
+                current_time: seconds(ms),
+            })
+        };
+        let request = match command {
+            Command::Play => Request::Play {
+                media_session_id: of_media()?,
+            },
+            Command::Pause => Request::Pause {
+                media_session_id: of_media()?,
+            },
+            Command::Seek { ms } => seek(ms)?,
+            Command::LiveEdge => {
+                let end = state.live_range.as_ref().and_then(|range| range.end);
+                seek(end.ok_or_else(|| error::unsupported("the live edge is unknown"))?)?
+            }
+            Command::Stop => Request::Stop {
+                session_id: None,
+                media_session_id: Some(of_media()?),
+            },
+            Command::Volume { level } => {
+                if level > 1000 {
+                    return Err(error::bad_value("volume must be in 0 through 1000"));
+                }
+                Request::SetVolume {
+                    volume: Volume {
+                        level: Some(f64::from(level) / 1000.0),
+                        ..Volume::default()
+                    },
+                }
+            }
+            Command::Mute { muted } => Request::SetVolume {
+                volume: Volume {
+                    muted: Some(muted),
+                    ..Volume::default()
+                },
+            },
+            Command::Track { kind, id } => {
+                let of_kind: Vec<i64> = state
+                    .tracks
+                    .iter()
+                    .filter(|track| track.kind == kind)
+                    .filter_map(|track| track.id.parse().ok())
+                    .collect();
+                let chosen = match id {
+                    Some(id) => Some(
+                        id.parse()
+                            .ok()
+                            .filter(|id| of_kind.contains(id))
+                            .ok_or_else(|| error::not_found("no such track"))?,
+                    ),
+                    None => None,
+                };
+                let mut active = session.map_or_else(Vec::new, |s| s.active.clone());
+                active.retain(|id| !of_kind.contains(id));
+                active.extend(chosen);
+                Request::EditTracksInfo {
+                    media_session_id: of_media()?,
+                    active_track_ids: active,
+                }
+            }
+            _ => return Err(error::unsupported("the command is unknown")),
+        };
+        // A command after the load ends the wait to seek behind the newest point.
+        self.seek_behind = None;
+        let device = matches!(request, Request::SetVolume { .. });
+        let (namespace, destination) = if device {
+            (RECEIVER, PLATFORM.to_string())
+        } else {
+            (
+                MEDIA,
+                transport.ok_or_else(|| error::unsupported("nothing plays"))?,
+            )
+        };
+        let reply = self
+            .ask(namespace, &destination, &request)
+            .and_then(|asked| self.answer(asked));
+        match reply {
+            Ok(Reply::Invalid | Reply::LoadFailed(_) | Reply::Error(_)) => {
+                Err(error::unsupported("the device would not do it"))
+            }
+            Ok(_) => {
+                self.observed.changed_by_others = false;
+                self.publish();
+                Ok(())
+            }
+            Err(failed) => {
+                if failed != Error::Timeout {
+                    self.lost();
+                }
+                Err(unanswered(failed))
+            }
+        }
+    }
+
+    /// Stops what plays when asked, and closes the connections.
+    fn leave(&mut self, stop: bool) -> Result<(), ProviderError> {
+        self.quiet = true;
+        let result = if stop { self.stop() } else { Ok(()) };
+        if let Some(transport) = self.link.as_ref().and_then(|link| link.transport.clone()) {
+            let _ = self.send(CONNECTION, &transport, &Request::Close, None);
+        }
+        let _ = self.send(CONNECTION, PLATFORM, &Request::Close, None);
+        self.link = None;
+        result
+    }
+
+    fn stop(&mut self) -> Result<(), ProviderError> {
+        self.here()?;
+        let ours = self
+            .observed
+            .app
+            .as_ref()
+            .filter(|app| app.app_id == DEFAULT_MEDIA_RECEIVER)
+            .map(|app| app.session_id.clone());
+        let media = self.observed.session.as_ref().map(|session| session.id);
+        let transport = self.link.as_ref().and_then(|link| link.transport.clone());
+        let asked = if let Some(session_id) = ours {
+            let request = Request::Stop {
+                session_id: Some(session_id),
+                media_session_id: None,
+            };
+            self.ask(RECEIVER, PLATFORM, &request)
+        } else if let (Some(media), Some(transport)) = (media, transport) {
+            let request = Request::Stop {
+                session_id: None,
+                media_session_id: Some(media),
+            };
+            self.ask(MEDIA, &transport, &request)
+        } else {
+            return Ok(());
+        };
+        match asked.and_then(|asked| self.answer(asked)) {
+            Ok(Reply::Invalid) => Err(error::unsupported("the device would not stop")),
+            Ok(_) => Ok(()),
+            Err(failed) => Err(unanswered(failed)),
+        }
+    }
+
+    fn lost(&mut self) {
+        if self.link.take().is_none() {
+            return;
+        }
+        *lock(&self.view) = View::Away;
+        self.load_request = None;
+        self.seek_behind = None;
+        self.away_since = Instant::now();
+        self.backoff = self.timing.ping.min(Duration::from_secs(1));
+        self.retry_at = self.away_since + self.backoff;
+        self.events.away("the device stopped answering");
+    }
+
+    /// Tries the device again. `false` when the session is over.
+    fn reconnect(&mut self) -> bool {
+        match self.connect() {
+            Ok(()) => {
+                let _ = self.events.back(self.told.clone());
+                true
+            }
+            Err(_) => {
+                let forgotten = self.registry.addresses(&self.id).is_empty();
+                if forgotten || self.away_since.elapsed() >= self.timing.give_up {
+                    *lock(&self.view) = View::Over;
+                    self.events.gone("the device did not come back");
+                    return false;
+                }
+                self.backoff = (self.backoff * 2).min(RETRY_MOST);
+                self.retry_at = Instant::now() + self.backoff;
+                true
+            }
+        }
+    }
+}

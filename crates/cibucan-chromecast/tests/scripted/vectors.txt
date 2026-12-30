@@ -1,0 +1,37 @@
+# What the scripted device says, one message a block, written from the Cast protocol's JSON. `$name` is filled in.
+
+[receiver_idle]
+{"type":"RECEIVER_STATUS","requestId":$id,"status":{
+  "volume":{"controlType":"attenuation","level":$level,"muted":$muted}}}
+
+[receiver_app]
+{"type":"RECEIVER_STATUS","requestId":$id,"status":{
+  "applications":[{"appId":"CC1AD845","displayName":"Default Media Receiver","sessionId":"run-1",
+    "transportId":"transport-1","isIdleScreen":false,"statusText":"Default Media Receiver",
+    "namespaces":[{"name":"urn:x-cast:com.google.cast.media"}]}],
+  "volume":{"controlType":"attenuation","level":$level,"muted":$muted}}}
+
+[media_status]
+{"type":"MEDIA_STATUS","requestId":$id,"status":[{"mediaSessionId":7,"playerState":"$player",
+  "currentTime":$time,"playbackRate":1,"supportedMediaCommands":12303,"activeTrackIds":$active,
+  "media":$media$extra}]}
+
+[media_stopped]
+{"type":"MEDIA_STATUS","requestId":$id,"status":[{"mediaSessionId":7,"playerState":"IDLE",
+  "idleReason":"CANCELLED","currentTime":$time}]}
+
+[media_none]
+{"type":"MEDIA_STATUS","requestId":$id,"status":[]}
+
+[load_failed]
+{"type":"LOAD_FAILED","requestId":$id,"detailedErrorCode":104}
+
+[launch_error]
+{"type":"LAUNCH_ERROR","requestId":$id,"reason":"NOT_ALLOWED"}
+
+[device_info]
+{"type":"DEVICE_INFO","requestId":$id,"deviceId":"0123456789ABCDEF0123456789ABCDEF",
+  "friendlyName":"Living room","deviceModel":"Chromecast Ultra","capabilities":4101}
+
+[pong]
+{"type":"PONG"}

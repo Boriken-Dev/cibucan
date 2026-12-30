@@ -1,0 +1,24 @@
+[package]
+name = "cibucan-cast"
+description = "Bounded, synchronous Cast v2 messages over TLS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+exclude = [".*", "*.local.*"]
+
+[dependencies]
+coqui-sslcontext.workspace = true
+coqui-transport.workspace = true
+prost.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

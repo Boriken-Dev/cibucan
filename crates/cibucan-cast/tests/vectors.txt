@@ -1,0 +1,99 @@
+# Cast v2 frames, written from the message layout (cast_channel.proto), one block per name.
+# A token is a byte in hex, a quoted string, `len` (the four-byte length of what follows in the block) or
+# `@sender` (the client's id, its length byte first).
+
+[ping_sent]
+len
+08 00                                           # protocol_version
+12 @sender                                      # source_id
+1a 0a "receiver-0"                              # destination_id
+22 27 "urn:x-cast:com.google.cast.tp.heartbeat" # namespace
+28 00                                           # payload_type: STRING
+32 0f "{\"type\":\"PING\"}"                     # payload_utf8
+
+[pong]
+len
+08 00
+12 0a "receiver-0"
+1a 01 "*"
+22 27 "urn:x-cast:com.google.cast.tp.heartbeat"
+28 00
+32 0f "{\"type\":\"PONG\"}"
+
+[binary]
+len
+08 00
+12 0a "receiver-0"
+1a 01 "*"
+22 27 "urn:x-cast:com.google.cast.tp.heartbeat"
+28 01                                           # payload_type: BINARY
+3a 03 01 02 03                                  # payload_binary
+
+# One byte over the limit of 64 KiB.
+[over_limit]
+00 01 00 01
+
+[huge]
+ff ff ff ff
+
+[empty]
+00 00 00 00
+
+[cut_protobuf]
+len
+08 00 12 ff
+
+[no_namespace]
+len
+08 00
+12 0a "receiver-0"
+1a 01 "*"
+28 00
+32 02 "{}"
+
+[unknown_version]
+len
+08 09
+12 0a "receiver-0"
+1a 01 "*"
+22 01 "n"
+28 00
+32 02 "{}"
+
+[continued]
+len
+08 00
+12 0a "receiver-0"
+1a 01 "*"
+22 01 "n"
+28 00
+32 02 "{}"
+40 01                                           # continued: true
+
+[not_an_object]
+len
+08 00
+12 0a "receiver-0"
+1a 01 "*"
+22 01 "n"
+28 00
+32 02 "[]"
+
+[not_json]
+len
+08 00
+12 0a "receiver-0"
+1a 01 "*"
+22 01 "n"
+28 00
+32 02 "{,"
+
+[text_and_binary]
+len
+08 00
+12 0a "receiver-0"
+1a 01 "*"
+22 01 "n"
+28 00
+32 02 "{}"
+3a 01 00
