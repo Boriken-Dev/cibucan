@@ -110,6 +110,37 @@ fn usual<'a>(pieces: impl Iterator<Item = &'a Piece>) -> u64 {
     lengths.get(lengths.len() / 2).copied().unwrap_or(0)
 }
 
+/// The piece being made and those after it as the host says them, where each begins and how long it is, for a list that
+/// is to be in parts: where it says no length, none.
+fn said_ahead(cut: &Pieces, making: Option<&Making>) -> Vec<(u64, u64)> {
+    let Some((making, length)) = making
+        .filter(|_| cut.part_ms.is_some())
+        .and_then(|making| Some((making, making.length_ms?)))
+    else {
+        return Vec::new();
+    };
+    let after = cut.ahead_ms.iter().flatten().copied();
+    let mut start = making.start_ms;
+    core::iter::once(length)
+        .chain(after)
+        .map(|length| {
+            let at = start;
+            start = start.saturating_add(length);
+            (at, length)
+        })
+        .collect()
+}
+
+/// How long a piece usually is: as the host says of those to come, else the middle length of these.
+fn usual_of(cut: &Pieces, pieces: &[Piece]) -> u64 {
+    let said = cut.making.as_ref().and_then(|making| {
+        let length = making.length_ms?;
+        let next = cut.ahead_ms.as_ref().and_then(|ahead| ahead.first());
+        next.copied().or(pieces.is_empty().then_some(length))
+    });
+    said.unwrap_or_else(|| usual(pieces.iter()))
+}
+
 /// An adaptation set: renditions a player changes among as it goes.
 struct Set<'a> {
     of: &'static str,
@@ -186,10 +217,19 @@ fn begins(parts: &[Part]) -> bool {
 
 /// How a player is told where the pieces are.
 enum Addressing {
-    /// Each with its time, and those not yet listed that a player may ask for ahead.
-    Timeline { ahead: Vec<(u64, u64)> },
+    /// Each with its time, and those not yet listed that a player may ask for ahead: the first of all is numbered
+    /// `first`.
+    Timeline { first: u64, ahead: Vec<(u64, u64)> },
     /// By number alone, each `every` long: the one numbered `number` begins at `at`.
     Counted { number: u64, at: u64, every: u64 },
+}
+
+/// A timeline of these pieces and no other.
+fn listed_alone(pieces: &[Piece]) -> Addressing {
+    Addressing::Timeline {
+        first: pieces.first().map_or(0, |piece| piece.number),
+        ahead: Vec::new(),
+    }
 }
 
 /// The first number and time of a count by `every`, where the pieces and the one being made are on it: each piece has
@@ -437,8 +477,7 @@ impl Period<'_, '_> {
             Addressing::Counted { number, every, .. } => {
                 let _ = writeln!(text, " startNumber=\"{number}\" duration=\"{every}\"/>");
             }
-            Addressing::Timeline { ahead } => {
-                let first = track.pieces.first().map_or(0, |piece| piece.number);
+            Addressing::Timeline { first, ahead } => {
                 let _ = writeln!(
                     text,
                     " startNumber=\"{first}\">\n          <SegmentTimeline>"
@@ -505,7 +544,7 @@ fn whole(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderE
                 let pieces = s.get(at)?;
                 let track = Track {
                     pieces,
-                    how: Addressing::Timeline { ahead: Vec::new() },
+                    how: listed_alone(pieces),
                     begins: pieces.iter().all(|piece| begins(&piece.parts)),
                 };
                 Some((*id, track))
@@ -571,17 +610,18 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
         })
         .collect();
     // The newest zero dates the manifest, of those with something to list: a count says where its pieces will be
-    // before there is one, a timeline cannot.
+    // before there is one, a timeline only where the host says how long the first will be.
     let mut newest = None;
     let mut any = None;
-    for (_, cut, pieces, _) in &had {
+    for (_, cut, pieces, making) in &had {
         let own = cut.zero_unix_ms.ok_or_else(|| {
             error::unsupported(
                 "a live item needs the time of its clock's 0, which this one does not give",
             )
         })?;
         any = any.max(Some(own));
-        if !pieces.is_empty() || cut.even_ms.is_some_and(|every| every > 0) {
+        let counts = cut.even_ms.is_some_and(|every| every > 0);
+        if !pieces.is_empty() || counts || !said_ahead(cut, *making).is_empty() {
             newest = newest.max(Some(own));
         }
     }
@@ -590,7 +630,7 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
     // One whose clock has not begun again as the newest has would be placed by the wrong zero, so it waits until its
     // own has. Zeros no further apart than its usual piece differ by how each was measured.
     had.retain(|(_, cut, ..)| {
-        let every = cut.even_ms.unwrap_or_else(|| usual(cut.pieces.iter()));
+        let every = cut.even_ms.unwrap_or_else(|| usual_of(cut, &cut.pieces));
         let every = i64::try_from(every).unwrap_or(i64::MAX);
         cut.zero_unix_ms
             .is_some_and(|own| zero.saturating_sub(own) <= every)
@@ -621,7 +661,13 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
                 .filter(|every| *every > 0)
                 .and_then(|every| counted(pieces, making, every))
                 .unwrap_or_else(|| {
-                    let mut ahead = Vec::new();
+                    let mut ahead = said_ahead(cut, making);
+                    let first = pieces.first().map(|piece| piece.number);
+                    if !ahead.is_empty() {
+                        let first = first.or(making.map(|making| making.number));
+                        let first = first.unwrap_or(0);
+                        return Addressing::Timeline { first, ahead };
+                    }
                     // With parts, a player asks for a piece before it is whole, so it is in the timeline already.
                     let follows = pieces.last().is_some_and(|last| {
                         making.is_some_and(|m| m.start_ms.abs_diff(end_of(last)) <= SAME_MS)
@@ -631,7 +677,8 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
                         ahead.push((making.start_ms, every));
                         ahead.push((making.start_ms.saturating_add(every), every));
                     }
-                    Addressing::Timeline { ahead }
+                    let first = first.unwrap_or(0);
+                    Addressing::Timeline { first, ahead }
                 });
             let begins = pieces.iter().all(|piece| begins(&piece.parts))
                 && making.is_none_or(|making| begins(&making.parts));
@@ -660,13 +707,14 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
             match counted_from(*number, *at, *every, from) {
                 Some(moved) => (*number, *at) = moved,
                 // Its count does not pass through the period's beginning: it is told piece by piece.
-                None => track.how = Addressing::Timeline { ahead: Vec::new() },
+                None => track.how = listed_alone(track.pieces),
             }
         }
     }
     // A timeline of no piece is none: such a rendition is left out until it has one.
-    tracks.retain(|(_, track)| {
-        matches!(track.how, Addressing::Counted { .. }) || !track.pieces.is_empty()
+    tracks.retain(|(_, track)| match &track.how {
+        Addressing::Counted { .. } => true,
+        Addressing::Timeline { ahead, .. } => !(track.pieces.is_empty() && ahead.is_empty()),
     });
     let timing: Vec<(&str, Timing)> = tracks
         .iter()
@@ -675,7 +723,7 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
             let part = cut.and_then(|cut| cut.part_ms).filter(|_| !ended);
             let each = match track.how {
                 Addressing::Counted { every, .. } => every,
-                Addressing::Timeline { .. } => usual(track.pieces.iter()),
+                Addressing::Timeline { .. } => cut.map_or(0, |cut| usual_of(cut, track.pieces)),
             };
             let early = part
                 .map(|part| each.saturating_sub(part))
@@ -694,11 +742,21 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
         && tracks
             .iter()
             .all(|(_, t)| matches!(t.how, Addressing::Counted { .. }));
-    // A count goes on by itself; a timeline is asked for again as each piece, or part, comes.
+    // How long what the host names past the piece being made lasts, where it names any: the least of any rendition.
+    let named = had
+        .iter()
+        .map(|(_, cut, _, making)| {
+            let said = said_ahead(cut, *making);
+            said.iter().skip(1).map(|(_, length)| length).sum::<u64>()
+        })
+        .min()
+        .unwrap_or(0);
+    // A count goes on by itself; a timeline is asked for again as each piece, or part, comes. Where the host names more
+    // than one piece ahead, once half of those past the first are used: an answer may then be as late as the rest last.
     let update = if counted_all {
         length.saturating_mul(8)
     } else {
-        part.unwrap_or(length)
+        part.unwrap_or(length).max(named.saturating_sub(length) / 2)
     };
     let buffer = if part.is_some() {
         1000
@@ -717,7 +775,9 @@ fn live(item: &Item, sets: &[Set<'_>], cuts: &Cuts) -> Result<String, ProviderEr
         })
         .max()
         .unwrap_or(0)
-        .max(length);
+        .max(length)
+        // What is named ahead is had before the manifest is read again, and stays in reach until then.
+        .max(named);
 
     let begins = zero.saturating_add_unsigned(from);
     let mut text = format!(

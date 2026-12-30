@@ -171,7 +171,7 @@ fn parted(first: u64, count: u64, even: bool) -> Pieces {
         number: first + count,
         start_ms: (first + count) * 4000,
         parts: (0..2).map(part).collect(),
-        full: false,
+        ..Making::default()
     });
     cut.part_ms = Some(1000);
     cut
@@ -710,6 +710,119 @@ fn parts_say_how_early_a_piece_may_be_asked_for() {
     assert_has(&mpd, "<S t=\"52000\" d=\"4000\"/>");
     assert_has(&mpd, "<S t=\"56000\" d=\"4000\"/>");
     assert_has(&mpd, "minimumUpdatePeriod=\"PT1S\"");
+}
+
+/// A piece of 700 ms being made, the first there is, half a second of it had, and so many of 2 s named after it.
+fn begun(ahead: usize) -> Pieces {
+    let part = Part {
+        length_ms: 500,
+        begins: true,
+    };
+    Pieces {
+        making: Some(Making {
+            number: 40,
+            start_ms: 9300,
+            parts: vec![part],
+            length_ms: Some(700),
+            ..Making::default()
+        }),
+        part_ms: Some(500),
+        zero_unix_ms: Some(ZERO),
+        aim_ms: Some(2000),
+        ahead_ms: Some(vec![2000; ahead]),
+        ..Pieces::default()
+    }
+}
+
+/// The start and length of each piece a timeline lists.
+fn stretches(mpd: &str) -> Vec<(u64, u64)> {
+    let number = |text: &str, name: &str| {
+        let said = text.split_once(name).expect("said").1;
+        let said = said.split_once('"').expect("ended").0;
+        said.parse().expect("a number")
+    };
+    mpd.split("<S ")
+        .skip(1)
+        .map(|s| (number(s, "t=\""), number(s, "d=\"")))
+        .collect()
+}
+
+#[test]
+fn the_first_piece_is_listed_while_it_is_made_where_the_host_says_its_length() {
+    let item = live(vec![video("main", 1280, 720, 9)]);
+    let cut = begun(1);
+    let cuts = all(&item, &cut);
+    let mpd = text(&item, &cuts);
+    assert_eq!(stretches(&mpd), [(9300, 700), (10_000, 2000)], "{mpd}");
+    assert_has(&mpd, "startNumber=\"40\">");
+    assert_has(&mpd, "availabilityStartTime=\"2026-01-01T12:00:00.000Z\"");
+    // By the length a piece is to have, not by the short one there is.
+    assert_has(
+        &mpd,
+        "availabilityTimeOffset=\"1.500\" availabilityTimeComplete=\"false\"",
+    );
+    assert_has(&mpd, "minimumUpdatePeriod=\"PT0.500S\"");
+    assert_has(&mpd, "suggestedPresentationDelay=\"PT1.500S\"");
+    assert!(!mpd.contains(" duration=") && !mpd.contains(" r="), "{mpd}");
+    for number in [40, 41] {
+        assert!(matches!(
+            ask(&item, &cuts, &format!("main/seg-{number}.m4s")),
+            Answer::Piece { piece, part: None, .. } if piece == number
+        ));
+    }
+    assert_eq!(ask(&item, &cuts, "main/seg-42.m4s"), Answer::Missing);
+
+    // Without its length, or without parts to be had of it, there is nothing to list.
+    let mut unsaid = cut.clone();
+    unsaid.making.as_mut().expect("being made").length_ms = None;
+    let mut unparted = cut;
+    unparted.part_ms = None;
+    for cut in [unsaid, unparted] {
+        let mpd = text(&item, &all(&item, &cut));
+        assert!(!mpd.contains("Representation"), "{mpd}");
+    }
+}
+
+#[test]
+fn a_timeline_that_names_pieces_ahead_is_read_again_before_they_are_used() {
+    let item = live(vec![video("main", 1280, 720, 9)]);
+    // One piece ahead is a read for each part; of more, half of those past the first are left when it is.
+    for (ahead, update) in [(0, "PT0.500S"), (1, "PT0.500S"), (5, "PT4S"), (9, "PT8S")] {
+        let mpd = text(&item, &all(&item, &begun(ahead)));
+        assert_has(&mpd, &format!("minimumUpdatePeriod=\"{update}\""));
+        assert_eq!(stretches(&mpd).len(), ahead + 1, "{mpd}");
+    }
+    // The rendition that names the least is the one that is waited for.
+    let two = live(vec![video("hd", 1280, 720, 9), video("sd", 640, 360, 1)]);
+    let mut cuts = all(&two, &begun(9));
+    cuts.insert("sd".to_string(), begun(5));
+    assert_has(&text(&two, &cuts), "minimumUpdatePeriod=\"PT4S\"");
+
+    // With pieces that are whole, those named follow the one being made, each where the one before ends.
+    let mut cut = begun(3);
+    let whole = |number, start_ms, length_ms| Piece {
+        number,
+        start_ms,
+        length_ms,
+        ..Piece::default()
+    };
+    cut.pieces = vec![whole(40, 9300, 700), whole(41, 10_000, 2000)];
+    let making = cut.making.as_mut().expect("being made");
+    (making.number, making.start_ms, making.length_ms) = (42, 12_000, Some(2000));
+    let cuts = all(&item, &cut);
+    let mpd = text(&item, &cuts);
+    let from = [
+        (9300, 700),
+        (10_000, 2000),
+        (12_000, 2000),
+        (14_000, 2000),
+        (16_000, 2000),
+        (18_000, 2000),
+    ];
+    assert_eq!(stretches(&mpd), from, "{mpd}");
+    assert_has(&mpd, "availabilityTimeOffset=\"1.500\"");
+    // A window of what is had already would leave out what is played before the next read.
+    assert_has(&mpd, "timeShiftBufferDepth=\"PT6S\"");
 }
 
 #[test]
