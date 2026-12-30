@@ -2173,26 +2173,20 @@
               ]
             },
             "shape": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "enum": [
-                    "screen",
-                    "speaker",
-                    "group",
-                    "other"
-                  ],
-                  "x-enum-labels": {
-                    "screen": "A device with a screen.",
-                    "speaker": "A device with a speaker.",
-                    "group": "Several devices acting together.",
-                    "other": "The provider cannot name the shape."
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ]
+              "type": [
+                "string",
+                "null"
+              ],
+              "examples": [
+                "screen",
+                "speaker",
+                "group"
+              ],
+              "x-enum-labels": {
+                "screen": "A device with a screen.",
+                "speaker": "A device with a speaker.",
+                "group": "Several devices acting together."
+              }
             },
             "addresses": {
               "type": "array",
@@ -2295,17 +2289,15 @@
         "properties": {
           "why": {
             "type": "string",
-            "enum": [
+            "examples": [
               "no_network",
               "not_allowed",
-              "not_supported",
-              "other"
+              "not_supported"
             ],
             "x-enum-labels": {
               "no_network": "No network is available.",
               "not_allowed": "Discovery was denied.",
-              "not_supported": "Discovery is unavailable on this provider or system.",
-              "other": "Another or unknown cause."
+              "not_supported": "Discovery is unavailable on this provider or system."
             }
           },
           "reason": {
@@ -2331,17 +2323,15 @@
     "properties": {
       "why": {
         "type": "string",
-        "enum": [
+        "examples": [
           "no_network",
           "not_allowed",
-          "not_supported",
-          "other"
+          "not_supported"
         ],
         "x-enum-labels": {
           "no_network": "No network is available.",
           "not_allowed": "Discovery was denied.",
-          "not_supported": "Discovery is unavailable on this provider or system.",
-          "other": "Another or unknown cause."
+          "not_supported": "Discovery is unavailable on this provider or system."
         }
       },
       "reason": {
@@ -2357,17 +2347,15 @@
   "FindCause": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "string",
-    "enum": [
+    "examples": [
       "no_network",
       "not_allowed",
-      "not_supported",
-      "other"
+      "not_supported"
     ],
     "x-enum-labels": {
       "no_network": "No network is available.",
       "not_allowed": "Discovery was denied.",
-      "not_supported": "Discovery is unavailable on this provider or system.",
-      "other": "Another or unknown cause."
+      "not_supported": "Discovery is unavailable on this provider or system."
     },
     "properties": {}
   },
@@ -2388,26 +2376,20 @@
         ]
       },
       "shape": {
-        "anyOf": [
-          {
-            "type": "string",
-            "enum": [
-              "screen",
-              "speaker",
-              "group",
-              "other"
-            ],
-            "x-enum-labels": {
-              "screen": "A device with a screen.",
-              "speaker": "A device with a speaker.",
-              "group": "Several devices acting together.",
-              "other": "The provider cannot name the shape."
-            }
-          },
-          {
-            "type": "null"
-          }
-        ]
+        "type": [
+          "string",
+          "null"
+        ],
+        "examples": [
+          "screen",
+          "speaker",
+          "group"
+        ],
+        "x-enum-labels": {
+          "screen": "A device with a screen.",
+          "speaker": "A device with a speaker.",
+          "group": "Several devices acting together."
+        }
       },
       "addresses": {
         "type": "array",
@@ -2501,17 +2483,15 @@
   "Shape": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "string",
-    "enum": [
+    "examples": [
       "screen",
       "speaker",
-      "group",
-      "other"
+      "group"
     ],
     "x-enum-labels": {
       "screen": "A device with a screen.",
       "speaker": "A device with a speaker.",
-      "group": "Several devices acting together.",
-      "other": "The provider cannot name the shape."
+      "group": "Several devices acting together."
     },
     "properties": {}
   },
@@ -2779,7 +2759,7 @@
   "Action": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "string",
-    "enum": [
+    "examples": [
       "play",
       "pause",
       "seek",
@@ -2787,8 +2767,7 @@
       "volume",
       "mute",
       "track",
-      "stop",
-      "other"
+      "stop"
     ],
     "x-enum-labels": {
       "play": "Resume.",
@@ -2798,8 +2777,7 @@
       "volume": "Set the level.",
       "mute": "Mute or unmute.",
       "track": "Select a track.",
-      "stop": "End playback.",
-      "other": "A command this caller does not know."
+      "stop": "End playback."
     },
     "properties": {}
   },
@@ -2809,15 +2787,14 @@
     "properties": {
       "phase": {
         "type": "string",
-        "enum": [
+        "examples": [
           "idle",
           "loading",
           "playing",
           "waiting",
           "paused",
           "ended",
-          "failed",
-          "other"
+          "failed"
         ],
         "x-enum-labels": {
           "idle": "No item is playing.",
@@ -2826,8 +2803,7 @@
           "waiting": "Waiting for more of the item.",
           "paused": "Paused.",
           "ended": "The item played to its end.",
-          "failed": "The item could not play.",
-          "other": "The phase is unknown."
+          "failed": "The item could not play."
         }
       },
       "at_ms": {
@@ -2954,7 +2930,7 @@
         "type": "array",
         "items": {
           "type": "string",
-          "enum": [
+          "examples": [
             "play",
             "pause",
             "seek",
@@ -2962,8 +2938,7 @@
             "volume",
             "mute",
             "track",
-            "stop",
-            "other"
+            "stop"
           ],
           "x-enum-labels": {
             "play": "Resume.",
@@ -2973,8 +2948,7 @@
             "volume": "Set the level.",
             "mute": "Mute or unmute.",
             "track": "Select a track.",
-            "stop": "End playback.",
-            "other": "A command this caller does not know."
+            "stop": "End playback."
           }
         },
         "default": []
@@ -2987,21 +2961,19 @@
         "properties": {
           "why": {
             "type": "string",
-            "enum": [
+            "examples": [
               "not_reached",
               "certificate",
               "format",
               "refused",
-              "gone",
-              "other"
+              "gone"
             ],
             "x-enum-labels": {
               "not_reached": "The device could not reach the item.",
               "certificate": "A certificate could not be accepted.",
               "format": "The device refused the format.",
               "refused": "The device refused to play the item.",
-              "gone": "The device went away.",
-              "other": "Another or unknown cause."
+              "gone": "The device went away."
             }
           },
           "reason": {
@@ -3121,15 +3093,14 @@
   "Phase": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "string",
-    "enum": [
+    "examples": [
       "idle",
       "loading",
       "playing",
       "waiting",
       "paused",
       "ended",
-      "failed",
-      "other"
+      "failed"
     ],
     "x-enum-labels": {
       "idle": "No item is playing.",
@@ -3138,8 +3109,7 @@
       "waiting": "Waiting for more of the item.",
       "paused": "Paused.",
       "ended": "The item played to its end.",
-      "failed": "The item could not play.",
-      "other": "The phase is unknown."
+      "failed": "The item could not play."
     },
     "properties": {}
   },
@@ -3149,21 +3119,19 @@
     "properties": {
       "why": {
         "type": "string",
-        "enum": [
+        "examples": [
           "not_reached",
           "certificate",
           "format",
           "refused",
-          "gone",
-          "other"
+          "gone"
         ],
         "x-enum-labels": {
           "not_reached": "The device could not reach the item.",
           "certificate": "A certificate could not be accepted.",
           "format": "The device refused the format.",
           "refused": "The device refused to play the item.",
-          "gone": "The device went away.",
-          "other": "Another or unknown cause."
+          "gone": "The device went away."
         }
       },
       "reason": {
@@ -3185,21 +3153,19 @@
   "FailureCause": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "string",
-    "enum": [
+    "examples": [
       "not_reached",
       "certificate",
       "format",
       "refused",
-      "gone",
-      "other"
+      "gone"
     ],
     "x-enum-labels": {
       "not_reached": "The device could not reach the item.",
       "certificate": "A certificate could not be accepted.",
       "format": "The device refused the format.",
       "refused": "The device refused to play the item.",
-      "gone": "The device went away.",
-      "other": "Another or unknown cause."
+      "gone": "The device went away."
     },
     "properties": {}
   },

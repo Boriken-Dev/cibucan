@@ -107,7 +107,7 @@ pub struct FindFailure {
 }
 
 /// Causes a host can distinguish during discovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ToValue, FromValue, Schema)]
+#[derive(Debug, Clone, PartialEq, Eq, ToValue, FromValue, Schema)]
 #[map(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FindCause {
@@ -117,8 +117,9 @@ pub enum FindCause {
     NotAllowed,
     /// Discovery is unavailable on this provider or system.
     NotSupported,
-    /// Another or unknown cause.
-    Other,
+    /// A cause this side does not declare, kept as written; `other` where none is known.
+    #[map(other)]
+    Other(String),
 }
 
 /// A receiver known to the provider.
@@ -146,7 +147,7 @@ pub struct Receiver {
 }
 
 /// What a device plays on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ToValue, FromValue, Schema)]
+#[derive(Debug, Clone, PartialEq, Eq, ToValue, FromValue, Schema)]
 #[map(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Shape {
@@ -156,8 +157,9 @@ pub enum Shape {
     Speaker,
     /// Several devices acting together.
     Group,
-    /// The provider cannot name the shape.
-    Other,
+    /// A shape this side does not declare, kept as written; `other` where none is known.
+    #[map(other)]
+    Other(String),
 }
 
 /// One format a device takes.
@@ -342,7 +344,7 @@ impl Command {
 }
 
 /// A command available now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ToValue, FromValue, Schema)]
+#[derive(Debug, Clone, PartialEq, Eq, ToValue, FromValue, Schema)]
 #[map(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Action {
@@ -362,8 +364,9 @@ pub enum Action {
     Track,
     /// End playback.
     Stop,
-    /// A command this caller does not know.
-    Other,
+    /// A command this side does not declare, kept as written; `other` where none is known.
+    #[map(other)]
+    Other(String),
 }
 
 /// What is playing and what the device will do now.
@@ -433,7 +436,7 @@ pub struct RemoteTrack {
 }
 
 /// Where playback is now.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
 #[map(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Phase {
@@ -452,8 +455,9 @@ pub enum Phase {
     Ended,
     /// The item could not play.
     Failed,
-    /// The phase is unknown.
-    Other,
+    /// A phase this side does not declare, kept as written; `other` where none is known.
+    #[map(other)]
+    Other(String),
 }
 
 /// A playback failure a host can act on.
@@ -468,7 +472,7 @@ pub struct Failure {
 }
 
 /// Why playback failed. Only `Format` says to try the next format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ToValue, FromValue, Schema)]
+#[derive(Debug, Clone, PartialEq, Eq, ToValue, FromValue, Schema)]
 #[map(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FailureCause {
@@ -482,6 +486,7 @@ pub enum FailureCause {
     Refused,
     /// The device went away.
     Gone,
-    /// Another or unknown cause.
-    Other,
+    /// A cause this side does not declare, kept as written; `other` where none is known.
+    #[map(other)]
+    Other(String),
 }

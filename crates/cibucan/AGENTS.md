@@ -125,6 +125,8 @@ pub enum Answer {                                       // as a map: tag `answer
   add(&str) -> Receiver, open(id, Object<dyn RemoteEvents>) -> Object<dyn Remote>}`. The first `found` starts discovery
   and returns immediately. A watch receives whole snapshots until it is released or dropped. The host remembers any
   addresses it wants to add again and controls who can add them.
+- `Shape`, `Phase`, `Action`, `FindCause` and `FailureCause` are open: each ends in `Other(String)`, which keeps a
+  word this side does not declare and writes it back. A provider with no word for one writes `other`.
 - `Remote::{load(Media), next(Media), command(Command), state -> RemoteState, leave(stop)}`. Opening observes the
   device. Loading replaces its item. Queuing is optional. Leaving with `stop = false` or dropping leaves it playing.
   `RemoteEvents::{changed, away, back, gone}` reports state, retrying, resumption, and the end of observation.

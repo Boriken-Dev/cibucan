@@ -413,6 +413,33 @@ fn every_model_is_the_one_built_steps_were_built_against() {
     );
 }
 
+/// The two sides of a boundary are built at different times: a word only the newer one knows is kept, and does not
+/// lose the state around it.
+#[test]
+fn a_word_of_a_newer_receiver_is_read_kept_and_written_back() {
+    use cibucan::guatiao::FromValue;
+    use cibucan::receivers::{Action, FailureCause, Phase, RemoteState};
+
+    let document =
+        r#"{"phase":"rewinding","can":["pause","shuffle"],"failed":{"why":"quota","reason":"r"}}"#;
+    let value = json::from_str(document, Alloc::rust(), Presentation::new()).expect("JSON");
+    let state = RemoteState::from_value(&value).expect("read");
+    assert_eq!(state.phase, Phase::Other("rewinding".into()));
+    assert_eq!(state.can, [Action::Pause, Action::Other("shuffle".into())]);
+    let cause = state.failed.as_ref().map(|failed| failed.why.clone());
+    assert_eq!(cause, Some(FailureCause::Other("quota".into())));
+
+    let written = state.to_value().expect("written");
+    let text = json::to_string(&written, Presentation::new()).expect("written");
+    for word in [r#""rewinding""#, r#""shuffle""#, r#""quota""#] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+    assert_eq!(
+        RemoteState::from_value(&written).expect("read again"),
+        state
+    );
+}
+
 fn pretty(value: &Value) -> String {
     let mut text = json::to_string_pretty(value, Presentation::new()).expect("written");
     text.push('\n');
