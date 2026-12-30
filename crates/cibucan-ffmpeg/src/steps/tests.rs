@@ -1316,6 +1316,7 @@ mod opening;
 mod rotation;
 mod sound;
 mod split;
+mod still;
 mod surfaces;
 
 #[test]

@@ -21,6 +21,7 @@ use super::colour::Colour;
 use super::parts::{
     Asked, Decode, Download, Encode, Filter, Join, Part, Reading, Split, Timing, Tracks, Wake,
 };
+use super::still::{self, Still, Wanted};
 use super::subtitles::Cues;
 
 /// Units a run holds ready on each output.
@@ -194,6 +195,17 @@ impl Pipeline {
                         ..Reading::default()
                     };
                     Box::new(Split::with(Arc::clone(&wake), reading)?) as Box<dyn Part>
+                }
+                // Pictures that need one from before the first cannot be decoded right, and would be the first.
+                _ if edge == "split" && last.starts_with(still::EDGE) => {
+                    let reading = Reading {
+                        shown: true,
+                        ..Reading::default()
+                    };
+                    Box::new(Split::with(Arc::clone(&wake), reading)?) as Box<dyn Part>
+                }
+                _ if edge.strip_prefix(still::EDGE) == Some(still::JPEG) => {
+                    Box::new(Still::new(Wanted::of(open)?))
                 }
                 _ => library.part(edge, &holds, &asked, Arc::clone(&wake))?,
             });

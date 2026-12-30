@@ -51,6 +51,8 @@ this one, behind the same kind.
   on a canvas. SubRip, ASS and SSA, `mov_text`, WebVTT, Blu-ray (PGS), DVD and DVB, as far as the build decodes
   them. In mode `worker` a track is read out of its container in the worker, so a decoder that crashes on a damaged
   file fails that run alone; the run is otherwise the one the host's process gives. `command` has no way to do it.
+- **A still** (the steps): `still.image/jpeg` gives one picture of a video as a JPEG, the first from a time on that is
+  not blank, and stops reading there.
 - **A live input starts soon**: an input not said to be all there (`StreamSpec::whole`) is waited for no longer
   than it takes to know it. Its picture's decoder has 2 frame threads up to 1920x1088 and 8 above, never more than
   the machine has cores, since each one gives its picture one later; a sound decoder has one. The rate of its

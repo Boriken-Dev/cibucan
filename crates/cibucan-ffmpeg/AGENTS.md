@@ -113,6 +113,7 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 | `encode.<encoder>` | pictures (on the surfaces it proved it takes) or sound | packets; `bit_rate` held, and for pictures held anew while it runs |
 | `join.<type>`, `join2.<type>` | one track, or a picture and a sound track | `bytes` of that container |
 | `cues` | packets of one subtitle track (`medium` = `text`) | `text.cues`: screens, as `cibucan_media::cues` says |
+| `still.image/jpeg` | pictures in memory, `yuv420p` | `bytes`: one JPEG, square pixels, then the end |
 
 - `split` with the option `text_track` (a number, from 0 among the subtitle tracks) gives that track alone, for
   `split`, `cues`: the reader passes over every other track, and a Matroska file or an MP4 is not read into before
@@ -120,6 +121,11 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
   number, or a run without `split`, is refused. Without the option `split` gives
   every track, the picture first, which `cues` refuses. The description of a subtitle track also says its `title`,
   `forced`, `hearing_impaired` and `default`, where the container marks them.
+- `still.image/jpeg` (where the build writes MJPEG) gives the first picture from the option `after_ms` on (milliseconds
+  from the first picture the input shows; 0) that is not blank, looked for until `look_ms` (10,000) after it; with none
+  in that time, the first from `after_ms` on; for an input that ends before it, its last. Blank: one flat colour, but
+  for noise and a speck. Its size is what `filter.picture` before it is held to. It ends once it has its picture, and
+  takes no more input.
 - `cues` reads `subrip`, `ass`, `ssa`, `mov_text`, `webvtt`, `hdmv_pgs_subtitle`, `dvd_subtitle` and `dvb_subtitle`,
   each where the build decodes it (`ssa` not in FFmpeg 8, which calls such a track `ass`; pictures also where it
   writes PNG): the edge's `codec` limit lists them. Teletext is not read. Output: a `CueDescription`; each unit a
@@ -231,7 +237,7 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - A run wakes its runner when a part could move (a unit back to a pool, bytes from the worker): it never sleeps.
 - `split` must open before anything is described, so it is its own stage; a host opens a whole chain (from
   `split` to `join*`) as one `Open` when it wants the descriptions of the tracks through to the end.
-- Worker: a whole chain (`split` to `join*`, `steps::whole`) and a track read to cues (`split` to `cues`,
+- Worker: a whole chain (`split` to `join*` or `still.*`, `steps::whole`) and a track read to cues (`split` to `cues`,
   `steps::cued`) in mode `worker` run as `steps::WorkerFlow` in one worker process. The container's bytes go to it;
   a whole chain's container bytes come back, a track's description and screens in frames. Its words:
   `steps <edges> -- <property:compare:value>... -- <name=value>...` (`words_of`, `work_steps`). In mode `library` a

@@ -2998,7 +2998,7 @@ fn graph_of(
 }
 
 /// The graph `spec` for pictures like `frame`.
-fn picture_graph_of(
+pub(crate) fn picture_graph_of(
     frame: &frame::Video,
     time_base: Rational,
     spec: &str,

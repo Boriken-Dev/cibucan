@@ -151,6 +151,8 @@ All notable changes to this project are documented here. The format is based on
 - `cibucan-kit`: `output_within`, a program asked a question and held to a time for its answer, ended with what it
   started when it has not ended by then.
 - `cibucan-ffmpeg`: `QUESTION` and `TRIAL`, how long the `ffmpeg` program may take to answer and to try a device.
+- `cibucan-ffmpeg`: the step `still.image/jpeg`, one picture of a video as a JPEG: the first from a time on that is not
+  blank. In this process or in the worker, which stops reading once it has it.
 
 ### Changed
 

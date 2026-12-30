@@ -121,7 +121,7 @@ fn open_of(words: &[String]) -> Result<Open, String> {
     };
     if !super::whole(&open) && !super::cued(&open) {
         return Err(
-            "the worker runs a whole chain, from a container to a container, or `split` to `cues`"
+            "the worker runs a whole chain, from a container to a container or a still, or `split` to `cues`"
                 .to_string(),
         );
     }
@@ -501,7 +501,7 @@ impl core::fmt::Debug for WorkerFlow {
 }
 
 impl WorkerFlow {
-    /// Starts `program` for `open`, a whole chain from a container to a container, or `split` to `cues`.
+    /// Starts `program` for `open`, a whole chain from a container to a container or a still, or `split` to `cues`.
     ///
     /// # Errors
     ///

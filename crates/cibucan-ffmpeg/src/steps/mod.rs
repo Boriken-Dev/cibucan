@@ -19,6 +19,7 @@ pub(crate) mod prove;
 pub(crate) mod rules;
 pub mod sample;
 mod sets;
+mod still;
 mod subtitles;
 #[cfg(test)]
 mod tests;
@@ -435,14 +436,14 @@ pub fn on_a_device(edges: &[String]) -> bool {
     })
 }
 
-/// Whether `open` is a whole chain, from a container's bytes to a container's: a worker runs it, and container bytes
-/// cross both ways.
+/// Whether `open` is a whole chain, from a container's bytes to a container's, or to one still: a worker runs it, and
+/// bytes cross both ways.
 pub fn whole(open: &Open) -> bool {
     open.edges.first().map(String::as_str) == Some("split")
         && open
             .edges
             .last()
-            .is_some_and(|last| last.starts_with("join"))
+            .is_some_and(|last| last.starts_with("join") || last.starts_with(still::EDGE))
 }
 
 /// Whether `open` reads a subtitle track out of a container, `split` to `cues`: a worker runs it too, and its
@@ -1382,6 +1383,22 @@ fn edges_of(found: &Found, broken: impl Fn(&Proven) -> bool) -> Vec<Edge> {
             false,
         ));
     }
+    if has_encoder("mjpeg") {
+        edges.push(edge(
+            &format!("{}{}", still::EDGE, still::JPEG),
+            alloc::vec![
+                Input::of(PICTURE)
+                    .accepting(Limit::exactly(picture_property::LAYOUT, layout::YUV420P))
+            ],
+            alloc::vec![
+                Output::of(BYTES)
+                    .setting(cibucan::model::bytes::TYPE, still::JPEG)
+                    .setting(cibucan_media::forms::bytes::TOP, "image")
+            ],
+            0.5,
+            true,
+        ));
+    }
     edges.extend(subtitles::edge());
     edges
 }
@@ -1401,7 +1418,7 @@ pub fn forms_of(edges: &[String]) -> (&'static str, &'static str) {
     };
     let gives = if last == "cues" {
         CUES
-    } else if last.starts_with("join") {
+    } else if last.starts_with("join") || last.starts_with(still::EDGE) {
         BYTES
     } else if last == "split" || last.starts_with("encode") {
         PACKETS
