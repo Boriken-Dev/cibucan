@@ -480,7 +480,17 @@ impl Remote for Session {
 
     fn leave(&mut self, stop: bool) -> Result<(), ProviderError> {
         let result = if stop && self.sink.is_some() {
-            self.command(Command::Stop)
+            // Nothing to stop is not a failure.
+            let playing = self
+                .device()
+                .map(|device| device.state.can.contains(&Action::Stop));
+            playing.and_then(|playing| {
+                if playing {
+                    self.command(Command::Stop)
+                } else {
+                    Ok(())
+                }
+            })
         } else {
             Ok(())
         };
@@ -651,6 +661,10 @@ mod tests {
         };
         suite(&mock, "one", media.clone(), || {});
         assert!(!alloc::format!("{media:?}").contains("secret"));
+        let mut idle = mock
+            .open("one", Events(Arc::default()).into_object())
+            .expect("open");
+        idle.leave(true).expect("nothing to stop");
         let mut remote = mock
             .open("one", Events(Arc::default()).into_object())
             .expect("open");
