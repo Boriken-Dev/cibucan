@@ -230,6 +230,7 @@ A run or a feed that fails ends the chain at once, but for a clock that went bac
 then what that stage had made goes on, the feeds end as at the end of their input, every stage after it finishes,
 and the chain ends `Failed` once the drains have it all. A stage that fails meanwhile ends its own outputs, the rest
 goes on, and the first failure stays the answer; a cancel or a reader gone ends it at once.
+A stage that ends before its input does lets go of what feeds it: stages and feeds whose every taker is over end too.
 A description travels in its queue in its place between units, never dropped; two in a row become the last. One
 source given to several (stages or drains) is a tee: each taker has its own queue of `depth`, its own unit (shared, or
 copied when the owner cannot share: memory only, else the chain fails) and every description.

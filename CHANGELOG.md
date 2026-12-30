@@ -186,6 +186,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan`: a `Chain` with a stage that ends before its input does ends with it; a feed with more to give kept it
+  waiting for ever.
 - `cibucan-kit`: a process the system killed, as it does for memory, is said to have been killed; the error named what the
   process had last written, whatever that was about.
 - `cibucan-ffmpeg`: the worker is looked for beside the plugin that wants it and in the folder above, before the running

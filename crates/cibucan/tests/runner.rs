@@ -890,12 +890,12 @@ fn the_suite_passes_a_step_that_stops_while_its_units_are_held() {
 }
 
 /// A run that hands on the first `left` units it is offered and then fails with `why`, or that hands on all of them
-/// and fails with `why` when its input ends.
+/// and fails with `why` when its input ends. Without a `why` it ends there, as a step that has all it wants.
 struct Stops {
     units: alloc::collections::VecDeque<Unit>,
     left: u64,
     ended: bool,
-    why: fn(&str) -> ProviderError,
+    why: Option<fn(&str) -> ProviderError>,
 }
 
 impl cibucan::Flow for Stops {
@@ -940,7 +940,10 @@ impl cibucan::Flow for Stops {
         units: &mut cibucan::unit::Batch<'_>,
     ) -> Result<u64, ProviderError> {
         if self.units.is_empty() && (self.left == 0 || self.ended) {
-            return Err((self.why)("it stops here"));
+            return match self.why {
+                Some(why) => Err(why("it stops here")),
+                None => Ok(cibucan::kinds::moved::ENDED),
+            };
         }
         let mut count = 0;
         for at in 0..units.capacity() {
@@ -979,13 +982,13 @@ impl cibucan::Flow for Stops {
 
 fn stops(
     after: u64,
-    why: fn(&str) -> ProviderError,
+    why: impl Into<Option<fn(&str) -> ProviderError>>,
 ) -> cibucan::guatiao::library::Object<dyn cibucan::Run> {
     cibucan::into_run(Stops {
         units: alloc::collections::VecDeque::new(),
         left: after,
         ended: false,
-        why,
+        why: why.into(),
     })
 }
 
@@ -1005,13 +1008,13 @@ fn what_was_made_before_a_clock_went_back_reaches_the_drain_first() {
             let out = feed.out();
             let fed = chain.feed(Box::new(feed));
             let first = chain.stage(
-                stops(20, cibucan::error::clock_went_back),
+                stops(20, cibucan::error::clock_went_back as fn(&str) -> _),
                 vec![from_feed(fed)],
                 Waker::new(),
             );
             let waker = Waker::new();
             let second = if fails_later {
-                stops(u64::MAX, cibucan::error::internal)
+                stops(u64::MAX, cibucan::error::internal as fn(&str) -> _)
             } else {
                 let hold = HoldStep {
                     form: "acme.thing".to_string(),
@@ -1050,5 +1053,30 @@ fn what_was_made_before_a_clock_went_back_reaches_the_drain_first() {
             assert_eq!(places, (0..20).collect::<Vec<_>>());
             assert_eq!(out(), 0, "every unit was given back");
         }
+    });
+}
+
+#[test]
+fn a_step_that_ends_before_its_input_lets_go_of_what_feeds_it() {
+    within(60, || {
+        let mut chain = Chain::new(Options {
+            depth: 2,
+            batch: 2,
+            live: false,
+        });
+        // A feed with no end, through a step that would hand all of it on.
+        let feed = PoolFeed::new(32, 4, u64::MAX);
+        let out = feed.out();
+        let fed = chain.feed(Box::new(feed));
+        let before = chain.stage(stops(u64::MAX, None), vec![from_feed(fed)], Waker::new());
+        let enough = chain.stage(stops(5, None), vec![from_stage(before)], Waker::new());
+        let record = Record::default();
+        chain.drain(from_stage(enough), Box::new(record.clone()), 0);
+        let ended = chain.start().expect("started").wait();
+        assert!(matches!(ended, Ended::Finished), "{ended:?}");
+        let units = record.seen.lock().unwrap();
+        let units = units.iter().filter(|seen| matches!(seen, Seen::Unit(..)));
+        assert_eq!(units.count(), 5);
+        assert_eq!(out(), 0, "every unit was given back");
     });
 }
