@@ -288,7 +288,7 @@ dependencies = [
  "image",
  "libc",
  "sysinfo",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
