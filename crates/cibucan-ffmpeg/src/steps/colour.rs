@@ -10,6 +10,8 @@ use ffmpeg::color::{Primaries, Range, Space, TransferCharacteristic};
 use ffmpeg::frame;
 use ffmpeg_next as ffmpeg;
 
+use crate::raw;
+
 const SPACES: [(Space, &str); 6] = [
     (Space::BT709, matrix::BT709),
     (Space::BT470BG, matrix::BT601_625),
@@ -106,11 +108,16 @@ pub(crate) struct Colour {
 }
 
 impl Colour {
-    /// What `frame` says.
+    /// What `frame` says, by its format too: FFmpeg has some that are another in full range.
     pub(crate) fn of_frame(frame: &frame::Video) -> Colour {
+        let format = raw::surface_layout(frame).unwrap_or(frame.format());
+        let range = match raw::plain_of(format) {
+            Some(_) => Range::JPEG,
+            None => frame.color_range(),
+        };
         Colour::of_values(
             frame.color_space(),
-            frame.color_range(),
+            range,
             frame.color_primaries(),
             frame.color_transfer_characteristic(),
         )
@@ -118,7 +125,7 @@ impl Colour {
 
     /// What a stream's parameters say.
     pub(crate) fn of_parameters(parameters: &ffmpeg::codec::Parameters) -> Colour {
-        let (space, range, primaries, transfer) = crate::raw::parameters_colour(parameters);
+        let (space, range, primaries, transfer) = raw::parameters_colour(parameters);
         Colour::of_values(space, range, primaries, transfer)
     }
 
@@ -142,6 +149,11 @@ impl Colour {
         packets.range = self.range;
         packets.primaries = self.primaries;
         packets.transfer = self.transfer;
+    }
+
+    /// Says `range` in place of what it said.
+    pub(crate) fn set_range(&mut self, range: Range) {
+        self.range = named(range, &RANGES, Range::name);
     }
 
     /// What `picture` says.

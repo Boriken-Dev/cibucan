@@ -695,8 +695,29 @@ fn frame_unit(frame: *mut ffi::AVFrame, picture: bool) -> Option<Unit> {
     }
 }
 
+/// The layout of a format that FFmpeg keeps apart from it only to say full range; `None` for any other format.
+pub(crate) fn plain_of(format: format::Pixel) -> Option<format::Pixel> {
+    Some(match format {
+        format::Pixel::YUVJ411P => format::Pixel::YUV411P,
+        format::Pixel::YUVJ420P => format::Pixel::YUV420P,
+        format::Pixel::YUVJ422P => format::Pixel::YUV422P,
+        format::Pixel::YUVJ440P => format::Pixel::YUV440P,
+        format::Pixel::YUVJ444P => format::Pixel::YUV444P,
+        _ => return None,
+    })
+}
+
+/// Has `frame` say full range by its range, and not by a format of its own.
+fn make_plain(frame: &mut frame::Video) {
+    if let Some(plain) = plain_of(frame.format()) {
+        frame.set_format(plain);
+        frame.set_color_range(ffmpeg::color::Range::JPEG);
+    }
+}
+
 /// A decoded or filtered picture as a unit; `frame` is left empty.
 pub(crate) fn picture_unit(frame: &mut frame::Video) -> Option<Unit> {
+    make_plain(frame);
     // SAFETY: the frame is ours, borrowed mutably.
     frame_unit(unsafe { frame.as_mut_ptr() }, true)
 }
@@ -789,11 +810,9 @@ pub(crate) fn picture_of(
         // SAFETY: the unit is one of ours; the frame is new.
         return unsafe { ref_of(&unit, frame.as_mut_ptr()) }.then_some(frame);
     }
-    let planes = match format {
-        format::Pixel::YUV420P | format::Pixel::YUVJ420P => 3,
-        format::Pixel::NV12 => 2,
-        _ => 1,
-    };
+    // SAFETY: a lookup in the libraries' static table of formats; an error is below 0.
+    let planes = unsafe { ffi::av_pix_fmt_count_planes(format.into()) };
+    let planes = usize::try_from(planes).ok()?;
     let start = unit.start();
     // SAFETY: the empty frame is ours; its size, format and time are plain fields.
     unsafe {
@@ -1613,6 +1632,7 @@ pub(crate) fn download(surface: &frame::Video) -> Result<frame::Video, ffmpeg::E
     if copied < 0 {
         return Err(ffmpeg::Error::from(copied));
     }
+    make_plain(&mut memory);
     Ok(memory)
 }
 
@@ -1747,14 +1767,26 @@ pub(crate) fn profile_of(parameters: &codec::Parameters) -> i32 {
     unsafe { (*parameters.as_ptr()).profile }
 }
 
-/// Tells an encoder not yet open the colour `frame` states, so its stream says the same of itself.
-pub(crate) fn encode_colour(encoder: &mut ffmpeg::encoder::video::Video, frame: &frame::Video) {
+/// Whether the filters are told the range of their pictures when they are made: from FFmpeg 7 on. Before, they go by
+/// each picture's own.
+pub(crate) fn filters_are_told_the_range() -> bool {
+    // SAFETY: a number of the library's own.
+    unsafe { ffi::avfilter_version() >> 16 >= 10 }
+}
+
+/// Tells an encoder not yet open the colour `frame` states and the `range` it is given its pictures in, so its stream
+/// says the same of itself.
+pub(crate) fn encode_colour(
+    encoder: &mut ffmpeg::encoder::video::Video,
+    frame: &frame::Video,
+    range: ffmpeg::color::Range,
+) {
     // SAFETY: the encoder's context is ours and not open yet; the frame is alive for the borrow; plain fields.
     unsafe {
         let context = encoder.as_mut_ptr();
         let frame = frame.as_ptr();
         (*context).colorspace = (*frame).colorspace;
-        (*context).color_range = (*frame).color_range;
+        (*context).color_range = range.into();
         (*context).color_primaries = (*frame).color_primaries;
         (*context).color_trc = (*frame).color_trc;
     }

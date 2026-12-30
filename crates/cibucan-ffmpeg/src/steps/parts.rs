@@ -22,6 +22,7 @@ use cibucan_media::forms::{
     PacketDescription, PictureDescription, PixelAspect, SoundDescription, TimeBase, Visible,
     detail, framing, layout, property, request,
 };
+use ffmpeg::color::Range;
 use ffmpeg::util::error::EAGAIN;
 use ffmpeg::{
     Dictionary, Packet, Rational, Rescale, codec, decoder, encoder, filter, format, frame, media,
@@ -338,9 +339,9 @@ pub(crate) fn id_of(family: &str) -> Option<codec::Id> {
 }
 
 /// A picture layout's name for a pixel format of the libraries: the well-known ones by this crate's names, any
-/// other by the libraries' own.
+/// other by the libraries' own. One that only says full range is the layout it has: the range is said beside it.
 pub(crate) fn layout_of(pixel: format::Pixel) -> String {
-    match pixel {
+    match raw::plain_of(pixel).unwrap_or(pixel) {
         format::Pixel::YUV420P => layout::YUV420P.to_string(),
         format::Pixel::NV12 => layout::NV12.to_string(),
         format::Pixel::RGBA => layout::RGBA8.to_string(),
@@ -2755,17 +2756,7 @@ impl Filter {
             };
             spec = format!("{spec},{}", fitted_into(first, turned.0, turned.1));
         }
-        // The shape of a pixel goes in, so the filters keep the shown shape and say it of what they give.
-        let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
-        let args = format!(
-            "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={across}/{down}",
-            frame.width(),
-            frame.height(),
-            ffmpeg::ffi::AVPixelFormat::from(frame.format()) as i32,
-            time_base.numerator(),
-            time_base.denominator().max(1)
-        );
-        graph_of("buffer", &args, "buffersink", &by_fields(&spec))
+        picture_graph_of(frame, time_base, &spec)
     }
 
     fn graph_for_sound(
@@ -3004,6 +2995,32 @@ fn graph_of(
     graph.output("in", 0)?.input("out", 0)?.parse(spec)?;
     graph.validate()?;
     Ok(graph)
+}
+
+/// The graph `spec` for pictures like `frame`.
+fn picture_graph_of(
+    frame: &frame::Video,
+    time_base: Rational,
+    spec: &str,
+) -> Result<filter::Graph, ffmpeg::Error> {
+    // The shape of a pixel goes in, so the filters keep the shown shape and say it of what they give; so does the
+    // range, or they give a picture of full range as one of limited.
+    let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
+    let range = match frame.color_range() {
+        _ if !raw::filters_are_told_the_range() => "",
+        Range::JPEG => ":range=pc",
+        Range::MPEG => ":range=tv",
+        Range::Unspecified => "",
+    };
+    let args = format!(
+        "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={across}/{down}{range}",
+        frame.width(),
+        frame.height(),
+        ffmpeg::ffi::AVPixelFormat::from(frame.format()) as i32,
+        time_base.numerator(),
+        time_base.denominator().max(1)
+    );
+    graph_of("buffer", &args, "buffersink", &by_fields(spec))
 }
 
 /// `spec` with every scale in it taking the two fields of a picture that says it has them each by itself.
@@ -3376,8 +3393,12 @@ pub(crate) struct Encode {
     device: Option<Arc<raw::Device>>,
     input: Option<Map>,
     encoder: Option<Encoder>,
-    /// Pictures in a format the encoder does not take, or sound in blocks it does not take, go through this first.
+    /// Pictures in a format or a range the encoder does not take, or sound in blocks it does not take, go through this
+    /// first.
     convert: Option<filter::Graph>,
+    /// What the encoder of pictures takes, once open; and whether what it is given now comes in full range.
+    picture_form: Option<PictureForm>,
+    comes_full: bool,
     converted_picture: frame::Video,
     /// The converted picture waits for the encoder to have room.
     converted_waits: bool,
@@ -3414,6 +3435,28 @@ pub(crate) struct Encode {
     change_at: Option<u64>,
     timing: Timing,
     converting: Timing,
+}
+
+/// What an encoder of pictures was opened to take.
+#[derive(Debug, Clone)]
+struct PictureForm {
+    /// The step that fits a picture's sides to what the encoder asks of them.
+    fit: Option<String>,
+    format: format::Pixel,
+    full: bool,
+}
+
+fn is_full(frame: &frame::Video) -> bool {
+    frame.color_range() == Range::JPEG
+}
+
+/// Whether the stream `encoder` makes says its range. MPEG-2 has no word for it, and FFmpeg tells neither Media
+/// Foundation nor V4L2: what they make is read as limited.
+fn says_range(encoder: &str) -> bool {
+    !(encoder.starts_with("mpeg2")
+        || encoder.starts_with("mpeg1")
+        || encoder.ends_with("_mf")
+        || encoder.ends_with("_v4l2m2m"))
 }
 
 /// The parameter sets (H.264's, or HEVC's) that begin `packet`, each after a start code: a setup the containers
@@ -3477,6 +3520,8 @@ impl Encode {
             input: None,
             encoder: None,
             convert: None,
+            picture_form: None,
+            comes_full: false,
             converted_picture: frame::Video::empty(),
             converted_waits: false,
             converted_sound: frame::Audio::empty(),
@@ -3606,29 +3651,18 @@ impl Encode {
         } else {
             takes[0]
         };
-        let mut steps: Vec<String> = fit.iter().cloned().collect();
-        if format != frame.format() {
-            let name = format
-                .descriptor()
-                .map_or("yuv420p", |described| described.name());
-            steps.push(format!("format={name}"));
-        }
-        if !steps.is_empty() {
-            let (across, down) = raw::frame_pixel_aspect(frame).unwrap_or((1, 1));
-            let args = format!(
-                "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={across}/{down}",
-                frame.width(),
-                frame.height(),
-                ffmpeg::ffi::AVPixelFormat::from(frame.format()) as i32,
-                self.time_base.numerator(),
-                self.time_base.denominator().max(1)
-            );
-            self.convert = Some(
-                graph_of("buffer", &args, "buffersink", &by_fields(&steps.join(",")))
-                    .map_err(|why| failed("a conversion for the encoder", why))?,
-            );
-        }
+        let range = if is_full(frame) && !says_range(&self.name) {
+            Range::MPEG
+        } else {
+            frame.color_range()
+        };
+        self.picture_form = Some(PictureForm {
+            fit: fit.clone(),
+            format,
+            full: range == Range::JPEG,
+        });
         if !on_device {
+            self.convert_from(frame)?;
             made.set_format(format);
         }
         let rate = self.rate_seen.or(picture.frame_rate).unwrap_or(30_000);
@@ -3691,7 +3725,7 @@ impl Encode {
             made.set_max_b_frames(usize::try_from(b_frames).unwrap_or(0));
         }
         // What the pictures state is what the stream says of itself.
-        raw::encode_colour(&mut made, frame);
+        raw::encode_colour(&mut made, frame, range);
         // A picture scaled to fit keeps the shape it is shown in.
         let aspect = match &fit {
             Some(fit) if !fit.starts_with("crop") => Some(shape_of(
@@ -3794,11 +3828,40 @@ impl Encode {
             ..PacketDescription::default()
         };
         framed(&mut packets, true);
-        // What the pictures state is what the stream says of itself.
-        Colour::of_frame(frame).into_packets(&mut packets);
+        // What the pictures state is what the stream says of itself, in the range the encoder is given them.
+        let mut colour = Colour::of_frame(frame);
+        colour.set_range(range);
+        colour.into_packets(&mut packets);
         self.description = Some(packets.to_map());
         self.encoder = Some(Encoder::Picture(opened));
         self.counts.clock = clock;
+        Ok(())
+    }
+
+    /// Makes what brings pictures like `frame` to what the encoder takes; nothing where they are that already.
+    fn convert_from(&mut self, frame: &frame::Video) -> Result<(), ProviderError> {
+        self.comes_full = is_full(frame);
+        self.convert = None;
+        let Some(form) = &self.picture_form else {
+            return Ok(());
+        };
+        let mut steps: Vec<String> = form.fit.iter().cloned().collect();
+        let changes = form.full != self.comes_full;
+        if changes || (form.full && form.format != frame.format()) {
+            let range = if form.full { "pc" } else { "tv" };
+            steps.push(format!("scale=out_range={range}"));
+        }
+        if form.format != frame.format() {
+            let described = form.format.descriptor();
+            let name = described.map_or("yuv420p", |described| described.name());
+            steps.push(format!("format={name}"));
+        }
+        if !steps.is_empty() {
+            self.convert = Some(
+                picture_graph_of(frame, self.time_base, &steps.join(","))
+                    .map_err(|why| failed("a conversion for the encoder", why))?,
+            );
+        }
         Ok(())
     }
 
@@ -4354,6 +4417,16 @@ impl Part for Encode {
                 raw::set_quantizer(&mut frame, lambda);
             }
             Colour::of(&picture).onto(&mut frame);
+            if is_full(&frame)
+                && raw::on_device(&frame)
+                && !self.names.iter().all(|name| says_range(name))
+            {
+                // Only in memory is it brought to the range such an encoder's stream has.
+                frame = self
+                    .converting
+                    .time(|| raw::download(&frame))
+                    .map_err(|why| failed("a picture could not leave its device", why))?;
+            }
             if let Some(aspect) = picture.pixel_aspect {
                 raw::set_frame_pixel_aspect(&mut frame, (aspect.width, aspect.height));
             }
@@ -4375,6 +4448,9 @@ impl Part for Encode {
             }
             if self.encoder.is_none() {
                 self.open_picture(&frame)?;
+            } else if self.comes_full != is_full(&frame) && !raw::on_device(&frame) {
+                // The stream said its range when it began: the pictures are brought to it.
+                self.convert_from(&frame)?;
             }
             if !self.on_its_clock(&mut frame) {
                 return Ok(None);

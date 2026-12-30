@@ -1307,6 +1307,7 @@ mod d3d11_lock;
 mod damage;
 mod encoder_ends;
 mod fallback;
+mod full_range;
 mod join;
 mod jumps;
 mod more;
