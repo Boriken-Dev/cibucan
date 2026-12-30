@@ -180,6 +180,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-kit`: a process the system killed, as it does for memory, is said to have been killed; the error named what the
+  process had last written, whatever that was about.
 - `cibucan-ffmpeg`: the worker is looked for beside the plugin that wants it and in the folder above, before the running
   program's. In a host's plugin folder it was not found, and conversions ran in the host.
 - `cibucan-ffmpeg`: pictures in full range (HEVC and Motion JPEG that say so) were described by FFmpeg's own names for
