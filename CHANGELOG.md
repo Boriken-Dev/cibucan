@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- `cibucan`: a host can say how long the piece being made will be (`Making::length_ms`) and how long those
+  after it (`Pieces::ahead_ms`). Both are optional, and an outlet that is told neither lists what it did.
+- `cibucan-dash`: a live item in parts whose host says those lengths is listed from its first part on: a
+  `SegmentTimeline` with the piece being made at the length it will have, and as many after it as the host
+  names. `minimumUpdatePeriod` is then half of what is named past the next piece, and never under a part.
 - `cibucan-ffmpeg`: `video/*` and `audio/*` as `Spec::from`, for an input whose container is not known: FFmpeg finds
   it out, on the libraries and by the command.
 - `cibucan-media`: `StreamSpec::keep_size`, which holds every picture to the size of the first, in a transport stream

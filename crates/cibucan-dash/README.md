@@ -20,6 +20,8 @@ is. It opens no socket and holds no piece: the host lists its pieces, makes them
 - **Live items**: counted by number where the host holds to one length (`even_ms`), else as a timeline; `UTCTiming`
   from the item's clock. A rendition whose clock has not yet begun again, when another's has, waits until it has.
 - **Parts**: `availabilityTimeOffset` and `ServiceDescription`, for pieces the host serves as they are made.
+- **From the first part**: where the host says how long the piece being made will be, it is listed before any is
+  whole, with as many after it as the host names.
 - **Strict names**: only a name it wrote is the manifest or a piece; every other is missing.
 
 ## Use

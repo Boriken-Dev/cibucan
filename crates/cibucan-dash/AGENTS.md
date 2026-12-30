@@ -28,6 +28,9 @@ pub fn manifest(item: &Item, cuts: &Cuts) -> Result<String, ProviderError>;  // 
 - A live item: `now_unix_ms` and `zero_unix_ms` (without either: unsupported); `even_ms` for a count; `part_ms` for
   pieces served as they are made; `clock` for `UTCTiming`; `aim_ms` where the host cuts at the first place it can from
   then on, or the first pieces, often longer, are what a player's delay is planned by for as long as it plays.
+- With `part_ms`, `Making::length_ms` where the host knows how long the piece being made will be: the item is then
+  listed from its first part on. `ahead_ms` names those after it. Name none a client could ask for that never
+  comes; a length that turns out otherwise is put right by the next manifest.
 - With `part_ms`, a host answers `Piece` for the piece being made and the one after it by sending it as it is made.
 
 ## Answers
@@ -53,6 +56,9 @@ pub fn manifest(item: &Item, cuts: &Cuts) -> Result<String, ProviderError>;  // 
   is refused rather than listed as its sound.
 - A rendition counts by number when every piece is `even_ms` long, in step, and on one count with the period's
   beginning; else it has a timeline.
+- With `Making::length_ms` and no count, the timeline has the pieces there are, the one being made and those of
+  `ahead_ms`, each by itself. It is read again after half of what is named past the next piece, or a part where
+  that is longer. `timeShiftBufferDepth` is no less than what is named ahead.
 - Without parts a player is told to stay behind by three pieces, or by the longest listed and one more where that is
   more. A piece is taken to be `even_ms` long, else `aim_ms`, else the middle length of those listed.
 - A live manifest is one period from the last jump of the clock, its id the zero of that clock: a new clock is a new
