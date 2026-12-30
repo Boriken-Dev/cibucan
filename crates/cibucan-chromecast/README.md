@@ -73,12 +73,24 @@ a refusal with no error code is reported as the format's, so that a host tries i
   and subtitle addresses need CORS headers that allow the receiver's page.
 - **The device at an address is asked who it is** on every connection, before anything else is said to it: an address
   that another device has now is passed over. What it answers is not proven.
-- **A load takes as long as the device takes to fetch the first of the item.** `load` waits 30 s by default; after
-  that it answers busy, and the item stands as loading until the device says more.
+- **`load` returns once the device says it has the load**, which it does at once; playing, or a refusal of the
+  format, is told later as states. A receiver just started is loaded once it answers, a load with no word in 5 s is
+  sent once more, and after 30 s (`load_timeout`) the call answers busy while the item stands as loading.
+- **A device that sleeps is woken by a load**, television and all. It can refuse the first launch as it wakes, which
+  is tried once more.
+- **A paused load stands at the item's oldest point.** PLAY on a live item then goes to the newest one and fills the
+  buffer anew, 2 to 9 s until the picture moves, however far behind it was loaded. While a buffer fills the phase is
+  `Waiting`.
+- **A start behind the newest point is sought once the device says where that is**, and a second time where the
+  device moved off it.
+- **The place is asked for every 5 s** while an item is on, and after a play, pause or seek: a device tells nothing
+  while nothing else changes. `state` has the newest; the events are not told of a place that only moved.
+- **Multicast search stays within one network.** A device of another is added by its address.
 - **What the network announces is bounded**: at most 256 devices heard of, and 8 instance names for one. Those added
   by address are always kept.
 - **The host's id for an item** goes to the device in the item's `customData` (at most 256 bytes). A device that does
   not give it back leaves a later session without it.
+- **A device whose volume is fixed has no mute either**: `can` offers neither.
 - **Its limits**: nothing is queued (`next` is unsupported); a range's end is not kept (`ends_at` is false); only text
   tracks are given beside an item; no point of a stream is dated (`shown_unix_ms` is empty), so a start at a time of
   day is taken as that far behind the newest point, by this machine's clock.
