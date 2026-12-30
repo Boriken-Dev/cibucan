@@ -13,7 +13,7 @@ fn lost(&self, name: &str);                                         // the insta
 
 pub struct Builder;             // build() -> Chromecast
   .answer_timeout(Duration)     // 5 s: a connection, a request
-  .load_timeout(Duration)       // 30 s: the answer to a load
+  .load_timeout(Duration)       // 30 s: the first word of a load
   .ping_every(Duration)         // 5 s
   .silence_limit(Duration)      // 15 s without a word: away
   .give_up_after(Duration)      // 5 min away: gone
@@ -36,9 +36,17 @@ pub use mdns_sd;                                                    // feature `
 - Each connection first asks `GET_DEVICE_INFO` and goes on only where `deviceId` is the receiver's id in the same
   form; else that address is passed over (`open`: not found; reconnecting: still away).
 - At most 256 heard devices and 8 instance names an id are kept; the rest are passed over. Added ones stay.
-- `load` starts the default media receiver where it does not run, and returns when the device first answers the load.
-  With no answer within `load_timeout` it is busy, the state stays `loading`, and what the device says later wins. A
-  later failure is a state. A refusal for the format is unsupported, and the state says why. `next` is unsupported.
+- `load` starts the default media receiver where it does not run (a refused launch is tried once more after 2 s;
+  the load waits for the receiver to answer a media status), and returns when the device first says anything of the
+  load, which a receiver does at once. With no word in 5 s the load is sent once more; with none within
+  `load_timeout` it is busy, the state stays `loading`, and what the device says later wins. A later failure is a
+  state. A refusal for the format is unsupported, and the state says why. `next` is unsupported.
+- `behind_ms` of a load is sought at the first live range the device gives, and once more where the place 1 s after
+  the answer is over 1.5 s off.
+- `playing` at rate 0 is phase `Waiting`. A media status said unasked while a load or command waits for its answer
+  does not set `by_others`.
+- The media status is asked every 5 s while an item is on, and after play, pause and seek. `changed` is called only
+  when something but the place changed (`at_ms`, `at_unix_ms`, `behind_ms`, the live range's ends); `state` has all.
 - `Media::paused` sends `autoplay: false`. `Media::id` goes in `customData.cibucanItemId` (over 256 bytes: bad value).
 - While away, calls are busy and `state` errs busy. After `gone`, both say gone. `leave(true)` stops the default media
   receiver, or else the media that plays.

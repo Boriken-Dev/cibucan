@@ -71,7 +71,8 @@ impl Builder {
         self
     }
 
-    /// How long a device has to answer a load: it fetches the first of the item before it does. 30 s by default.
+    /// How long a device has to say a word of a load. One that arrived is answered at once, as loading, and how it
+    /// went is told later; one with no word in 5 s is sent once more. 30 s by default.
     pub fn load_timeout(mut self, load: Duration) -> Self {
         self.timing.load = load;
         self

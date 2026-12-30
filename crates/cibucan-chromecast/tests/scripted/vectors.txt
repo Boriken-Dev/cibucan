@@ -13,7 +13,7 @@
 
 [media_status]
 {"type":"MEDIA_STATUS","requestId":$id,"status":[{"mediaSessionId":$session,"playerState":"$player",
-  "currentTime":$time,"playbackRate":1,"supportedMediaCommands":12303,"activeTrackIds":$active,
+  "currentTime":$time,"playbackRate":$rate,"supportedMediaCommands":12303,"activeTrackIds":$active,
   "media":$media$extra}]}
 
 [media_stopped]

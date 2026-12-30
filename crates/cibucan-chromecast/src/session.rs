@@ -1,5 +1,6 @@
 //! A session on a device: one thread that owns the connection and the host's events.
 
+use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -26,12 +27,25 @@ use crate::address::Address;
 use crate::device::normal_id;
 use crate::load::{self, Load, seconds};
 use crate::registry::{Registry, lock};
-use crate::state::{Loaded, Observed};
+use crate::state::{Loaded, Observed, without_place};
 
 /// How long a step of the thread waits on the socket before it looks at its calls.
 const TICK: Duration = Duration::from_millis(20);
 /// The longest wait between two tries at a device that is away.
 const RETRY_MOST: Duration = Duration::from_secs(30);
+/// The wait before a receiver that did not start is asked again.
+const LAUNCH_AGAIN: Duration = Duration::from_secs(2);
+/// How often a receiver just started is asked for its media until it answers.
+const READY_EVERY: Duration = Duration::from_secs(1);
+/// How long a load may go without a word before it is sent once more.
+const LOAD_WORD: Duration = Duration::from_secs(5);
+/// How often the place of an item is asked for: a device does not tell it while nothing else changes.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// The answers to looks that are told apart from the answers to other requests.
+const LOOKS: usize = 8;
+/// How long after a seek's answer the place is looked at, and how far off it may then be.
+const SOUGHT_AFTER: Duration = Duration::from_secs(1);
+const SOUGHT_SLACK_MS: u64 = 1_500;
 
 /// The waits of a session.
 #[derive(Debug, Clone, Copy)]
@@ -113,6 +127,9 @@ pub(crate) fn open(
         load_request: None,
         unanswered: false,
         seek_behind: None,
+        sought: None,
+        looks: VecDeque::new(),
+        looked: Instant::now(),
         addresses: Vec::new(),
         away_since: Instant::now(),
         retry_at: Instant::now(),
@@ -237,6 +254,22 @@ struct Link {
     pinged: Instant,
 }
 
+/// A seek behind the newest point, until the place shows that it held: a device may undo the first.
+struct Sought {
+    session: i64,
+    place_ms: u64,
+    step: Step,
+}
+
+enum Step {
+    /// The seek was sent under this request.
+    Sent(u32),
+    /// It was answered; the place is looked at then.
+    Look(Instant),
+    /// The look was sent under this request.
+    Looked(u32),
+}
+
 struct Worker {
     tls: Arc<Tls>,
     registry: Arc<Registry>,
@@ -257,6 +290,10 @@ struct Worker {
     unanswered: bool,
     /// How far behind the newest point to go, once the device says where that is.
     seek_behind: Option<u64>,
+    sought: Option<Sought>,
+    /// The latest requests that only asked for the media status.
+    looks: VecDeque<u32>,
+    looked: Instant,
     /// Where the device was last known to be.
     addresses: Vec<Address>,
     away_since: Instant,
@@ -468,7 +505,72 @@ impl Worker {
             Err(Error::Timeout) => {}
             Err(failed) => return Err(failed),
         }
-        self.seek_if_due()
+        self.seek_if_due()?;
+        self.look_if_due()
+    }
+
+    /// Asks the running application for its media status, without waiting for it.
+    fn look(&mut self) -> Result<Option<u32>, Error> {
+        let Some(transport) = self.link.as_ref().and_then(|link| link.transport.clone()) else {
+            return Ok(None);
+        };
+        self.looked = Instant::now();
+        let asked = self.ask(MEDIA, &transport, &Request::GetStatus)?;
+        if self.looks.len() == LOOKS {
+            self.looks.pop_front();
+        }
+        self.looks.push_back(asked);
+        Ok(Some(asked))
+    }
+
+    fn look_if_due(&mut self) -> Result<(), Error> {
+        let now = Instant::now();
+        if let Some(Sought {
+            step: Step::Look(at),
+            ..
+        }) = &self.sought
+            && *at <= now
+        {
+            let asked = self.look()?;
+            match (asked, self.sought.as_mut()) {
+                (Some(asked), Some(sought)) => sought.step = Step::Looked(asked),
+                _ => self.sought = None,
+            }
+        } else if self.observed.item_on() && now.duration_since(self.looked) >= LOOK_EVERY {
+            self.look()?;
+        }
+        Ok(())
+    }
+
+    /// Takes a media status as far as a seek behind the newest point waits for one.
+    fn sought_answer(&mut self, id: u32) -> Result<(), Error> {
+        let Some(sought) = self.sought.as_mut() else {
+            return Ok(());
+        };
+        match sought.step {
+            Step::Sent(asked) if asked == id => {
+                sought.step = Step::Look(Instant::now() + SOUGHT_AFTER);
+            }
+            Step::Looked(asked) if asked == id => {
+                let (session, place_ms) = (sought.session, sought.place_ms);
+                self.sought = None;
+                let now = self.observed.session.as_ref();
+                let at = now.filter(|s| s.id == session).and_then(|s| s.at);
+                let transport = self.link.as_ref().and_then(|link| link.transport.clone());
+                if let (Some((at, _)), Some(transport)) = (at, transport)
+                    && at.abs_diff(place_ms) > SOUGHT_SLACK_MS
+                {
+                    let again = Request::Seek {
+                        media_session_id: session,
+                        current_time: seconds(place_ms),
+                    };
+                    self.ask(MEDIA, &transport, &again)?;
+                    self.look()?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn seek_if_due(&mut self) -> Result<(), Error> {
@@ -487,12 +589,18 @@ impl Worker {
         if self.observed.loading {
             return Ok(());
         }
+        let (session, place_ms) = (session.id, end.saturating_sub(behind).max(start));
         let request = Request::Seek {
-            media_session_id: session.id,
-            current_time: seconds(end.saturating_sub(behind).max(start)),
+            media_session_id: session,
+            current_time: seconds(place_ms),
         };
         self.seek_behind = None;
-        self.ask(MEDIA, &transport, &request)?;
+        let asked = self.ask(MEDIA, &transport, &request)?;
+        self.sought = Some(Sought {
+            session,
+            place_ms,
+            step: Step::Sent(asked),
+        });
         Ok(())
     }
 
@@ -506,8 +614,9 @@ impl Worker {
         let Some((id, reply)) = packet.body.as_ref().and_then(Reply::read) else {
             return Ok(None);
         };
-        let ours = id >= self.first_request && id < self.next_request;
-        let theirs = id != 0 && !ours;
+        let sent_here = id >= self.first_request && id < self.next_request;
+        let ours = sent_here && !self.looks.contains(&id);
+        let theirs = id != 0 && !sent_here;
         let from_platform = packet.source == PLATFORM;
         let from_app = link.transport.as_deref() == Some(packet.source.as_str());
         match (packet.namespace.as_str(), &reply) {
@@ -532,6 +641,10 @@ impl Worker {
                 self.answered(Some(id) == self.load_request, statuses);
                 self.observed
                     .media(statuses.clone(), theirs, ours, unix_ms());
+                if theirs {
+                    self.sought = None;
+                }
+                self.sought_answer(id)?;
             }
             (MEDIA, Reply::LoadFailed(code)) if from_app && Some(id) == self.load_request => {
                 self.refused(load::failure(*code, true, self.loaded_format()));
@@ -633,9 +746,9 @@ impl Worker {
         }
         if let Some(transport) = now {
             self.send(CONNECTION, &transport, &Request::Connect, None)?;
-            let asked = self.ask(MEDIA, &transport, &Request::GetStatus)?;
+            let asked = self.look()?;
             if let Some(link) = self.link.as_mut() {
-                link.media_asked = Some(asked);
+                link.media_asked = asked;
             }
         }
         Ok(())
@@ -648,7 +761,7 @@ impl Worker {
         }
         let state = self.observed.state();
         *lock(&self.view) = View::Here(Box::new(state.clone()));
-        if state != self.told {
+        if without_place(&state) != without_place(&self.told) {
             self.told = state.clone();
             let _ = self.events.changed(state);
         }
@@ -686,9 +799,12 @@ impl Worker {
         self.observed.loading = true;
         self.load_request = None;
         self.seek_behind = None;
+        self.sought = None;
         self.publish();
         let behind = item.behind_ms;
+        self.observed.commanding = true;
         let result = self.start(item);
+        self.observed.commanding = false;
         // The device may still be fetching the item: it stands as loading until the device says more.
         if result == Err(Error::Timeout) && self.load_request.is_some() {
             self.unanswered = true;
@@ -725,6 +841,39 @@ impl Worker {
         result
     }
 
+    /// Waits until a receiver just started answers for its media: a load sent before that can be lost. One that
+    /// never does is sent the load all the same.
+    fn ready(&mut self) -> Result<(), Error> {
+        let patience = Instant::now() + self.timing.answer;
+        while Instant::now() < patience {
+            self.look()?;
+            let answered = self.until(READY_EVERY, |worker, id, reply| {
+                let media = matches!(reply, Reply::MediaStatus(_));
+                (media && worker.looks.contains(&id)).then_some(())
+            });
+            match answered {
+                Ok(()) => break,
+                Err(Error::Timeout) => {}
+                Err(failed) => return Err(failed),
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a load and takes the first word of it, within `patience`.
+    fn send_load(
+        &mut self,
+        transport: &str,
+        request: &Request,
+        patience: Duration,
+    ) -> Result<Reply, Error> {
+        let asked = self.ask(MEDIA, transport, request)?;
+        self.load_request = Some(asked);
+        self.until(patience, |_, id, reply| {
+            (id == asked).then(|| reply.clone())
+        })
+    }
+
     /// Starts the default media receiver where it does not run, and loads the item.
     fn start(&mut self, item: Load) -> Result<(), Error> {
         let running = |worker: &Self| {
@@ -739,22 +888,38 @@ impl Worker {
             let launch = Request::Launch {
                 app_id: DEFAULT_MEDIA_RECEIVER.to_string(),
             };
-            let asked = self.ask(RECEIVER, PLATFORM, &launch)?;
-            let started = self.until(self.timing.answer * 3, |worker, id, reply| {
-                if running(worker) {
-                    return Some(true);
+            let patience = Instant::now() + self.timing.answer * 3;
+            let mut refusals = 0;
+            loop {
+                let asked = self.ask(RECEIVER, PLATFORM, &launch)?;
+                let left = patience.saturating_duration_since(Instant::now());
+                let started = self.until(left, |worker, id, reply| {
+                    if running(worker) {
+                        return Some(true);
+                    }
+                    let refused = matches!(reply, Reply::LaunchError | Reply::Invalid);
+                    (id == asked && refused).then_some(false)
+                })?;
+                if started {
+                    break;
                 }
-                let refused = matches!(reply, Reply::LaunchError | Reply::Invalid);
-                (id == asked && refused).then_some(false)
-            })?;
-            if !started {
-                self.observed.failed = Some(Failure {
-                    why: FailureCause::Refused,
-                    reason: "the device did not start its media receiver".to_string(),
-                    format: None,
-                });
-                return Ok(());
+                refusals += 1;
+                if refusals == 2 {
+                    self.observed.failed = Some(Failure {
+                        why: FailureCause::Refused,
+                        reason: "the device did not start its media receiver".to_string(),
+                        format: None,
+                    });
+                    return Ok(());
+                }
+                // A device just woken closes the receiver as its home screen comes up, and starts the next.
+                match self.until(LAUNCH_AGAIN, |worker, _, _| running(worker).then_some(())) {
+                    Ok(()) => break,
+                    Err(Error::Timeout) => {}
+                    Err(failed) => return Err(failed),
+                }
             }
+            self.ready()?;
         }
         let link = self.link.as_mut().ok_or(Error::Link)?;
         link.media_asked = None;
@@ -764,11 +929,13 @@ impl Worker {
             autoplay: item.autoplay,
             current_time: item.current_time,
         };
-        let asked = self.ask(MEDIA, &transport, &request)?;
-        self.load_request = Some(asked);
-        let reply = self.until(self.timing.load, |_, id, reply| {
-            (id == asked).then(|| reply.clone())
-        })?;
+        let first = LOAD_WORD.min(self.timing.load);
+        let mut reply = self.send_load(&transport, &request, first);
+        // A load can be lost on the way into a receiver, which then never says a word of it.
+        if matches!(reply, Err(Error::Timeout)) && first < self.timing.load && running(self) {
+            reply = self.send_load(&transport, &request, self.timing.load - first);
+        }
+        let reply = reply?;
         match reply {
             Reply::LoadCancelled | Reply::Invalid => {
                 self.observed.failed = Some(Failure {
@@ -857,8 +1024,18 @@ impl Worker {
             }
             _ => return Err(error::unsupported("the command is unknown")),
         };
-        // A command after the load ends the wait to seek behind the newest point.
-        self.seek_behind = None;
+        let moves = matches!(
+            request,
+            Request::Play { .. }
+                | Request::Pause { .. }
+                | Request::Seek { .. }
+                | Request::Stop { .. }
+        );
+        // Such a command after the load ends the wait to seek behind the newest point.
+        if moves {
+            self.seek_behind = None;
+            self.sought = None;
+        }
         let device = matches!(request, Request::SetVolume { .. });
         let (namespace, destination) = if device {
             (RECEIVER, PLATFORM.to_string())
@@ -868,15 +1045,21 @@ impl Worker {
                 transport.ok_or_else(|| error::unsupported("nothing plays"))?,
             )
         };
+        self.observed.commanding = true;
         let reply = self
             .ask(namespace, &destination, &request)
             .and_then(|asked| self.answer(asked));
+        self.observed.commanding = false;
         match reply {
             Ok(Reply::Invalid | Reply::LoadFailed(_) | Reply::Error(_)) => {
                 Err(error::unsupported("the device would not do it"))
             }
             Ok(_) => {
                 self.observed.changed_by_others = false;
+                if moves && !matches!(request, Request::Stop { .. }) {
+                    // Where it went is soonest known by asking. A link broken here fails the next step.
+                    let _ = self.look();
+                }
                 self.publish();
                 Ok(())
             }
@@ -940,6 +1123,8 @@ impl Worker {
         *lock(&self.view) = View::Away;
         self.load_request = None;
         self.seek_behind = None;
+        self.sought = None;
+        self.observed.commanding = false;
         self.away_since = Instant::now();
         self.backoff = self.timing.ping.min(Duration::from_secs(1));
         self.retry_at = self.away_since + self.backoff;

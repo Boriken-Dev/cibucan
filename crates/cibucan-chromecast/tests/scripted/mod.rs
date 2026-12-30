@@ -144,6 +144,14 @@ struct Device {
     held: Option<u64>,
     begins_anyway: bool,
     forgets_custom_data: bool,
+    rate: f64,
+    launch_refusals: usize,
+    lost_loads: usize,
+    /// How long a receiver just started takes to answer for its media, and since when.
+    warm_up: Duration,
+    cold_since: Option<Instant>,
+    announces_first: bool,
+    jumps: bool,
 }
 
 const ITSELF: &str = "0123456789ABCDEF0123456789ABCDEF";
@@ -153,7 +161,6 @@ struct Shared {
     silent: AtomicBool,
     closed: AtomicBool,
     refuse: Mutex<Option<String>>,
-    no_launch: AtomicBool,
     live_range: Mutex<Option<(f64, f64, bool)>>,
 }
 
@@ -207,11 +214,17 @@ impl Scripted {
                 held: None,
                 begins_anyway: false,
                 forgets_custom_data: false,
+                rate: 1.0,
+                launch_refusals: 0,
+                lost_loads: 0,
+                warm_up: Duration::ZERO,
+                cold_since: None,
+                announces_first: false,
+                jumps: false,
             }),
             silent: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             refuse: Mutex::new(None),
-            no_launch: AtomicBool::new(false),
             live_range: Mutex::new(None),
         });
         let config = server_config();
@@ -234,9 +247,53 @@ impl Scripted {
         *lock(&self.shared.refuse) = Some(content_type.into());
     }
 
-    /// Refuses to start its media receiver.
-    pub fn refuse_launch(&self) {
-        self.shared.no_launch.store(true, Ordering::SeqCst);
+    /// Refuses to start its media receiver, this many times.
+    pub fn refuse_launches(&self, times: usize) {
+        lock(&self.shared.device).launch_refusals = times;
+    }
+
+    /// Takes this many loads and says nothing of them, ever.
+    pub fn lose_loads(&self, times: usize) {
+        lock(&self.shared.device).lost_loads = times;
+    }
+
+    /// A receiver just started answers for its media only after this, and loses a load sent before.
+    pub fn warm_up(&self, takes: Duration) {
+        lock(&self.shared.device).warm_up = takes;
+    }
+
+    /// Announces what a play or a pause did, under no request, before it answers.
+    pub fn announces_first(&self) {
+        lock(&self.shared.device).announces_first = true;
+    }
+
+    /// Half a second after a seek, goes to the newest point of a live item by itself, once.
+    pub fn jumps_after_a_seek(&self) {
+        lock(&self.shared.device).jumps = true;
+    }
+
+    /// The state and the speed it says now, under no request.
+    pub fn says(&self, player: &'static str, rate: f64) {
+        let mut device = lock(&self.shared.device);
+        device.player = player;
+        device.rate = rate;
+        let status = self.shared.media_status(&device, 0);
+        drop(device);
+        self.broadcast("transport-1", MEDIA, &status);
+    }
+
+    /// Moves on without saying so.
+    pub fn moves_quietly(&self, time: f64) {
+        lock(&self.shared.device).time = time;
+    }
+
+    /// How many requests of this type the media receiver got.
+    pub fn asked_of_media(&self, kind: &str) -> usize {
+        let device = lock(&self.shared.device);
+        let heard = device.heard.iter();
+        heard
+            .filter(|(namespace, body)| namespace == MEDIA && body["type"] == kind)
+            .count()
     }
 
     /// Says nothing and takes nothing while silent, its connections left open.
@@ -408,6 +465,7 @@ impl Shared {
                 ("session", device.session.to_string()),
                 ("player", device.player.into()),
                 ("time", device.time.to_string()),
+                ("rate", device.rate.to_string()),
                 ("active", device.active.to_string()),
                 ("media", media.to_string()),
                 ("extra", format!("{range}{extra}")),
@@ -435,12 +493,14 @@ impl Shared {
                 &[("id", id.to_string()), ("device", device.id.into())],
             ),
             (RECEIVER, "GET_STATUS") => Self::receiver_status(&device, id),
-            (RECEIVER, "LAUNCH") if self.no_launch.load(Ordering::SeqCst) => {
+            (RECEIVER, "LAUNCH") if device.launch_refusals > 0 => {
+                device.launch_refusals -= 1;
                 vector("launch_error", &only_id)
             }
             (RECEIVER, "LAUNCH") => {
                 assert_eq!(body["appId"], "CC1AD845");
                 device.app = true;
+                device.cold_since = Some(Instant::now());
                 Self::receiver_status(&device, id)
             }
             (RECEIVER, "SET_VOLUME") => {
@@ -457,6 +517,17 @@ impl Shared {
                 device.app = false;
                 device.media = None;
                 Self::receiver_status(&device, id)
+            }
+            (MEDIA, "GET_STATUS" | "LOAD")
+                if device
+                    .cold_since
+                    .is_some_and(|since| since.elapsed() < device.warm_up) =>
+            {
+                return None;
+            }
+            (MEDIA, "LOAD") if device.lost_loads > 0 => {
+                device.lost_loads -= 1;
+                return None;
             }
             (MEDIA, "GET_STATUS") => self.media_status(&device, id),
             (MEDIA, "LOAD") => {
@@ -530,7 +601,21 @@ impl Shared {
         };
         let mut read = Vec::new();
         let mut bytes = [0; 4096];
+        let mut jump: Option<(Instant, Envelope)> = None;
         loop {
+            if let Some((at, asked)) = &jump
+                && *at <= Instant::now()
+            {
+                let mut device = lock(&self.device);
+                device.time = lock(&self.live_range).map_or(0.0, |range| range.1);
+                let status = self.media_status(&device, 0);
+                drop(device);
+                let told = frame(&asked.destination, "*", MEDIA, &status);
+                if stream.write_all(&told).is_err() || stream.flush().is_err() {
+                    return;
+                }
+                jump = None;
+            }
             while let Ok(order) = ordered.try_recv() {
                 match order {
                     Order::Write(bytes) => {
@@ -568,6 +653,15 @@ impl Shared {
                 }
                 let body: Value = serde_json::from_str(&message.payload).expect("JSON");
                 if let Some(answer) = self.answer(&message.namespace, &body) {
+                    let asked = body["type"].as_str().unwrap_or_default();
+                    if matches!(asked, "PLAY" | "PAUSE") && lock(&self.device).announces_first {
+                        let under = format!("\"requestId\":{}", body["requestId"]);
+                        let unasked = answer.replace(&under, "\"requestId\":0");
+                        let told = frame(&message.destination, "*", MEDIA, &unasked);
+                        if stream.write_all(&told).is_err() {
+                            return;
+                        }
+                    }
                     let framed = frame(
                         &message.destination,
                         &message.source,
@@ -578,7 +672,6 @@ impl Shared {
                         return;
                     }
                     // A change is told to every sender, under the request that made it.
-                    let asked = body["type"].as_str().unwrap_or_default();
                     if !matches!(asked, "PING" | "GET_STATUS" | "GET_DEVICE_INFO") {
                         let told = frame(&message.destination, "*", &message.namespace, &answer);
                         for (link, orders) in &lock(&self.device).links {
@@ -586,6 +679,9 @@ impl Shared {
                                 let _ = orders.send(Order::Write(told.clone()));
                             }
                         }
+                    }
+                    if asked == "SEEK" && core::mem::take(&mut lock(&self.device).jumps) {
+                        jump = Some((Instant::now() + Duration::from_millis(500), message));
                     }
                 }
             }

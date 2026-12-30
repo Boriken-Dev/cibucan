@@ -35,7 +35,10 @@ pub(crate) struct Playback {
     player: String,
     idle: Option<String>,
     fetching: bool,
-    at: Option<(u64, u64)>,
+    /// The place and when it was said, in milliseconds.
+    pub at: Option<(u64, u64)>,
+    /// Whether it last played or paused, buffering aside.
+    playing: Option<bool>,
     speed: Option<u32>,
     commands: u64,
     pub active: Vec<i64>,
@@ -57,6 +60,8 @@ pub(crate) struct Observed {
     pub failed: Option<Failure>,
     /// The last change seen was another controller's.
     pub changed_by_others: bool,
+    /// A load or command of ours waits for its answer.
+    pub commanding: bool,
 }
 
 /// Milliseconds of a time in seconds, where it is one.
@@ -83,7 +88,8 @@ impl Observed {
         }
     }
 
-    /// A media status. `theirs` when it answers another controller's request, `ours` when it answers one of ours.
+    /// A media status. `theirs` when it answers another controller's request, `ours` when it answers a request of
+    /// ours that changes something; neither for one said unasked or in answer to a look.
     pub(crate) fn media(
         &mut self,
         statuses: Vec<MediaStatus>,
@@ -105,13 +111,20 @@ impl Observed {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        let was = core::mem::replace(&mut session.player, status.player_state);
-        // Nobody pauses or resumes a device but somebody.
-        let toggled = matches!(
-            (was.as_str(), session.player.as_str()),
-            ("PLAYING" | "BUFFERING", "PAUSED") | ("PAUSED", "PLAYING" | "BUFFERING")
-        );
-        if theirs || (!ours && toggled) {
+        session.player = status.player_state;
+        // Nobody pauses or resumes a device but somebody; it buffers by itself. A change made by a request of
+        // ours is announced before the answer to it.
+        let playing = match session.player.as_str() {
+            "PLAYING" => Some(true),
+            "PAUSED" => Some(false),
+            _ => None,
+        };
+        let toggled = playing
+            .zip(session.playing)
+            .is_some_and(|(now, was)| now != was);
+        // What a request of ours set going is not compared with what came before it.
+        session.playing = playing.or(session.playing.filter(|_| !ours));
+        if theirs || (!ours && !self.commanding && toggled) {
             self.changed_by_others = true;
         } else if ours {
             self.changed_by_others = false;
@@ -173,6 +186,12 @@ impl Observed {
         }
     }
 
+    /// Whether there is an item whose place moves or may begin to.
+    pub(crate) fn item_on(&self) -> bool {
+        let session = self.session.as_ref();
+        self.loading || session.is_some_and(|s| s.fetching || s.player != "IDLE")
+    }
+
     /// Whether what plays was loaded by somebody else.
     fn item_is_theirs(&self) -> bool {
         let playing = self.session.as_ref().and_then(|s| s.info.as_ref());
@@ -210,6 +229,8 @@ impl Observed {
             return Phase::Idle;
         };
         match session.player.as_str() {
+            // Said while the buffer still fills: nothing moves.
+            "PLAYING" if session.speed == Some(0) => Phase::Waiting,
             "PLAYING" => Phase::Playing,
             "PAUSED" => Phase::Paused,
             "BUFFERING" => Phase::Waiting,
@@ -356,6 +377,19 @@ impl Observed {
     }
 }
 
+/// The state without what moves as time does: two that differ only there are not told of twice.
+pub(crate) fn without_place(state: &RemoteState) -> RemoteState {
+    let mut state = state.clone();
+    state.at_ms = state.at_ms.map(|_| 0);
+    state.at_unix_ms = None;
+    state.behind_ms = state.behind_ms.map(|_| 0);
+    if let Some(range) = state.live_range.as_mut() {
+        range.start = 0;
+        range.end = range.end.map(|_| 0);
+    }
+    state
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +425,23 @@ mod tests {
         assert!(state.by_others);
         assert!(state.can.contains(&Action::Seek) && state.can.contains(&Action::Stop));
         assert!(!state.can.contains(&Action::Volume));
+    }
+
+    #[test]
+    fn what_our_own_request_set_going_is_not_anothers() {
+        let mut observed = Observed::default();
+        let mut said = |player: &str, ours| {
+            let text = format!(r#"[{{"mediaSessionId":1,"playerState":"{player}"}}]"#);
+            observed.media(status(&text), false, ours, 0);
+            observed.changed_by_others
+        };
+        assert!(!said("PAUSED", true));
+        // Our PLAY is answered as buffering, and the device says later that it plays.
+        assert!(!said("BUFFERING", true));
+        assert!(!said("PLAYING", false));
+        // It buffers by itself, and somebody then pauses it.
+        assert!(!said("BUFFERING", false));
+        assert!(said("PAUSED", false));
     }
 
     #[test]

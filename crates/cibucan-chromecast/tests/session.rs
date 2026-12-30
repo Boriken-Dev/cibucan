@@ -267,13 +267,156 @@ fn a_refused_format_says_to_try_another() {
 #[test]
 fn a_device_that_will_not_start_its_receiver_refuses() {
     let device = Scripted::start();
-    device.refuse_launch();
+    device.refuse_launches(2);
     let provider = provider();
     added(&provider, &device);
     let (mut remote, _events) = open(&provider);
     assert!(remote.load(movie()).is_err());
     let failure = remote.state().expect("state").failed.expect("a cause");
     assert_eq!(failure.why, FailureCause::Refused);
+    assert_eq!(device.requests("LAUNCH").len(), 2);
+}
+
+#[test]
+fn a_receiver_that_will_not_start_is_asked_once_more() {
+    let device = Scripted::start();
+    device.refuse_launches(1);
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, _events) = open(&provider);
+    remote.load(movie()).expect("the second launch");
+    assert_eq!(remote.state().expect("state").phase, Phase::Playing);
+    assert_eq!(device.requests("LAUNCH").len(), 2);
+}
+
+/// A provider whose load gives up soon enough for a test to see a load that is lost.
+fn hurried(device: &Scripted) -> Chromecast {
+    let provider = Chromecast::builder()
+        .search(false)
+        .load_timeout(Duration::from_secs(8))
+        .build();
+    added(&provider, device);
+    provider
+}
+
+#[test]
+fn a_load_with_no_word_at_all_is_sent_once_more() {
+    let device = Scripted::start();
+    device.lose_loads(1);
+    let provider = hurried(&device);
+    let (mut remote, _events) = open(&provider);
+    remote.load(movie()).expect("the second load");
+    assert_eq!(remote.state().expect("state").phase, Phase::Playing);
+    assert_eq!(device.requests("LOAD").len(), 2);
+}
+
+#[test]
+fn a_receiver_just_started_is_loaded_once_it_answers() {
+    let device = Scripted::start();
+    device.warm_up(Duration::from_millis(1500));
+    let provider = hurried(&device);
+    let (mut remote, _events) = open(&provider);
+    remote.load(movie()).expect("loaded");
+    assert_eq!(remote.state().expect("state").phase, Phase::Playing);
+    assert_eq!(device.requests("LOAD").len(), 1);
+}
+
+#[test]
+fn playing_at_no_speed_is_waiting() {
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    remote.load(movie()).expect("loaded");
+    device.says("PLAYING", 0.0);
+    let still = changed(&events, |state| state.speed == Some(0));
+    assert_eq!(still.phase, Phase::Waiting);
+    device.says("PLAYING", 1.0);
+    let moving = changed(&events, |state| state.speed == Some(1000));
+    assert_eq!(moving.phase, Phase::Playing);
+    device.says("PAUSED", 1.0);
+    changed(&events, |state| state.phase == Phase::Paused);
+}
+
+#[test]
+fn our_own_command_announced_before_its_answer_is_not_anothers() {
+    let device = Scripted::start();
+    device.announces_first();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    remote.load(movie()).expect("loaded");
+    remote.command(Command::Pause).expect("paused");
+    remote.command(Command::Play).expect("resumed");
+    assert!(!remote.state().expect("state").by_others);
+    let theirs = events
+        .try_iter()
+        .any(|event| matches!(event, Event::Changed(state) if state.by_others));
+    assert!(!theirs);
+}
+
+/// Waits until the session's own state is as wanted.
+fn comes(remote: &mut Object<dyn Remote>, wanted: impl Fn(&RemoteState) -> bool) -> RemoteState {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = remote.state().expect("state");
+        if wanted(&state) {
+            return state;
+        }
+        assert!(Instant::now() < until, "{state:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_place_is_asked_for_while_an_item_is_on() {
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    remote.load(movie()).expect("loaded");
+    for command in [Command::Pause, Command::Play, Command::Seek { ms: 1_000 }] {
+        let asked = device.asked_of_media("GET_STATUS");
+        remote.command(command).expect("done");
+        let until = Instant::now() + Duration::from_secs(2);
+        while device.asked_of_media("GET_STATUS") == asked {
+            assert!(Instant::now() < until, "not asked after a command");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    device.another_sets("PAUSED", 2.0);
+    changed(&events, |state| state.phase == Phase::Paused);
+    device.moves_quietly(77.0);
+    let state = comes(&mut remote, |state| state.at_ms == Some(77_000));
+    // Looking is no command: what another did stays another's.
+    assert!(state.by_others);
+    let told = events
+        .try_iter()
+        .any(|event| matches!(event, Event::Changed(state) if state.at_ms == Some(77_000)));
+    assert!(!told, "a change of the place alone is not told");
+}
+
+#[test]
+fn a_start_behind_that_the_device_undoes_is_sought_again() {
+    let device = Scripted::start();
+    device.live_range(10.0, 100.0, true);
+    device.jumps_after_a_seek();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, _events) = open(&provider);
+    let media = Media {
+        address: "https://203.0.113.7/live.m3u8".into(),
+        format: "application/vnd.apple.mpegurl".into(),
+        live: true,
+        start_behind_ms: Some(5_000),
+        ..Media::default()
+    };
+    remote.load(media).expect("loaded");
+    let seeks = device.wait_for("SEEK", 2);
+    assert_eq!(seeks[1]["currentTime"], 95.0);
+    comes(&mut remote, |state| state.behind_ms == Some(5_000));
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(device.requests("SEEK").len(), 2);
 }
 
 #[test]
@@ -282,7 +425,7 @@ fn a_live_item_starts_as_far_behind_as_asked() {
     device.live_range(10.0, 100.0, true);
     let provider = provider();
     added(&provider, &device);
-    let (mut remote, events) = open(&provider);
+    let (mut remote, _events) = open(&provider);
     let media = Media {
         address: "https://203.0.113.7/live.mpd".into(),
         format: "application/dash+xml".into(),
@@ -294,9 +437,12 @@ fn a_live_item_starts_as_far_behind_as_asked() {
     let seek = &device.wait_for("SEEK", 1)[0];
     assert_eq!(seek["currentTime"], 95.0);
     assert!(device.requests("LOAD")[0].get("currentTime").is_none());
-    let state = changed(&events, |state| state.at_ms == Some(95_000));
+    let state = comes(&mut remote, |state| state.at_ms == Some(95_000));
     assert_eq!(state.behind_ms, Some(5_000));
     assert_eq!(state.live_moves, Some(true));
+    // A seek that holds is not sent again.
+    thread::sleep(Duration::from_millis(1_800));
+    assert_eq!(device.requests("SEEK").len(), 1);
     remote.command(Command::LiveEdge).expect("to the newest");
     assert_eq!(device.requests("SEEK")[1]["currentTime"], 100.0);
 }
