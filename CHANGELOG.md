@@ -180,6 +180,14 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: pictures in full range (HEVC and Motion JPEG that say so) were described by FFmpeg's own names for
+  them, `yuvj420p`, `yuvj422p` and `yuvj444p`, which `PictureLayout::of` refuses. They have the layout of any other and
+  `range` = `full`, also where FFmpeg says it by the format alone.
+- `cibucan-ffmpeg`: pictures in full range keep their light through a filter and an encoder. A stream that cannot say
+  full range (MPEG-1, MPEG-2, and what Media Foundation and V4L2 encode) is made of pictures brought to limited range;
+  a stream that began in one range goes on in it when its pictures change to the other.
+- `cibucan-ffmpeg`: pictures another engine made in memory, in any layout of more than one plane but `yuv420p` and
+  `nv12`, reached FFmpeg with their first plane alone, which could end the process.
 - `cibucan-ffmpeg`: on the libraries, sound frames that share a transport stream's packet could come without a time
   and be lost from the output, where the look at the input ended before FFmpeg knew their length (a picture of a
   high rate filling it, for one). The split gives each the time after the frame before it.

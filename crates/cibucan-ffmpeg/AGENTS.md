@@ -186,7 +186,11 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
     lengths of 4 in MP4 and Matroska), start codes from the libraries' encoders; nothing when nothing decides it.
     Their colour is what the stream's parameters or the encoded pictures state.
   - Colour: a decoder states the matrix, range, primaries and transfer its frames say, and nothing it does not; an
-    encoder writes what the description states. `filter.picture` converting to RGB uses what is stated, else the
+    encoder writes what the description states. A picture in full range has the layout of any other (`yuv420p`, not
+    FFmpeg's `yuvj420p`) and `range` = `full`. Filters keep the range they are given. An encoder whose stream cannot
+    say full range (MPEG-1 and MPEG-2, Media Foundation's and V4L2's in FFmpeg) is given such pictures brought to
+    limited, and its packets say `limited`; one whose pictures change their range goes on in the range it began with.
+    `filter.picture` converting to RGB uses what is stated, else the
     options `matrix`, `range`, `primaries`, `transfer` of the host's. Option `b_frames` caps B pictures in a row.
   - Limits: `exactly` is made whatever the source; `at_most` acts only when the source is above it (a rate the
     source does not say is left as it is). `filter.picture` obeys `rotation` held to 0 (`exactly` or `at_most`): it

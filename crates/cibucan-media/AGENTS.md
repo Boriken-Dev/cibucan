@@ -101,7 +101,7 @@ before it is refused at load.
   surface may itself be larger, which its own object says.
   - `matrix`, `range`, `primaries`, `transfer`: open names, with constants in `colour::{matrix, range, primaries,
     transfer}`: BT.601 of 625 and 525 lines, BT.709, BT.2020 (and constant luminance), sRGB, PQ, HLG, Display P3,
-    linear, RGB; `range::{FULL, LIMITED}`. A step converting to RGB uses what is stated, and when nothing is, an
+    linear, RGB; `range::{FULL, LIMITED}`: a layout says nothing of the range, and has no second name for full. A step converting to RGB uses what is stated, and when nothing is, an
     option of the host's.
   - `visible: Visible { left, top, width, height }`: the part shown when smaller than the picture (a texture padded
     to whole blocks).
