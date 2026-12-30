@@ -655,6 +655,30 @@ fn a_load_answered_late_is_waited_for() {
 }
 
 #[test]
+fn an_item_given_up_does_not_fail_the_one_loaded_after_it() {
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    remote.load(movie()).expect("the first");
+    device.hold_loads();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            device.wait_for("LOAD", 2);
+            device.gives_up(1);
+            device.fetches();
+        });
+        remote.load(movie()).expect("the second");
+    });
+    let state = remote.state().expect("state");
+    assert_eq!((state.phase, state.failed), (Phase::Loading, None));
+    device.answer_load();
+    changed(&events, |state| state.phase == Phase::Playing);
+    device.gives_up(2);
+    changed(&events, |state| state.phase == Phase::Failed);
+}
+
+#[test]
 fn a_load_not_yet_answered_is_loading_and_not_failed() {
     let device = Scripted::start();
     device.hold_loads();

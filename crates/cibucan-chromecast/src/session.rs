@@ -688,7 +688,9 @@ impl Worker {
             status.player_state.as_str(),
             "PLAYING" | "PAUSED" | "BUFFERING"
         );
-        if to_load || going || status.idle_reason.as_deref() == Some("ERROR") {
+        let gave_up = status.idle_reason.as_deref() == Some("ERROR")
+            && Some(status.media_session_id) > self.observed.replaced;
+        if to_load || going || gave_up {
             self.waited();
         }
     }
@@ -736,6 +738,8 @@ impl Worker {
         }
         link.transport.clone_from(&now);
         self.observed.session = None;
+        self.observed.newest = None;
+        self.observed.replaced = None;
         // A media session's number means nothing in another run of an application.
         if before.is_some()
             && let Some(loaded) = self.observed.loaded.as_mut()
@@ -799,6 +803,7 @@ impl Worker {
             id: media.id.clone(),
             session: None,
         });
+        self.observed.replaced = self.observed.newest;
         self.observed.failed = None;
         self.unanswered = false;
         self.observed.changed_by_others = false;

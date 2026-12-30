@@ -54,6 +54,10 @@ pub(crate) struct Observed {
     /// The application that runs, the idle screen aside.
     pub app: Option<Application>,
     pub session: Option<Playback>,
+    /// The newest media session this run of the application spoke of; each load is given a higher number.
+    pub newest: Option<i64>,
+    /// The newest one when the item was loaded: what is said of it since is of the item before.
+    pub replaced: Option<i64>,
     pub loaded: Option<Loaded>,
     /// A load was sent and nothing says yet how it went.
     pub loading: bool,
@@ -102,6 +106,7 @@ impl Observed {
             return;
         };
         let id = status.media_session_id;
+        self.newest = self.newest.max(Some(id));
         if self.session.as_ref().is_none_or(|session| session.id != id) {
             self.session = Some(Playback {
                 id,
@@ -178,7 +183,7 @@ impl Observed {
         }
         match (session.player.as_str(), session.idle.as_deref()) {
             ("PLAYING" | "PAUSED" | "BUFFERING", _) => self.failed = None,
-            ("IDLE", Some("ERROR")) if self.failed.is_none() => {
+            ("IDLE", Some("ERROR")) if self.failed.is_none() && Some(id) > self.replaced => {
                 let format = session.info.as_ref().map(|info| info.content_type.as_str());
                 self.failed = Some(failure(None, false, format));
             }

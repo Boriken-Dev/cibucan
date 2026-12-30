@@ -401,6 +401,26 @@ impl Scripted {
         self.broadcast("transport-1", MEDIA, &status);
     }
 
+    /// Says of the media session `session` that it ended in an error.
+    pub fn gives_up(&self, session: u64) {
+        let status = json!({"type": "MEDIA_STATUS", "requestId": 0, "status": [{
+            "mediaSessionId": session, "playerState": "IDLE", "idleReason": "ERROR", "currentTime": 0,
+        }]});
+        self.broadcast("transport-1", MEDIA, &status.to_string());
+    }
+
+    /// Answers the load held with what a device says first: it stands, and fetches.
+    pub fn fetches(&self) {
+        let device = lock(&self.shared.device);
+        let id = device.held.expect("a load is held");
+        let status = json!({"type": "MEDIA_STATUS", "requestId": id, "status": [{
+            "mediaSessionId": device.session, "playerState": "IDLE", "currentTime": 0,
+            "extendedStatus": {"playerState": "LOADING", "media": device.media},
+        }]});
+        drop(device);
+        self.broadcast("transport-1", MEDIA, &status.to_string());
+    }
+
     /// The requests of this type received so far.
     pub fn requests(&self, kind: &str) -> Vec<Value> {
         let device = lock(&self.shared.device);
