@@ -781,6 +781,21 @@ mod tests {
         assert!(
             matches!(made.picture, Picture::Encoded(Encoding { keyframes, .. }) if keyframes == by_the_clock)
         );
+        // Of the codec asked for already, or of one nobody said, the clock's keyframes are had by asking.
+        for input in [Some(video::H264.to_string()), None] {
+            let rule = |by_word| {
+                let mut spec = clocked.clone();
+                spec.input.video_codec = input.clone();
+                spec.clock_keyframes = by_word;
+                let made = Conversion::of(&spec, &settings).expect("the libraries make it");
+                match made.picture {
+                    Picture::Encoded(Encoding { keyframes, .. }) => keyframes,
+                    other => panic!("{other:?}"),
+                }
+            };
+            assert_ne!(rule(false), by_the_clock);
+            assert_eq!(rule(true), by_the_clock);
+        }
         // Every sound track, into a transport stream.
         let every_sound = Settings {
             every_sound: true,

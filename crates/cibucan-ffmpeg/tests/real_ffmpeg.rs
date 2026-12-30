@@ -601,6 +601,81 @@ fn a_broadcast_on_its_own_clock_is_cut_alike_with_sound_on_either_side_or_absent
 
 #[test]
 #[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
+fn a_picture_of_the_codec_asked_for_is_cut_by_the_clock_where_that_is_asked_each_way() {
+    let _alone = alone();
+    let codecs = "video/mp2t; codecs=\"avc1, mp2\"";
+    // Its own keyframes are 1.6 s apart, and then ten seconds, which is longer than the clock's.
+    for apart in ["40", "250"] {
+        let input = made(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=25:d=13",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=13",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-bf",
+            "0",
+            "-g",
+            apart,
+            "-sc_threshold",
+            "0",
+            "-c:a",
+            "mp2",
+            "-output_ts_offset",
+            "50000.700",
+            "-muxdelay",
+            "0",
+            "-f",
+            "mpegts",
+        ]);
+        let begins = picture_times(&input)[0] / 90;
+        let own = cut_at(&input);
+        for mode in modes() {
+            let engine = engine(mode);
+            for by_word in [None, Some(true)] {
+                let asked = StreamSpec {
+                    keep_clock: Some(true),
+                    starts_at_ms: Some(begins),
+                    clock_keyframes: by_word,
+                    ..StreamSpec::default()
+                };
+                let mut limits = Limits::new();
+                limits.set("max_height", 120);
+                let spec = || spec("video/mp2t", codecs, limits.clone(), asked.clone());
+                let what = format!("{mode}, {apart} apart, {by_word:?}");
+                let said = engine.open(spec()).expect("a session").info();
+                assert_eq!(said.expect("said").clock_keyframes, by_word, "{what}");
+                let output = convert(&engine, spec(), &input);
+                let cuts = cut_at(&output);
+                match by_word {
+                    // Where the input's are, which by the command is to a frame.
+                    None => {
+                        let near = |(cut, own): (&u64, &u64)| cut.abs_diff(*own) <= 40;
+                        let alike = cuts.len() == own.len() && cuts.iter().zip(&own).all(near);
+                        assert!(alike, "{what}: {cuts:?} and {own:?}");
+                    }
+                    Some(_) => {
+                        assert_eq!(cuts.len(), 7, "{what}: {cuts:?}");
+                        for (at, cut) in cuts[1..].iter().enumerate() {
+                            let there = 50_002_000 + at as u64 * 2000;
+                            let late = cut.checked_sub(there);
+                            assert!(late.is_some_and(|ms| ms < 40), "{what}: {cuts:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs ffmpeg and ffprobe, named by CIBUCAN_TEST_FFMPEG"]
 fn a_jump_of_the_clock_is_closed_on_a_clock_that_is_told_each_way() {
     let _alone = alone();
     let part = |offset| {

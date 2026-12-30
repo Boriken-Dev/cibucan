@@ -106,6 +106,8 @@ pub struct ProcessSpec {
     pub whole: bool,
     /// Sound mixed down to two channels by ITU-R BS.775.
     pub stereo: bool,
+    /// Whether an encoded picture's keyframes go by the kept clock although the input is in the same codec.
+    pub clock_keyframes: bool,
 }
 
 /// One encoder or decoder of a build.
@@ -249,6 +251,7 @@ impl ProcessSpec {
             every_sound: stream.every_sound,
             whole: stream.whole == Some(true),
             stereo,
+            clock_keyframes: stream.clock_keyframes == Some(true),
         };
         // Sound held to fewer channels or a lower rate is sound encoded: AAC when nothing else was asked.
         let sound_shaped =

@@ -1255,7 +1255,8 @@ impl Inner {
             }
             None => None,
         };
-        let info = session_info(&output_info(&process), on);
+        let mut info = session_info(&output_info(&process), on);
+        info.clock_keyframes = arguments::keyed_by_the_clock(&process).then_some(true);
         let held = (running, on_device);
         #[cfg(feature = "library")]
         if let Some(conversion) = on_the_libraries {
@@ -1343,6 +1344,7 @@ fn session_info(output: &StreamInfo, on: &str) -> SessionInfo {
         },
         device: Some(on.to_string()),
         again: None,
+        clock_keyframes: None,
     }
 }
 

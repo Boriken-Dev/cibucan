@@ -129,17 +129,26 @@ pub enum Keyframes {
 /// is already the one asked for may be handed on untouched to whoever
 /// asks for it as it is, and its own keyframes are the only ones a
 /// conversion can share with that. Which of the two it is, for an input
-/// whose codec nobody said, is for what reads the input to find out.
+/// whose codec nobody said, is for what reads the input to find out. An
+/// output that is to share with nothing asks for the clock's
+/// (`clock_keyframes`), whatever the input's codec.
 pub(crate) fn keyframes_of(spec: &ProcessSpec) -> Keyframes {
     if spec.keep_clock != Some(true) {
         return Keyframes::Counted;
     }
     let asked = output_video_codec(spec);
     match (spec.starts_at_ms, spec.input.video_codec.as_deref()) {
+        (Some(began_ms), _) if spec.clock_keyframes => Keyframes::Clock { began_ms },
         (Some(began_ms), Some(input)) if input != asked => Keyframes::Clock { began_ms },
         (Some(began_ms), None) => Keyframes::Found { began_ms },
         _ => Keyframes::Source,
     }
+}
+
+/// Whether `spec` is known to be made with its keyframes where the item's
+/// clock says. A picture that is handed on has its own.
+pub(crate) fn keyed_by_the_clock(spec: &ProcessSpec) -> bool {
+    recodes_video(spec) && matches!(keyframes_of(spec), Keyframes::Clock { .. })
 }
 
 /// [`keyframes_of`] as `ffmpeg` is told it. An expression's seconds
@@ -1547,6 +1556,43 @@ mod tests {
             ),
             "{on_the_clock}"
         );
+        assert!(keyed_by_the_clock(&told) && !keyed_by_the_clock(&kept));
+        // In the codec it is asked for in they are its own, unless the
+        // clock's are asked for; and a picture that is handed on is not
+        // one that was given any.
+        let by_word = ProcessSpec {
+            input: StreamInfo {
+                video_codec: Some(video::H264.to_string()),
+                ..broadcast()
+            },
+            clock_keyframes: true,
+            ..told.clone()
+        };
+        let own = ProcessSpec {
+            clock_keyframes: false,
+            ..by_word.clone()
+        };
+        assert!(self::line(&own).contains("-force_key_frames source "));
+        assert!(self::line(&by_word).contains("-force_key_frames expr:gte(t+51673.002,"));
+        assert!(keyed_by_the_clock(&by_word) && !keyed_by_the_clock(&own));
+        for changed in [
+            // Handed on; begun nobody knows where; on no clock.
+            ProcessSpec {
+                video_codec: None,
+                max_height: None,
+                ..by_word.clone()
+            },
+            ProcessSpec {
+                starts_at_ms: None,
+                ..by_word.clone()
+            },
+            ProcessSpec {
+                keep_clock: None,
+                ..by_word.clone()
+            },
+        ] {
+            assert!(!keyed_by_the_clock(&changed), "{changed:?}");
+        }
         // An input whose codec nobody said: what reads it finds out
         // which it is, and a command, written before anything reads,
         // cannot.
