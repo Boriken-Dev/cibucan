@@ -258,6 +258,7 @@ struct Link {
 struct Sought {
     session: i64,
     place_ms: u64,
+    since: Instant,
     step: Step,
 }
 
@@ -553,12 +554,16 @@ impl Worker {
             }
             Step::Looked(asked) if asked == id => {
                 let (session, place_ms) = (sought.session, sought.place_ms);
+                // An item that plays has moved on meanwhile.
+                let moved = sought.since.elapsed().as_millis() as u64;
+                let held = place_ms.saturating_sub(SOUGHT_SLACK_MS)
+                    ..=place_ms.saturating_add(moved + SOUGHT_SLACK_MS);
                 self.sought = None;
                 let now = self.observed.session.as_ref();
                 let at = now.filter(|s| s.id == session).and_then(|s| s.at);
                 let transport = self.link.as_ref().and_then(|link| link.transport.clone());
                 if let (Some((at, _)), Some(transport)) = (at, transport)
-                    && at.abs_diff(place_ms) > SOUGHT_SLACK_MS
+                    && !held.contains(&at)
                 {
                     let again = Request::Seek {
                         media_session_id: session,
@@ -599,6 +604,7 @@ impl Worker {
         self.sought = Some(Sought {
             session,
             place_ms,
+            since: Instant::now(),
             step: Step::Sent(asked),
         });
         Ok(())
