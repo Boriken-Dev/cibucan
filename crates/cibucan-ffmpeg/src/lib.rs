@@ -9,6 +9,9 @@ mod arguments;
 mod begun;
 mod discover;
 mod hardware;
+#[cfg(feature = "library")]
+#[allow(unsafe_code)]
+mod installed;
 mod kept;
 #[cfg(feature = "library")]
 pub mod library;
@@ -141,14 +144,13 @@ enum Way {
     Nothing,
 }
 
-/// The worker's program `config` names, else the one installed beside the running program; `None` when it is not
-/// there or this build has no libraries.
+/// The worker's program `config` names, else the one installed beside this library or the running program; `None` when
+/// it is not there or this build has no libraries.
 fn worker_of(config: &FfmpegConfig) -> Option<PathBuf> {
     #[cfg(feature = "library")]
     return match &config.worker {
         Some(named) => Some(PathBuf::from(named)).filter(|program| program.is_file()),
-        None => cibucan_kit::beside(library::WORKER)
-            .or_else(|| cibucan_kit::beside(library::PACKED_WORKER)),
+        None => installed::worker(),
     };
     #[cfg(not(feature = "library"))]
     {
@@ -157,16 +159,15 @@ fn worker_of(config: &FfmpegConfig) -> Option<PathBuf> {
     }
 }
 
-/// Why the worker `config` asks for, or the one beside the running program, is not there: with where it was looked
+/// Why the worker `config` asks for, or the one installed, is not there: with where it was looked
 /// for.
 fn no_worker(config: &FfmpegConfig) -> String {
     if let Some(named) = &config.worker {
         return format!("the worker's program is not there: {named}");
     }
     #[cfg(feature = "library")]
-    let places: Vec<String> = [library::WORKER, library::PACKED_WORKER]
-        .into_iter()
-        .flat_map(cibucan_kit::places_beside)
+    let places: Vec<String> = installed::places()
+        .iter()
         .map(|place| place.display().to_string())
         .collect();
     #[cfg(not(feature = "library"))]

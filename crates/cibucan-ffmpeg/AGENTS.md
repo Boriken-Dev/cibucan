@@ -7,7 +7,7 @@ Feature `library` (default): conversions on FFmpeg's libraries through `ffmpeg-n
 Without it, the `ffmpeg` command alone, when allowed. The `ffmpeg` program runs only when the host says so:
 `mode = "command"`, or `command = true` beside the libraries' modes. Otherwise mode `none` answers no ability. The bin
 `cibucan-ffmpeg-standin` is what the tests run in place of `ffmpeg`. `unsafe` is denied everywhere but
-`src/raw.rs` and the modules under it (forbidden without the feature).
+`src/raw.rs`, the modules under it and `src/installed.rs` (forbidden without the feature).
 
 ## Provider
 
@@ -88,7 +88,8 @@ A worker that was wanted and is not there, or does not start, is said as that, w
 machine that has nothing. It is wanted when `worker` names one, in mode `worker`, and with no mode said.
 
 - Not there: `TryFrom<FfmpegConfig>` refuses a named one, or mode `worker`, with the path, or with every path looked
-  at beside the running program. `new()` never fails: `Abilities::why` says the same.
+  at: the folder of the library (or program) this crate is in and the one above, then the
+  running program's two. `new()` never fails: `Abilities::why` says the same.
 - Does not start (it cannot be spawned, or ends without answering even when asked nothing of a device): in mode
   `worker` with no command, `Abilities` has no ability and `why` names the program, its exit status and its last line
   of standard error; `edges()` has none and the same `why`; `Library::found()` is that error; `devices()` is empty.

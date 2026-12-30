@@ -69,8 +69,8 @@ there and says where with `starts_at_ms`.
 ## Installation
 
 Built with the workspace. A host loads `cibucan-ffmpeg-plugin`, the `cdylib` in `plugin/`. The worker
-`cibucan-ffmpeg-worker` is built beside it and found there (in an Android package, as
-`libcibucan_ffmpeg_worker.so`).
+`cibucan-ffmpeg-worker` is found beside it, in the folder above, or in the same two places of the running program (in
+an Android package, as `libcibucan_ffmpeg_worker.so`).
 
 | feature | default | what it adds |
 | --- | --- | --- |

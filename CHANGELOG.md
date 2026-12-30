@@ -180,6 +180,8 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- `cibucan-ffmpeg`: the worker is looked for beside the plugin that wants it and in the folder above, before the running
+  program's. In a host's plugin folder it was not found, and conversions ran in the host.
 - `cibucan-ffmpeg`: pictures in full range (HEVC and Motion JPEG that say so) were described by FFmpeg's own names for
   them, `yuvj420p`, `yuvj422p` and `yuvj444p`, which `PictureLayout::of` refuses. They have the layout of any other and
   `range` = `full`, also where FFmpeg says it by the format alone.

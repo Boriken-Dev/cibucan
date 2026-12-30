@@ -39,6 +39,9 @@ ffmpeg-next = { version = "8", default-features = false, features = ["codec", "f
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 # Windows' own interfaces (Media Foundation, Direct3D 11), for the engine on them (MIT or Apache-2.0).
 windows = { version = "0.62" }
+# The file a library was loaded from, asked of the system (MIT or Apache-2.0).
+libc = { version = "0.2" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 # Arguments of the command line (MIT or Apache-2.0).
 clap = { version = "=4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 # A process's processor time and memory, read by the FFmpeg engine's bench alone (MIT).

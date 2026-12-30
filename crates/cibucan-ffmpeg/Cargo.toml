@@ -13,7 +13,7 @@ exclude = [".*", "*.local.*"]
 default = ["library"]
 # Conversions on FFmpeg's own libraries, which then have to be there to build against and to load. Without it there
 # is the `ffmpeg` command alone.
-library = ["dep:ffmpeg-next"]
+library = ["dep:ffmpeg-next", "dep:libc", "dep:windows-sys"]
 
 # One conversion on the libraries as a program, started for each: standard input converted to standard output.
 [[bin]]
@@ -34,6 +34,12 @@ cibucan-media = { workspace = true }
 cibucan-kit = { workspace = true }
 ffmpeg-next = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true }
+
 [dev-dependencies]
 cibucan = { workspace = true, features = ["testing"] }
 # Reads the captions of a broadcast converted in a test.
@@ -53,7 +59,7 @@ required-features = ["library"]
 [[test]]
 name = "real_ffmpeg"
 
-# The workspace forbids `unsafe`; here one module of the libraries' needs it, so it is denied and allowed there.
+# The workspace forbids `unsafe`; here two modules need it, so it is denied and allowed there.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

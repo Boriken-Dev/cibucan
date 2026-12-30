@@ -608,8 +608,7 @@ impl Library {
     /// The worker candidates are proved in, if any.
     fn prover(&self) -> Option<PathBuf> {
         match &self.prover {
-            Prover::Beside => cibucan_kit::beside(crate::library::WORKER)
-                .or_else(|| cibucan_kit::beside(crate::library::PACKED_WORKER)),
+            Prover::Beside => crate::installed::worker(),
             Prover::Worker(worker) => Some(worker.clone()),
             Prover::Threads => None,
         }

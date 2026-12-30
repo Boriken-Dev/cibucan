@@ -171,7 +171,9 @@ dependencies = [
  "cibucan-media",
  "ffmpeg-next",
  "image",
+ "libc",
  "sysinfo",
+ "windows-sys",
 ]
 
 [[package]]
