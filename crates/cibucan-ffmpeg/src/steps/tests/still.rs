@@ -26,6 +26,8 @@ enum Shows {
     Grain(u8),
     /// Dark, the number of the picture told by its left half.
     Dark,
+    /// The right half this much lighter than black.
+    Faint(u8),
     /// Two halves of light, the left telling the number of the picture.
     Scene,
 }
@@ -48,6 +50,8 @@ fn film(pictures: i64, barred: bool, shows: impl Fn(i64) -> Shows) -> Vec<u8> {
                     Shows::Grain(light) => light + (seed >> 16) as u8 % 12,
                     Shows::Dark if x < 160 => 20,
                     Shows::Dark => 44,
+                    Shows::Faint(_) if x < 160 => 16,
+                    Shows::Faint(light) => 16 + light,
                     Shows::Scene if x < 160 => 40 + at as u8,
                     Shows::Scene => 220,
                 };
@@ -156,6 +160,20 @@ fn a_dark_scene_is_not_blank() {
         |at| if at < 40 { Shows::Dark } else { Shows::Scene },
     );
     near(still(&film, 0, None).0, ((20 - 16) * 255 / 219) as u8);
+}
+
+#[test]
+fn a_fade_in_is_followed_until_it_is_clear() {
+    // Black, then two grey levels lighter with each picture.
+    let film = film(100, false, |at| {
+        Shows::Faint((2 * (at - 20)).clamp(0, 150) as u8)
+    });
+    let (dark, light, _) = still(&film, 0, None);
+    near(dark, 0);
+    assert!((68..=84).contains(&light), "{light}");
+    // Where the chapter ends in the middle of it, the clearest by then.
+    let (_, light, _) = still(&film, 0, Some(1400));
+    assert!((30..=40).contains(&light), "{light}");
 }
 
 #[test]

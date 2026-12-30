@@ -124,7 +124,8 @@ In the modes `library` and `worker`, `edges()` gives the byte sessions' edges (`
 - `still.image/jpeg` (where the build writes MJPEG) gives the first picture from the option `after_ms` on (milliseconds
   from the first picture the input shows; 0) that is not blank, looked for until `look_ms` (10,000) after it; with none
   in that time, the first from `after_ms` on; for an input that ends before it, its last. Blank: one flat colour, but
-  for noise and a speck. Its size is what `filter.picture` before it is held to. It ends once it has its picture, and
+  for noise and a speck. A faint picture gives way to clearer ones as long as each comes within 0.4 s, so a fade in is
+  given where it can be seen. Its size is what `filter.picture` before it is held to. It ends once it has its picture, and
   takes no more input.
 - `cues` reads `subrip`, `ass`, `ssa`, `mov_text`, `webvtt`, `hdmv_pgs_subtitle`, `dvd_subtitle` and `dvb_subtitle`,
   each where the build decodes it (`ssa` not in FFmpeg 8, which calls such a track `ass`; pictures also where it

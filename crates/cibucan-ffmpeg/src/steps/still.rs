@@ -28,6 +28,11 @@ const LAMBDA: i32 = 118;
 const SQUARES: usize = 32;
 /// How far the light, or one of the colours, of the squares may lie apart in a blank picture, of 255.
 const BLANK: u8 = 16;
+/// From how far apart on a picture is clear: one between may be the beginning of a fade in, which is followed.
+const CLEAR: u8 = 64;
+/// How long a faint picture is held for a clearer one, in milliseconds, anew with each that is: a dark scene stays as it
+/// is, and a fade in grows.
+const GROWS_MS: i64 = 400;
 /// Of a hundred squares, how many at each end do not count: a speck or a station's mark.
 const APART: usize = 1;
 const MILLISECONDS: Rational = Rational(1, 1000);
@@ -68,8 +73,16 @@ pub(super) struct Still {
     kept: Option<Unit>,
     /// Whether `kept` is from the time asked on.
     reached: bool,
+    /// The clearest of the faint pictures so far.
+    faint: Option<Faint>,
     made: Option<Unit>,
     chosen: bool,
+}
+
+struct Faint {
+    unit: Unit,
+    apart: u8,
+    at_ms: i64,
 }
 
 impl Still {
@@ -80,9 +93,18 @@ impl Still {
             first: None,
             kept: None,
             reached: false,
+            faint: None,
             made: None,
             chosen: false,
         }
+    }
+
+    /// The picture to give when no better one comes.
+    fn held(&mut self) -> Option<Unit> {
+        self.faint
+            .take()
+            .map(|faint| faint.unit)
+            .or_else(|| self.kept.take())
     }
 
     fn choose(&mut self, unit: Unit) -> Result<(), ProviderError> {
@@ -93,6 +115,7 @@ impl Still {
         self.made = Some(unit_of_jpeg(jpeg(unit, input)?));
         self.chosen = true;
         self.kept = None;
+        self.faint = None;
         Ok(())
     }
 }
@@ -157,25 +180,29 @@ fn jpeg(unit: Unit, input: &PictureDescription) -> Result<Vec<u8>, ProviderError
     Ok(bytes.to_vec())
 }
 
-/// Whether a picture is nearly one colour all over, whichever: its middle, since black bars lie at its edges. A dark
-/// scene has light in it and is not.
-fn is_blank(unit: &Unit, picture: &PictureDescription) -> bool {
+/// How far the light, or the colour that does most, lies apart over a picture: its middle, since black bars lie at its
+/// edges. Under [`BLANK`] it is nearly one colour, whichever; a dark scene has light in it and is not. The most there
+/// is for one that cannot be looked at.
+fn apart(unit: &Unit, picture: &PictureDescription) -> u8 {
     let (width, height) = (picture.width as usize, picture.height as usize);
     let sides = [
         (width, height),
         (width.div_ceil(2), height.div_ceil(2)),
         (width.div_ceil(2), height.div_ceil(2)),
     ];
-    sides.iter().enumerate().all(|(plane, &(width, height))| {
-        let Some(bytes) = unit.bytes(plane) else {
-            return false;
-        };
+    let of = |(plane, &(width, height)): (usize, &(usize, usize))| {
+        let bytes = unit.bytes(plane)?;
         let stride = unit
             .parts()
             .get(plane)
             .map_or(width, |part| part.stride as usize);
-        spread(bytes, stride, width, height).is_some_and(|spread| spread < BLANK)
-    })
+        spread(bytes, stride, width, height)
+    };
+    let planes = sides.iter().enumerate().map(of);
+    planes
+        .map(|spread| spread.unwrap_or(u8::MAX))
+        .max()
+        .unwrap_or(u8::MAX)
 }
 
 /// How far apart the squares of the middle of a plane lie.
@@ -220,7 +247,7 @@ impl Part for Still {
         // One held from before is of the description before.
         if !self.chosen
             && self.reached
-            && let Some(kept) = self.kept.take()
+            && let Some(kept) = self.held()
         {
             self.choose(kept)?;
         }
@@ -240,16 +267,28 @@ impl Part for Still {
             self.kept = Some(unit);
             return Ok(None);
         }
-        if at > self.wanted.until_ms && self.reached {
-            if let Some(kept) = self.kept.take() {
-                self.choose(kept)?;
-            }
+        let apart = apart(&unit, picture);
+        let grown = |faint: &Faint| at - faint.at_ms > GROWS_MS;
+        if self.reached
+            && (at > self.wanted.until_ms || self.faint.as_ref().is_some_and(grown))
+            && let Some(held) = self.held()
+        {
+            self.choose(held)?;
             return Ok(None);
         }
-        if at > self.wanted.until_ms || !is_blank(&unit, picture) {
+        if at > self.wanted.until_ms || apart >= CLEAR {
             self.choose(unit)?;
-        } else if !self.reached {
-            self.reached = true;
+            return Ok(None);
+        }
+        self.reached = true;
+        let most = self.faint.as_ref().map_or(BLANK - 1, |faint| faint.apart);
+        if apart > most {
+            self.faint = Some(Faint {
+                unit,
+                apart,
+                at_ms: at,
+            });
+        } else if self.faint.is_none() && self.kept.is_none() {
             self.kept = Some(unit);
         }
         Ok(None)
@@ -259,7 +298,7 @@ impl Part for Still {
         if self.chosen {
             return Ok(());
         }
-        match self.kept.take() {
+        match self.held() {
             Some(kept) => self.choose(kept),
             None => Err(cibucan::error::not_found("no picture came")),
         }
