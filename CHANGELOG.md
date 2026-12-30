@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The format is based on
 ### Added
 
 - `cibucan`: receiver kinds for finding devices, controlling playback by address, and watching device and
-  playback changes, with a clock-driven mock and contract suite.
+  playback changes, with a clock-driven mock and contract suite. An item can be loaded paused and carry the host's
+  id for it, and a live window says whether its beginning moves.
 - `cibucan-chromecast`: Google Cast devices as receivers, with its plugin: found over multicast DNS (feature `mdns`)
   or added by address, and controlled through the default media receiver.
 - `cibucan-cast`: the Cast v2 channel and its messages, without an async runtime.

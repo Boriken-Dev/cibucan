@@ -201,6 +201,9 @@ pub struct MediaInformation {
     /// The kind of an HLS list's pictures: `mpeg2_ts` or `fmp4`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hls_video_segment_format: Option<String>,
+    /// What the sender attached to the item, which the receiver gives back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_data: Option<Value>,
 }
 
 opaque!(MediaInformation);
@@ -264,12 +267,14 @@ opaque!(Track);
 
 /// The part of a live item that can be gone to, in seconds.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct SeekableRange {
     /// Where it begins.
     pub start: f64,
     /// Where it ends.
     pub end: f64,
+    /// Whether the beginning moves on with the end.
+    pub is_moving_window: Option<bool>,
 }
 
 /// What a media session says beside its state.

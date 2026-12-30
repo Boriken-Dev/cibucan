@@ -2674,6 +2674,16 @@
         "minimum": 0,
         "maximum": 18446744073709551615
       },
+      "id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "paused": {
+        "type": "boolean",
+        "default": false
+      },
       "tracks": {
         "type": "array",
         "items": {
@@ -2859,6 +2869,12 @@
           "start"
         ]
       },
+      "live_moves": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "behind_ms": {
         "type": [
           "integer",
@@ -2903,6 +2919,12 @@
           "null"
         ],
         "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "title": {
             "type": [
               "string",
@@ -3038,6 +3060,12 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "properties": {
+      "id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
       "title": {
         "type": [
           "string",

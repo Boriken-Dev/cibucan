@@ -13,6 +13,7 @@ fn lost(&self, name: &str);                                         // the insta
 
 pub struct Builder;             // build() -> Chromecast
   .answer_timeout(Duration)     // 5 s: a connection, a request
+  .load_timeout(Duration)       // 30 s: the answer to a load
   .ping_every(Duration)         // 5 s
   .silence_limit(Duration)      // 15 s without a word: away
   .give_up_after(Duration)      // 5 min away: gone
@@ -32,8 +33,13 @@ pub use mdns_sd;                                                    // feature `
 - A record's `id` is the receiver's id (32 hex digits are written small, without dashes), `fn` its name, `md` its
   model, `ca` its capabilities, `rs` what it is busy with. A record without an id or a name is passed over.
 - `open` launches and stops nothing. It returns once the device said what it is doing.
-- `load` starts the default media receiver where it does not run, and returns when the device first answers the load;
-  a later failure is a state. `next` is unsupported. A refusal for the format is unsupported, and the state says why.
+- Each connection first asks `GET_DEVICE_INFO` and goes on only where `deviceId` is the receiver's id in the same
+  form; else that address is passed over (`open`: not found; reconnecting: still away).
+- At most 256 heard devices and 8 instance names an id are kept; the rest are passed over. Added ones stay.
+- `load` starts the default media receiver where it does not run, and returns when the device first answers the load.
+  With no answer within `load_timeout` it is busy, the state stays `loading`, and what the device says later wins. A
+  later failure is a state. A refusal for the format is unsupported, and the state says why. `next` is unsupported.
+- `Media::paused` sends `autoplay: false`. `Media::id` goes in `customData.cibucanItemId` (over 256 bytes: bad value).
 - While away, calls are busy and `state` errs busy. After `gone`, both say gone. `leave(true)` stops the default media
   receiver, or else the media that plays.
 - `shown_unix_ms` is always none. `can` follows the commands the device says it takes.

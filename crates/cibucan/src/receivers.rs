@@ -228,6 +228,11 @@ pub struct Media {
     pub start_behind_ms: Option<u64>,
     /// The length of a whole item in milliseconds.
     pub length_ms: Option<u64>,
+    /// The host's own name for the item, which [`Playing::id`] says again while it is this item.
+    pub id: Option<String>,
+    /// Load it and stand paused at its start. A device may play all the same: the state says which it did.
+    #[map(default)]
+    pub paused: bool,
     /// Separate tracks the device can fetch.
     #[map(default)]
     #[schema(sensitive)]
@@ -382,6 +387,9 @@ pub struct RemoteState {
     pub length_ms: Option<u64>,
     /// The currently seekable bounds on the item's clock.
     pub live_range: Option<Range>,
+    /// Whether the beginning of `live_range` moves on with its end, which it does not for a recording still being
+    /// made. None where not known.
+    pub live_moves: Option<bool>,
     /// Milliseconds between the shown point and the newest playable point.
     pub behind_ms: Option<u64>,
     /// The wall-clock time of the shown point, in Unix milliseconds.
@@ -410,6 +418,8 @@ pub struct RemoteState {
 /// The part of an item a controller can show without its addresses.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ToValue, FromValue, Schema)]
 pub struct Playing {
+    /// The [`Media::id`] the item was loaded with. None for an item somebody else loaded, or where not known.
+    pub id: Option<String>,
     /// The item's title.
     pub title: Option<String>,
     /// The media type, when known.

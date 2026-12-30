@@ -35,15 +35,19 @@ fn text(value: &str) -> Option<String> {
     (cut > 0).then(|| value[..cut].into())
 }
 
-/// The receiver a device's words make. An id written with dashes is the same id without them.
-pub(crate) fn receiver(said: &Said<'_>, addresses: Vec<String>) -> Result<Receiver, ProviderError> {
-    let compact = said.id.replace('-', "");
-    let id = if compact.len() == 32 && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// An id in the one form it is compared in: hex written with dashes is the same id without them.
+pub(crate) fn normal_id(id: &str) -> Option<String> {
+    let compact = id.replace('-', "");
+    if compact.len() == 32 && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
         text(&compact.to_ascii_lowercase())
     } else {
-        text(said.id)
-    };
-    let (Some(id), Some(name)) = (id, text(said.name)) else {
+        text(id)
+    }
+}
+
+/// The receiver a device's words make.
+pub(crate) fn receiver(said: &Said<'_>, addresses: Vec<String>) -> Result<Receiver, ProviderError> {
+    let (Some(id), Some(name)) = (normal_id(said.id), text(said.name)) else {
         return Err(error::bad_value("the device did not say who it is"));
     };
     let model = text(said.model);

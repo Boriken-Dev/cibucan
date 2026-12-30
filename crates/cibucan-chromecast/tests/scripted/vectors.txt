@@ -12,12 +12,12 @@
   "volume":{"controlType":"attenuation","level":$level,"muted":$muted}}}
 
 [media_status]
-{"type":"MEDIA_STATUS","requestId":$id,"status":[{"mediaSessionId":7,"playerState":"$player",
+{"type":"MEDIA_STATUS","requestId":$id,"status":[{"mediaSessionId":$session,"playerState":"$player",
   "currentTime":$time,"playbackRate":1,"supportedMediaCommands":12303,"activeTrackIds":$active,
   "media":$media$extra}]}
 
 [media_stopped]
-{"type":"MEDIA_STATUS","requestId":$id,"status":[{"mediaSessionId":7,"playerState":"IDLE",
+{"type":"MEDIA_STATUS","requestId":$id,"status":[{"mediaSessionId":$session,"playerState":"IDLE",
   "idleReason":"CANCELLED","currentTime":$time}]}
 
 [media_none]
@@ -30,7 +30,7 @@
 {"type":"LAUNCH_ERROR","requestId":$id,"reason":"NOT_ALLOWED"}
 
 [device_info]
-{"type":"DEVICE_INFO","requestId":$id,"deviceId":"0123456789ABCDEF0123456789ABCDEF",
+{"type":"DEVICE_INFO","requestId":$id,"deviceId":"$device",
   "friendlyName":"Living room","deviceModel":"Chromecast Ultra","capabilities":4101}
 
 [pong]

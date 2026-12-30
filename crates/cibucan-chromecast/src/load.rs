@@ -10,10 +10,23 @@ use cibucan_cast::message::{Image, MediaInformation, Metadata, Track};
 use cibucan_media::facts;
 use cibucan_media::formats::known;
 use cibucan_media::outlets::essence;
+use serde_json::Value;
+
+/// The key of the item's `customData` that holds the host's name for it.
+const ITEM: &str = "cibucanItemId";
+/// The longest name kept, in bytes.
+const ITEM_MOST: usize = 256;
+
+/// The host's name for an item, as the device gives it back. A longer one than was ever sent is not ours.
+pub(crate) fn item_id(custom_data: Option<&Value>) -> Option<String> {
+    let id = custom_data?.get(ITEM)?.as_str()?;
+    (!id.is_empty() && id.len() <= ITEM_MOST).then(|| id.to_string())
+}
 
 /// An item ready to be loaded.
 pub(crate) struct Load {
     pub information: MediaInformation,
+    pub autoplay: bool,
     /// Where to begin, in seconds.
     pub current_time: Option<f64>,
     /// How far behind the newest point to go once a live item says where that is.
@@ -52,6 +65,9 @@ pub(crate) fn load(media: &Media, now_unix_ms: u64) -> Result<Load, ProviderErro
     media.validate()?;
     if media.address.is_empty() || media.format.is_empty() {
         return Err(error::bad_value("an item needs an address and a format"));
+    }
+    if media.id.as_ref().is_some_and(|id| id.len() > ITEM_MOST) {
+        return Err(error::bad_value("the item's id is over 256 bytes"));
     }
     let format = essence(&media.format);
     let picture = format.starts_with("image/");
@@ -97,9 +113,11 @@ pub(crate) fn load(media: &Media, now_unix_ms: u64) -> Result<Load, ProviderErro
         tracks: tracks(media)?,
         hls_segment_format: segment.map(ToString::to_string),
         hls_video_segment_format: video_segment.map(String::from),
+        custom_data: media.id.as_ref().map(|id| serde_json::json!({ ITEM: id })),
     };
     Ok(Load {
         information,
+        autoplay: !media.paused,
         current_time: (start > 0).then(|| seconds(start)),
         behind_ms,
     })

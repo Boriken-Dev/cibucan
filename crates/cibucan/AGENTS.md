@@ -136,14 +136,22 @@ pub enum Answer {                                       // as a map: tag `answer
   being made, the clock is that of the list handed to the device. There is at most one start: `range.start` above 0,
   `start_unix_ms` or `start_behind_ms` (the last two only of a live item); beside one of those, `range` gives the end.
   `Media::validate` says so.
+- `Media::paused` asks to load and stand paused at the start. A device may play all the same: `phase` says which it
+  did, and is `paused` only once the device says so. A provider never mutes a device to stand for it.
+- `Media::id` is the host's own name for the item. `Playing::id` says it again while it is that item, through
+  another controller's pause or seek; it is none once somebody else's item plays, or where not known. It may be what
+  a device says, so a host checks it against what it loaded before trusting it with anything.
+- `RemoteState::live_moves` says whether the beginning of `live_range` moves on with its end; a recording still
+  being made keeps its beginning. None where not known.
   `RemoteState` reports positions when known. `at_unix_ms` dates `at_ms`. For live hand-over, use `shown_unix_ms`
   where known, then `behind_ms`. `speed` and volume are in thousandths. `can` lists available commands.
 - Fetch addresses can hold credentials. The request models hide them from `Debug`. `RemoteState::media` carries no
   addresses. Only a failure whose `why` is `Format` asks the host to try another format.
 - With `testing`, `testing::receivers::MockReceivers::new(Receiver, now_unix_ms)` makes one device. `advance(ms)`
-  moves its clock, `refuse(format)` rejects future loads, `by_others(state)` simulates another controller,
+  moves its clock (and a `live(range, moves)` window), `refuse(format)` rejects future loads, `by_others(state)` simulates another controller,
   `busy_with(what)` says the device is in use, and `away`, `back` and `vanish` drive availability. `testing::receivers::suite(provider, id, media, wait)` checks
-  open, load, leave without stopping, and leave with stop through the object kinds.
+  open, load, leave without stopping, leave with stop, a paused load then play, and the item's id until a second
+  session loads another, through the object kinds.
 
 ## Models (setup only, never per unit)
 

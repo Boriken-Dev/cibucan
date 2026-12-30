@@ -9,7 +9,7 @@ use cibucan_cast::message::{Application, MediaInformation, MediaStatus, Volume};
 use cibucan_media::facts;
 use cibucan_media::formats::medium;
 
-use crate::load::failure;
+use crate::load::{failure, item_id};
 
 const PAUSE: u64 = 1;
 const SEEK: u64 = 2;
@@ -22,6 +22,10 @@ pub(crate) struct Loaded {
     pub format: String,
     pub title: Option<String>,
     pub live: bool,
+    /// The host's name for it.
+    pub id: Option<String>,
+    /// The media session the device gave it.
+    pub session: Option<i64>,
 }
 
 /// One media session on the device.
@@ -38,6 +42,7 @@ pub(crate) struct Playback {
     info: Option<MediaInformation>,
     /// What can be gone to of a live item, in milliseconds.
     pub live_range: Option<(u64, u64)>,
+    live_moves: Option<bool>,
 }
 
 #[derive(Default)]
@@ -131,6 +136,7 @@ impl Observed {
             && let (Some(start), Some(end)) = (ms(range.start), ms(range.end))
         {
             session.live_range = Some((start, end));
+            session.live_moves = range.is_moving_window.or(session.live_moves);
         }
         session.fetching = false;
         let mut info = status.media;
@@ -151,6 +157,7 @@ impl Observed {
                     info.stream_type.clone_from(&had.stream_type);
                 }
                 info.duration = info.duration.or(had.duration);
+                info.custom_data = info.custom_data.or_else(|| had.custom_data.clone());
                 info.metadata = info.metadata.or_else(|| had.metadata.clone());
                 info.tracks = info.tracks.or_else(|| had.tracks.clone());
             }
@@ -174,6 +181,21 @@ impl Observed {
             Some(info) => ours.is_none_or(|ours| ours.content_id != info.content_id),
             None => false,
         }
+    }
+
+    /// The host's name for what plays: known of what this session loaded while it is that, and else what the
+    /// device gives back.
+    fn name(&self, session: &Playback, info: &MediaInformation) -> Option<String> {
+        let said = item_id(info.custom_data.as_ref());
+        let Some(loaded) = &self.loaded else {
+            return said;
+        };
+        let tied = loaded.session == Some(session.id);
+        let same = loaded.content_id == info.content_id;
+        loaded
+            .id
+            .clone()
+            .filter(|id| same && (tied || said.as_ref() == Some(id)))
     }
 
     fn phase(&self) -> Phase {
@@ -205,6 +227,7 @@ impl Observed {
             return None;
         }
         let asked = self.loaded.as_ref().map(|loaded| Playing {
+            id: loaded.id.clone(),
             title: loaded.title.clone(),
             format: Some(loaded.format.clone()),
             live: loaded.live,
@@ -212,13 +235,23 @@ impl Observed {
         if self.loading || self.failed.is_some() {
             return asked;
         }
-        let info = self.session.as_ref().and_then(|s| s.info.as_ref());
-        info.map(|info| Playing {
+        let session = self.session.as_ref()?;
+        let info = session.info.as_ref().map(|info| Playing {
+            id: self.name(session, info),
             title: info.metadata.as_ref().and_then(|m| m.title.clone()),
             format: (!info.content_type.is_empty()).then(|| info.content_type.clone()),
             live: info.stream_type == "LIVE",
+        });
+        info.or_else(|| {
+            let tied = self
+                .loaded
+                .as_ref()
+                .is_some_and(|l| l.session == Some(session.id));
+            asked.map(|mut asked| {
+                asked.id = asked.id.filter(|_| tied);
+                asked
+            })
         })
-        .or(asked)
     }
 
     fn tracks(&self) -> Vec<RemoteTrack> {
@@ -303,6 +336,7 @@ impl Observed {
                 start,
                 end: Some(end),
             }),
+            live_moves: range.and(session.and_then(|s| s.live_moves)),
             behind_ms: range
                 .zip(at)
                 .map(|((_, end), (at, _))| end.saturating_sub(at)),

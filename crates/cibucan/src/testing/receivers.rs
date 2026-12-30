@@ -9,6 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use guatiao::library::{Object, ProviderError};
 
 use crate::error;
+use crate::model::Range;
 use crate::receivers::{
     Action, Command, Failure, FailureCause, Found, FoundEvents, FoundWatch, Media, Phase, Playing,
     Receiver, Receivers, ReceiversInfo, Remote, RemoteEvents, RemoteState, RemoteTrack,
@@ -122,10 +123,26 @@ impl MockReceivers {
         });
     }
 
+    /// Says what can be gone to of the live item playing, and whether its beginning moves on with its end.
+    /// [`advance`](Self::advance) then moves it.
+    pub fn live(&self, range: Option<Range>, moves: Option<bool>) {
+        self.change(|device| {
+            device.state.live_range = range;
+            device.state.live_moves = moves;
+        });
+    }
+
     /// Advances the clock, taking the next item at the end when one was queued.
     pub fn advance(&self, ms: u64) {
         self.change(|device| {
             device.now = device.now.saturating_add(ms);
+            let moves = device.state.live_moves == Some(true);
+            if let Some(range) = device.state.live_range.as_mut() {
+                range.end = range.end.map(|end| end.saturating_add(ms));
+                if moves {
+                    range.start = range.start.saturating_add(ms);
+                }
+            }
             if device.state.phase == Phase::Playing
                 && let Some(at) = device.state.at_ms
             {
@@ -139,7 +156,10 @@ impl MockReceivers {
                 {
                     if let Some(next) = device.next.take() {
                         device.play(next);
-                        if let Some(start) = device.state.at_ms {
+                        // A paused item waits at its start.
+                        if device.state.phase == Phase::Playing
+                            && let Some(start) = device.state.at_ms
+                        {
                             let position = start.saturating_add(at - end);
                             if let Some(end) = device.end
                                 && position >= end
@@ -253,11 +273,18 @@ impl Device {
             self.state.at_ms = None;
             self.state.at_unix_ms = None;
         }
-        self.state.phase = Phase::Playing;
+        self.state.phase = if media.paused {
+            Phase::Paused
+        } else {
+            Phase::Playing
+        };
+        self.state.live_range = None;
+        self.state.live_moves = None;
         self.state.behind_ms = media.start_behind_ms;
         self.state.shown_unix_ms = media.start_unix_ms;
         self.state.length_ms = media.length_ms;
         self.state.media = Some(Playing {
+            id: media.id,
             title: media.title,
             format: Some(media.format),
             live: media.live,
@@ -516,8 +543,9 @@ impl RemoteEvents for Events {
     fn gone(&mut self, _: &str) {}
 }
 
-/// Tests a prepared receiver across the object boundary. It must begin idle and accept the given item.
-/// `wait` allows a scripted device to deliver status before each observation.
+/// Tests a prepared receiver across the object boundary. It must begin idle and accept the given item, whose `id`
+/// and `paused` the suite sets. A second session is the other controller. `wait` allows a scripted device to
+/// deliver status before each observation.
 pub fn suite(provider: &dyn Receivers, receiver: &str, media: Media, wait: impl Fn()) {
     assert!(!provider.describe().expect("provider").id.is_empty());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -529,7 +557,7 @@ pub fn suite(provider: &dyn Receivers, receiver: &str, media: Media, wait: impl 
     let mut remote = open();
     wait();
     assert_eq!(remote.state().expect("state").phase, Phase::Idle);
-    remote.load(media).expect("load");
+    remote.load(media.clone()).expect("load");
     wait();
     assert_eq!(remote.state().expect("state").phase, Phase::Playing);
     assert!(
@@ -546,6 +574,33 @@ pub fn suite(provider: &dyn Receivers, receiver: &str, media: Media, wait: impl 
     let mut remote = open();
     wait();
     assert_eq!(remote.state().expect("state").phase, Phase::Idle);
+
+    let name = |state: RemoteState| state.media.and_then(|playing| playing.id);
+    let mut named = media.clone();
+    named.id = Some("item-one".into());
+    named.paused = true;
+    remote.load(named).expect("load paused");
+    wait();
+    let state = remote.state().expect("state");
+    assert!(matches!(state.phase, Phase::Paused | Phase::Playing));
+    let paused = state.phase == Phase::Paused;
+    assert_eq!(name(state).as_deref(), Some("item-one"));
+    if paused {
+        remote.command(Command::Play).expect("play");
+        wait();
+        let state = remote.state().expect("state");
+        assert_eq!(state.phase, Phase::Playing);
+        assert_eq!(name(state).as_deref(), Some("item-one"));
+    }
+    let mut other = open();
+    let mut theirs = media;
+    theirs.id = None;
+    theirs.paused = false;
+    other.load(theirs).expect("another controller loads");
+    wait();
+    assert_eq!(name(remote.state().expect("state")), None);
+    other.leave(false).expect("leave");
+    remote.leave(true).expect("stop and leave");
 }
 
 #[cfg(test)]
@@ -642,6 +697,49 @@ mod tests {
             ..media
         };
         assert!(remote.load(not_time).is_err());
+    }
+
+    #[test]
+    fn a_queued_item_has_its_name_and_a_live_window_moves_or_grows() {
+        let mock = MockReceivers::new(
+            Receiver {
+                id: "one".into(),
+                ..Receiver::default()
+            },
+            0,
+        );
+        let mut remote = mock
+            .open("one", Events(Arc::default()).into_object())
+            .expect("open");
+        let item = |id: &str, paused| Media {
+            format: "example/test".into(),
+            length_ms: Some(1000),
+            id: Some(id.into()),
+            paused,
+            ..Media::default()
+        };
+        remote.load(item("a", false)).expect("load");
+        remote.next(item("b", true)).expect("queued");
+        mock.advance(1500);
+        let state = remote.state().expect("state");
+        assert_eq!((state.phase, state.at_ms), (Phase::Paused, Some(0)));
+        assert_eq!(state.media.and_then(|m| m.id).as_deref(), Some("b"));
+
+        let window = || {
+            Some(Range {
+                axis: crate::model::axis::TIME.into(),
+                start: 0,
+                end: Some(1000),
+            })
+        };
+        for (moves, start) in [(true, 500), (false, 0)] {
+            mock.live(window(), Some(moves));
+            mock.advance(500);
+            let state = remote.state().expect("state");
+            assert_eq!(state.live_moves, Some(moves));
+            let range = state.live_range.expect("a window");
+            assert_eq!((range.start, range.end), (start, Some(1500)));
+        }
     }
 
     #[test]

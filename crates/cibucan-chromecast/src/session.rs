@@ -15,12 +15,15 @@ use cibucan::receivers::{
     Command, Failure, FailureCause, Media, Remote, RemoteEvents, RemoteState,
 };
 use cibucan_cast::channel::{
-    CONNECTION, Channel, Error, HEARTBEAT, MEDIA, PLATFORM, Packet, RECEIVER,
+    CONNECTION, Channel, DISCOVERY, Error, HEARTBEAT, MEDIA, PLATFORM, Packet, RECEIVER,
 };
 use cibucan_cast::coqui_sslcontext::Tls;
-use cibucan_cast::message::{DEFAULT_MEDIA_RECEIVER, Reply, Request, Volume};
+use cibucan_cast::message::{
+    DEFAULT_MEDIA_RECEIVER, DeviceInfo, MediaStatus, Reply, Request, Volume,
+};
 
 use crate::address::Address;
+use crate::device::normal_id;
 use crate::load::{self, Load, seconds};
 use crate::registry::{Registry, lock};
 use crate::state::{Loaded, Observed};
@@ -34,6 +37,7 @@ const RETRY_MOST: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
     pub answer: Duration,
+    pub load: Duration,
     pub ping: Duration,
     pub silence: Duration,
     pub give_up: Duration,
@@ -53,6 +57,22 @@ enum Call {
 }
 
 type Done = SyncSender<Result<(), ProviderError>>;
+
+/// Over a channel just made, asks who is there. Nothing else is said to it, so it may be anybody.
+pub(crate) fn who(channel: &mut Channel, deadline: Instant) -> Result<DeviceInfo, Error> {
+    let connect = Request::Connect.body(None);
+    channel.send(CONNECTION, PLATFORM, &connect, deadline)?;
+    let ask = Request::GetDeviceInfo.body(Some(1));
+    channel.send(DISCOVERY, PLATFORM, &ask, deadline)?;
+    loop {
+        let packet = channel.receive(deadline)?;
+        match packet.body.as_ref().and_then(Reply::read) {
+            Some((_, Reply::DeviceInfo(info))) => return Ok(info),
+            Some((_, Reply::Invalid | Reply::Close)) => return Err(Error::Message),
+            _ => {}
+        }
+    }
+}
 
 /// The host's end of a session.
 pub(crate) struct Session {
@@ -91,6 +111,7 @@ pub(crate) fn open(
         first_request: first,
         next_request: first,
         load_request: None,
+        unanswered: false,
         seek_behind: None,
         addresses: Vec::new(),
         away_since: Instant::now(),
@@ -232,6 +253,8 @@ struct Worker {
     first_request: u32,
     next_request: u32,
     load_request: Option<u32>,
+    /// A load was sent and the call gave up waiting for its answer.
+    unanswered: bool,
     /// How far behind the newest point to go, once the device says where that is.
     seek_behind: Option<u64>,
     /// Where the device was last known to be.
@@ -315,12 +338,14 @@ impl Worker {
             for socket in sockets {
                 let deadline = Instant::now() + self.timing.answer;
                 let joined = Channel::connect(&self.tls, socket, deadline)
-                    .and_then(|channel| self.join(channel));
+                    .and_then(|channel| self.join(channel, deadline));
                 match joined {
-                    Ok(()) => {
+                    Ok(true) => {
                         self.settle();
                         return Ok(());
                     }
+                    // Another device has the address now.
+                    Ok(false) => {}
                     Err(_) => {
                         self.link = None;
                         failed = error::not_found("the device does not answer");
@@ -331,8 +356,13 @@ impl Worker {
         Err(failed)
     }
 
-    /// Over a new channel, asks the device what it is doing.
-    fn join(&mut self, channel: Channel) -> Result<(), Error> {
+    /// Over a new channel, asks the device what it is doing, once it said it is the one asked for. `false` for
+    /// another device.
+    fn join(&mut self, mut channel: Channel, deadline: Instant) -> Result<bool, Error> {
+        let there = who(&mut channel, deadline)?;
+        if normal_id(&there.device_id).as_deref() != Some(self.id.as_str()) {
+            return Ok(false);
+        }
         let now = Instant::now();
         self.quiet = true;
         self.observed = Observed {
@@ -347,7 +377,7 @@ impl Worker {
             heard: now,
             pinged: now,
         });
-        self.send(CONNECTION, PLATFORM, &Request::Connect, None)?;
+        self.unanswered = false;
         let asked = self.ask(RECEIVER, PLATFORM, &Request::GetStatus)?;
         self.answer(asked)?;
         if let Some(asked) = self.link.as_mut().and_then(|link| link.media_asked.take()) {
@@ -357,7 +387,7 @@ impl Worker {
                 Err(failed) => return Err(failed),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn send(
@@ -499,19 +529,57 @@ impl Worker {
                 self.follow(app.cloned(), theirs)?;
             }
             (MEDIA, Reply::MediaStatus(statuses)) if from_app => {
+                self.answered(Some(id) == self.load_request, statuses);
                 self.observed
                     .media(statuses.clone(), theirs, ours, unix_ms());
             }
             (MEDIA, Reply::LoadFailed(code)) if from_app && Some(id) == self.load_request => {
                 self.refused(load::failure(*code, true, self.loaded_format()));
+                self.waited();
             }
             (MEDIA, Reply::Error(code)) if from_app && self.load_request.is_some() => {
                 self.refused(load::failure(*code, false, self.loaded_format()));
+                self.waited();
+            }
+            (MEDIA, Reply::LoadCancelled | Reply::Invalid)
+                if from_app && Some(id) == self.load_request =>
+            {
+                self.waited();
             }
             _ => {}
         }
         self.publish();
         Ok(Some((id, reply)))
+    }
+
+    /// A media status, which may be the answer to the load: it ties what was loaded to its media session, and
+    /// ends a wait the call gave up on.
+    fn answered(&mut self, to_load: bool, statuses: &[MediaStatus]) {
+        let Some(status) = statuses.first() else {
+            return;
+        };
+        // The item that was replaced says goodbye under the same request.
+        if to_load
+            && status.idle_reason.is_none()
+            && let Some(loaded) = self.observed.loaded.as_mut()
+        {
+            loaded.session = Some(status.media_session_id);
+        }
+        let going = matches!(
+            status.player_state.as_str(),
+            "PLAYING" | "PAUSED" | "BUFFERING"
+        );
+        if to_load || going || status.idle_reason.as_deref() == Some("ERROR") {
+            self.waited();
+        }
+    }
+
+    /// The device said what became of a load nobody waits for.
+    fn waited(&mut self) {
+        if self.unanswered {
+            self.unanswered = false;
+            self.observed.loading = false;
+        }
     }
 
     fn loaded_format(&self) -> Option<&str> {
@@ -549,6 +617,13 @@ impl Worker {
         }
         link.transport.clone_from(&now);
         self.observed.session = None;
+        // A media session's number means nothing in another run of an application.
+        if before.is_some()
+            && let Some(loaded) = self.observed.loaded.as_mut()
+        {
+            loaded.session = None;
+        }
+        self.waited();
         // Another application in place of ours makes our failure a thing of the past.
         if now.is_some() && !self.observed.loading {
             self.observed.failed = None;
@@ -602,8 +677,11 @@ impl Worker {
             format: item.information.content_type.clone(),
             title: media.title.clone(),
             live: media.live,
+            id: media.id.clone(),
+            session: None,
         });
         self.observed.failed = None;
+        self.unanswered = false;
         self.observed.changed_by_others = false;
         self.observed.loading = true;
         self.load_request = None;
@@ -611,6 +689,12 @@ impl Worker {
         self.publish();
         let behind = item.behind_ms;
         let result = self.start(item);
+        // The device may still be fetching the item: it stands as loading until the device says more.
+        if result == Err(Error::Timeout) && self.load_request.is_some() {
+            self.unanswered = true;
+            self.seek_behind = behind;
+            return Err(unanswered(Error::Timeout));
+        }
         self.observed.loading = false;
         let result = match result {
             Ok(()) => match &self.observed.failed {
@@ -677,12 +761,14 @@ impl Worker {
         let transport = link.transport.clone().ok_or(Error::Link)?;
         let request = Request::Load {
             media: item.information,
-            autoplay: true,
+            autoplay: item.autoplay,
             current_time: item.current_time,
         };
         let asked = self.ask(MEDIA, &transport, &request)?;
         self.load_request = Some(asked);
-        let reply = self.answer(asked)?;
+        let reply = self.until(self.timing.load, |_, id, reply| {
+            (id == asked).then(|| reply.clone())
+        })?;
         match reply {
             Reply::LoadCancelled | Reply::Invalid => {
                 self.observed.failed = Some(Failure {

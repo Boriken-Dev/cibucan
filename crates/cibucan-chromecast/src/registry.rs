@@ -15,6 +15,11 @@ use cibucan::receivers::{FindFailure, Found, FoundEvents, Receiver};
 use crate::address::Address;
 use crate::record::Record;
 
+/// The most devices kept from records: anybody on the network can announce any number.
+const HEARD_MOST: usize = 256;
+/// The most instance names kept for one id.
+const NAMES_MOST: usize = 8;
+
 pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -184,10 +189,20 @@ impl Registry {
             for entry in list.entries.values_mut() {
                 entry.heard.remove(&record.name);
             }
-            let id = heard.receiver.id.clone();
-            let entry = list.entries.entry(id).or_default();
-            entry.heard.insert(record.name.clone(), heard);
             list.prune();
+            let id = heard.receiver.id.clone();
+            let known = list.entries.get(&id);
+            let full = match known.filter(|entry| !entry.heard.is_empty()) {
+                Some(entry) => entry.heard.len() >= NAMES_MOST,
+                None => {
+                    let devices = list.entries.values().filter(|e| !e.heard.is_empty());
+                    devices.count() >= HEARD_MOST
+                }
+            };
+            if !full {
+                let entry = list.entries.entry(id).or_default();
+                entry.heard.insert(record.name.clone(), heard);
+            }
         });
         self.wake.notify_all();
         Ok(())

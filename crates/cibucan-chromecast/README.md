@@ -71,6 +71,14 @@ a refusal with no error code is reported as the format's, so that a host tries i
 - **Adding an address makes the program connect there.** Let only whoever may configure the program add one.
 - **The device fetches the address itself.** It must reach it, over a certificate it trusts if it is HTTPS. HLS, DASH
   and subtitle addresses need CORS headers that allow the receiver's page.
+- **The device at an address is asked who it is** on every connection, before anything else is said to it: an address
+  that another device has now is passed over. What it answers is not proven.
+- **A load takes as long as the device takes to fetch the first of the item.** `load` waits 30 s by default; after
+  that it answers busy, and the item stands as loading until the device says more.
+- **What the network announces is bounded**: at most 256 devices heard of, and 8 instance names for one. Those added
+  by address are always kept.
+- **The host's id for an item** goes to the device in the item's `customData` (at most 256 bytes). A device that does
+  not give it back leaves a later session without it.
 - **Its limits**: nothing is queued (`next` is unsupported); a range's end is not kept (`ends_at` is false); only text
   tracks are given beside an item; no point of a stream is dated (`shown_unix_ms` is empty), so a start at a time of
   day is taken as that far behind the newest point, by this machine's clock.

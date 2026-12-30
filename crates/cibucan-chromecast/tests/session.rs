@@ -279,7 +279,7 @@ fn a_device_that_will_not_start_its_receiver_refuses() {
 #[test]
 fn a_live_item_starts_as_far_behind_as_asked() {
     let device = Scripted::start();
-    device.live_range(10.0, 100.0);
+    device.live_range(10.0, 100.0, true);
     let provider = provider();
     added(&provider, &device);
     let (mut remote, events) = open(&provider);
@@ -296,6 +296,7 @@ fn a_live_item_starts_as_far_behind_as_asked() {
     assert!(device.requests("LOAD")[0].get("currentTime").is_none());
     let state = changed(&events, |state| state.at_ms == Some(95_000));
     assert_eq!(state.behind_ms, Some(5_000));
+    assert_eq!(state.live_moves, Some(true));
     remote.command(Command::LiveEdge).expect("to the newest");
     assert_eq!(device.requests("SEEK")[1]["currentTime"], 100.0);
 }
@@ -363,6 +364,201 @@ fn a_device_that_does_not_come_back_ends_the_session() {
     assert_eq!(gone.status, Status::GUATIAO_ERR_GONE);
     assert!(remote.command(Command::Pause).is_err());
     assert!(remote.leave(true).is_err());
+}
+
+fn named(state: &RemoteState) -> Option<&str> {
+    state.media.as_ref().and_then(|media| media.id.as_deref())
+}
+
+#[test]
+fn a_recording_still_being_made_keeps_its_beginning() {
+    let device = Scripted::start();
+    device.live_range(0.0, 50.0, false);
+    let provider = provider();
+    added(&provider, &device);
+    let (mut remote, _events) = open(&provider);
+    let mut media = movie();
+    media.live = true;
+    media.length_ms = None;
+    remote.load(media).expect("loaded");
+    assert_eq!(remote.state().expect("state").live_moves, Some(false));
+}
+
+#[test]
+fn an_item_is_loaded_paused_where_the_device_does_so() {
+    for anyway in [false, true] {
+        let device = Scripted::start();
+        if anyway {
+            device.begins_anyway();
+        }
+        let provider = provider();
+        added(&provider, &device);
+        let (mut remote, events) = open(&provider);
+        let mut media = movie();
+        media.paused = true;
+        remote.load(media).expect("loaded");
+        let state = remote.state().expect("state");
+        let said = if anyway {
+            Phase::Playing
+        } else {
+            Phase::Paused
+        };
+        assert_eq!(state.phase, said);
+        assert_eq!(device.requests("LOAD")[0]["autoplay"], false);
+        assert!(device.requests("SET_VOLUME").is_empty());
+        // Nothing told the host it was paused before the device did.
+        let early = events
+            .try_iter()
+            .any(|event| matches!(event, Event::Changed(state) if state.phase == Phase::Paused));
+        assert_eq!(early, !anyway);
+    }
+}
+
+#[test]
+fn an_item_keeps_the_hosts_name_as_far_as_it_can_be_known() {
+    for forgets in [false, true] {
+        let device = Scripted::start();
+        if forgets {
+            device.forget_custom_data();
+        }
+        let provider = provider();
+        added(&provider, &device);
+        let (mut remote, events) = open(&provider);
+        let mut media = movie();
+        media.id = Some("night-12".into());
+        remote.load(media).expect("loaded");
+        assert_eq!(named(&remote.state().expect("state")), Some("night-12"));
+        let sent = &device.requests("LOAD")[0]["media"]["customData"];
+        assert_eq!(sent["cibucanItemId"], "night-12");
+
+        device.drop_links();
+        let back = event(&events, |e| match e {
+            Event::Back(state) => Some(state),
+            _ => None,
+        });
+        assert_eq!(named(&back), Some("night-12"));
+
+        remote.leave(false).expect("left");
+        let (mut again, _events) = open(&provider);
+        let known = (!forgets).then_some("night-12");
+        assert_eq!(named(&again.state().expect("state")), known);
+    }
+    let mut long = movie();
+    long.id = Some("x".repeat(257));
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    assert!(open(&provider).0.load(long).is_err());
+}
+
+#[test]
+fn another_device_at_the_address_is_not_the_one_asked_for() {
+    let device = Scripted::start();
+    let provider = provider();
+    added(&provider, &device);
+    device.replaced(true);
+    let before = device.received().len();
+    let (send, _events) = mpsc::channel();
+    let refused = provider.open(ID, Events(send).into_object());
+    let refused = refused.expect_err("another device");
+    assert_eq!(refused.status, Status::GUATIAO_ERR_NOT_FOUND);
+    assert_eq!(device.received()[before..], ["CONNECT", "GET_DEVICE_INFO"]);
+
+    device.replaced(false);
+    let (mut remote, events) = open(&provider);
+    remote.load(movie()).expect("loaded");
+    device.replaced(true);
+    let before = device.received().len();
+    device.drop_links();
+    event(&events, |e| matches!(e, Event::Away).then_some(()));
+    device.wait_for("GET_DEVICE_INFO", 5);
+    assert!(error::is_busy(&remote.state().expect_err("still away")));
+    let said = device.received();
+    assert!(
+        said[before..]
+            .iter()
+            .all(|kind| kind == "CONNECT" || kind == "GET_DEVICE_INFO"),
+        "{said:?}"
+    );
+    device.replaced(false);
+    event(&events, |e| matches!(e, Event::Back(_)).then_some(()));
+}
+
+#[test]
+fn a_load_answered_late_is_waited_for() {
+    let device = Scripted::start();
+    device.hold_loads();
+    let provider = Chromecast::builder()
+        .search(false)
+        .answer_timeout(Duration::from_millis(400))
+        .load_timeout(Duration::from_secs(10))
+        .build();
+    added(&provider, &device);
+    let (mut remote, _events) = open(&provider);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            device.wait_for("LOAD", 1);
+            thread::sleep(Duration::from_millis(900));
+            device.answer_load();
+        });
+        remote
+            .load(movie())
+            .expect("answered within the patience for a load");
+    });
+    assert_eq!(remote.state().expect("state").phase, Phase::Playing);
+}
+
+#[test]
+fn a_load_not_yet_answered_is_loading_and_not_failed() {
+    let device = Scripted::start();
+    device.hold_loads();
+    let provider = Chromecast::builder()
+        .search(false)
+        .load_timeout(Duration::from_millis(300))
+        .build();
+    added(&provider, &device);
+    let (mut remote, events) = open(&provider);
+    let waited = remote.load(movie()).expect_err("no answer yet");
+    assert!(error::is_busy(&waited), "{waited:?}");
+    let state = remote.state().expect("state");
+    assert_eq!((state.phase, state.failed), (Phase::Loading, None));
+    device.answer_load();
+    changed(&events, |state| state.phase == Phase::Playing);
+}
+
+#[test]
+fn what_the_network_announces_is_bounded() {
+    let device = Scripted::start();
+    let provider = provider();
+    let record = |id: String, name: String| Record {
+        name,
+        addresses: vec!["192.168.9.40".parse().expect("an address")],
+        port: 8009,
+        txt: [
+            ("id".to_string(), id),
+            ("fn".to_string(), "Many".to_string()),
+        ]
+        .into(),
+        ttl: None,
+    };
+    for n in 0..300 {
+        let heard = record(format!("device-{n:03}"), format!("name-{n}"));
+        provider.heard(&heard).expect("taken or passed over");
+    }
+    assert_eq!(provider.found().expect("found").receivers.len(), 256);
+    added(&provider, &device);
+    assert_eq!(provider.found().expect("found").receivers.len(), 257);
+
+    for n in 0..10 {
+        let heard = record("device-000".into(), format!("alias-{n}"));
+        provider.heard(&heard).expect("taken or passed over");
+    }
+    // The first name and seven of these were kept: without them the device is gone.
+    provider.lost("name-0");
+    for n in 0..7 {
+        provider.lost(&format!("alias-{n}"));
+    }
+    assert_eq!(provider.found().expect("found").receivers.len(), 256);
 }
 
 struct Lists(Arc<Mutex<Vec<Found>>>);

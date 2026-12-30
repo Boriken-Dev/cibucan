@@ -16,15 +16,15 @@ use cibucan::receivers::{FindCause, FindFailure};
 use cibucan::receivers::{
     Found, FoundEvents, FoundWatch, Receiver, Receivers, ReceiversInfo, Remote, RemoteEvents,
 };
-use cibucan_cast::channel::{CONNECTION, Channel, DISCOVERY, Error, HEARTBEAT, PLATFORM};
+use cibucan_cast::channel::{CONNECTION, Channel, Error, PLATFORM};
 use cibucan_cast::coqui_sslcontext::Tls;
-use cibucan_cast::message::{DeviceInfo, Reply, Request};
+use cibucan_cast::message::{DeviceInfo, Request};
 
 use crate::address::Address;
 use crate::device;
 use crate::record::Record;
 use crate::registry::{Registry, Watcher, lock};
-use crate::session::{self, Timing};
+use crate::session::{self, Timing, who};
 
 const ID: &str = "cibucan_chromecast";
 const TITLE: &str = "Google Cast";
@@ -52,6 +52,7 @@ impl Default for Builder {
         Self {
             timing: Timing {
                 answer: Duration::from_secs(5),
+                load: Duration::from_secs(30),
                 ping: Duration::from_secs(5),
                 silence: Duration::from_secs(15),
                 give_up: Duration::from_secs(300),
@@ -67,6 +68,12 @@ impl Builder {
     /// How long a device has to answer a connection or a request. 5 s by default.
     pub fn answer_timeout(mut self, answer: Duration) -> Self {
         self.timing.answer = answer;
+        self
+    }
+
+    /// How long a device has to answer a load: it fetches the first of the item before it does. 30 s by default.
+    pub fn load_timeout(mut self, load: Duration) -> Self {
+        self.timing.load = load;
         self
     }
 
@@ -247,29 +254,10 @@ fn device_info(
     deadline: Instant,
 ) -> Result<DeviceInfo, Error> {
     let mut channel = Channel::connect(tls, socket, deadline)?;
-    let connect = Request::Connect.body(None);
-    channel.send(CONNECTION, PLATFORM, &connect, deadline)?;
-    let ask = Request::GetDeviceInfo.body(Some(1));
-    channel.send(DISCOVERY, PLATFORM, &ask, deadline)?;
-    loop {
-        let packet = channel.receive(deadline)?;
-        let Some((_, reply)) = packet.body.as_ref().and_then(Reply::read) else {
-            continue;
-        };
-        match reply {
-            Reply::DeviceInfo(info) => {
-                let close = Request::Close.body(None);
-                let _ = channel.send(CONNECTION, PLATFORM, &close, deadline);
-                return Ok(info);
-            }
-            Reply::Ping => {
-                let pong = Request::Pong.body(None);
-                channel.send(HEARTBEAT, &packet.source, &pong, deadline)?;
-            }
-            Reply::Invalid => return Err(Error::Message),
-            _ => {}
-        }
-    }
+    let info = who(&mut channel, deadline)?;
+    let close = Request::Close.body(None);
+    let _ = channel.send(CONNECTION, PLATFORM, &close, deadline);
+    Ok(info)
 }
 
 struct Watch(Option<Arc<Watcher>>);

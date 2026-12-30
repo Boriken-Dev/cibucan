@@ -35,8 +35,9 @@ Reply::read(body: &Value) -> Option<(u32, Reply)>;    // the requestId answered,
 ```
 
 The structures: `Volume`, `Application`, `Namespace`, `ReceiverStatus`, `MediaInformation`, `Metadata`, `Image`,
-`Track`, `MediaStatus`, `ExtendedStatus`, `SeekableRange`, `DeviceInfo`. Times are seconds, levels 0 to 1. Those that
-can hold an address show nothing in `Debug`.
+`Track`, `MediaStatus`, `ExtendedStatus`, `SeekableRange`, `DeviceInfo`. Times are seconds, levels 0 to 1.
+`MediaInformation::custom_data` is the sender's own, given back by the receiver. Those that can hold an address show
+nothing in `Debug`.
 
 ## Gotchas
 

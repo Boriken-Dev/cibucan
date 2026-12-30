@@ -21,11 +21,11 @@ cibucan.workspace = true
 cibucan-cast.workspace = true
 cibucan-media.workspace = true
 mdns-sd = { workspace = true, optional = true }
+serde_json.workspace = true
 
 [dev-dependencies]
 cibucan = { workspace = true, features = ["testing"] }
 rcgen.workspace = true
-serde_json.workspace = true
 rustls.workspace = true
 
 [lints]

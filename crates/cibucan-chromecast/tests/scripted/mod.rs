@@ -133,8 +133,20 @@ struct Device {
     active: Value,
     /// Every request received, but pings, with the namespace it came on.
     heard: Vec<(String, Value)>,
-    links: Vec<mpsc::Sender<Order>>,
+    links: Vec<(usize, mpsc::Sender<Order>)>,
+    connections: usize,
+    /// The number of the media session, a new one for each load.
+    session: u64,
+    /// Who the device says it is.
+    id: &'static str,
+    /// Loads wait here until answered, each with its requestId.
+    hold: bool,
+    held: Option<u64>,
+    begins_anyway: bool,
+    forgets_custom_data: bool,
 }
+
+const ITSELF: &str = "0123456789ABCDEF0123456789ABCDEF";
 
 struct Shared {
     device: Mutex<Device>,
@@ -142,7 +154,7 @@ struct Shared {
     closed: AtomicBool,
     refuse: Mutex<Option<String>>,
     no_launch: AtomicBool,
-    live_range: Mutex<Option<(f64, f64)>>,
+    live_range: Mutex<Option<(f64, f64, bool)>>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -188,6 +200,13 @@ impl Scripted {
                 active: json!([]),
                 heard: Vec::new(),
                 links: Vec::new(),
+                connections: 0,
+                session: 0,
+                id: ITSELF,
+                hold: false,
+                held: None,
+                begins_anyway: false,
+                forgets_custom_data: false,
             }),
             silent: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -225,14 +244,54 @@ impl Scripted {
         self.shared.silent.store(silent, Ordering::SeqCst);
     }
 
-    /// The part of a live item that can be gone to, in seconds.
-    pub fn live_range(&self, start: f64, end: f64) {
-        *lock(&self.shared.live_range) = Some((start, end));
+    /// The part of a live item that can be gone to, in seconds, and whether its beginning moves.
+    pub fn live_range(&self, start: f64, end: f64, moving: bool) {
+        *lock(&self.shared.live_range) = Some((start, end, moving));
+    }
+
+    /// Another device answers at this address from now on, or with `false` this one again.
+    pub fn replaced(&self, replaced: bool) {
+        lock(&self.shared.device).id = if replaced {
+            "FEDCBA9876543210FEDCBA9876543210"
+        } else {
+            ITSELF
+        };
+    }
+
+    /// Takes loads and does not answer them.
+    pub fn hold_loads(&self) {
+        lock(&self.shared.device).hold = true;
+    }
+
+    /// Answers the load it holds.
+    pub fn answer_load(&self) {
+        let mut device = lock(&self.shared.device);
+        let id = device.held.take().expect("a held load");
+        let status = self.shared.media_status(&device, id);
+        drop(device);
+        self.broadcast("transport-1", MEDIA, &status);
+    }
+
+    /// Plays at once what it is asked to load paused.
+    pub fn begins_anyway(&self) {
+        lock(&self.shared.device).begins_anyway = true;
+    }
+
+    /// Gives nothing back of what a load attached to its item.
+    pub fn forget_custom_data(&self) {
+        lock(&self.shared.device).forgets_custom_data = true;
+    }
+
+    /// The types of everything received but pings, in order.
+    pub fn received(&self) -> Vec<String> {
+        let device = lock(&self.shared.device);
+        let kind = |(_, body): &(String, Value)| body["type"].as_str().map(Into::into);
+        device.heard.iter().filter_map(kind).collect()
     }
 
     /// Closes every connection.
     pub fn drop_links(&self) {
-        for link in lock(&self.shared.device).links.drain(..) {
+        for (_, link) in lock(&self.shared.device).links.drain(..) {
             let _ = link.send(Order::Close);
         }
     }
@@ -247,7 +306,7 @@ impl Scripted {
 
     /// Sends bytes as they are, to every connection.
     pub fn send_raw(&self, bytes: &[u8]) {
-        for link in &lock(&self.shared.device).links {
+        for (_, link) in &lock(&self.shared.device).links {
             let _ = link.send(Order::Write(bytes.to_vec()));
         }
     }
@@ -338,13 +397,15 @@ impl Shared {
             return vector("media_none", &[("id", id.to_string())]);
         };
         let live = *lock(&self.live_range);
-        let range = live.map_or_else(String::new, |(start, end)| {
-            format!(r#","liveSeekableRange":{{"start":{start},"end":{end}}}"#)
+        let range = live.map_or_else(String::new, |(start, end, moving)| {
+            let range = json!({ "start": start, "end": end, "isMovingWindow": moving });
+            format!(r#","liveSeekableRange":{range}"#)
         });
         vector(
             "media_status",
             &[
                 ("id", id.to_string()),
+                ("session", device.session.to_string()),
                 ("player", device.player.into()),
                 ("time", device.time.to_string()),
                 ("active", device.active.to_string()),
@@ -369,7 +430,10 @@ impl Shared {
         let only_id = [("id", id.to_string())];
         let answer = match (namespace, kind) {
             (HEARTBEAT, "PING") => vector("pong", &[]),
-            (DISCOVERY, "GET_DEVICE_INFO") => vector("device_info", &only_id),
+            (DISCOVERY, "GET_DEVICE_INFO") => vector(
+                "device_info",
+                &[("id", id.to_string()), ("device", device.id.into())],
+            ),
             (RECEIVER, "GET_STATUS") => Self::receiver_status(&device, id),
             (RECEIVER, "LAUNCH") if self.no_launch.load(Ordering::SeqCst) => {
                 vector("launch_error", &only_id)
@@ -400,15 +464,25 @@ impl Shared {
                 if refused.as_deref() == body["media"]["contentType"].as_str() {
                     vector("load_failed", &only_id)
                 } else {
-                    device.media = Some(body["media"].clone());
-                    device.player = "PLAYING";
+                    let mut media = body["media"].clone();
+                    if device.forgets_custom_data {
+                        media.as_object_mut().expect("media").remove("customData");
+                    }
+                    device.media = Some(media);
+                    device.session += 1;
+                    let stands = body["autoplay"] == false && !device.begins_anyway;
+                    device.player = if stands { "PAUSED" } else { "PLAYING" };
                     device.time = body["currentTime"].as_f64().unwrap_or(0.0);
                     device.active = json!([]);
+                    if device.hold {
+                        device.held = Some(id);
+                        return None;
+                    }
                     self.media_status(&device, id)
                 }
             }
             (MEDIA, "PLAY" | "PAUSE" | "SEEK" | "EDIT_TRACKS_INFO" | "STOP") => {
-                assert_eq!(body["mediaSessionId"], 7);
+                assert_eq!(body["mediaSessionId"], device.session);
                 match kind {
                     "PLAY" => device.player = "PLAYING",
                     "PAUSE" => device.player = "PAUSED",
@@ -419,7 +493,11 @@ impl Shared {
                 if kind == "STOP" {
                     let time = device.time.to_string();
                     device.media = None;
-                    vector("media_stopped", &[("id", id.to_string()), ("time", time)])
+                    let session = device.session.to_string();
+                    vector(
+                        "media_stopped",
+                        &[("id", id.to_string()), ("session", session), ("time", time)],
+                    )
                 } else {
                     self.media_status(&device, id)
                 }
@@ -443,7 +521,13 @@ impl Shared {
             }
         }
         let _ = stream.sock.set_read_timeout(Some(Duration::from_millis(5)));
-        lock(&self.device).links.push(orders);
+        let this = {
+            let mut device = lock(&self.device);
+            device.connections += 1;
+            let this = device.connections;
+            device.links.push((this, orders));
+            this
+        };
         let mut read = Vec::new();
         let mut bytes = [0; 4096];
         loop {
@@ -492,6 +576,16 @@ impl Shared {
                     );
                     if stream.write_all(&framed).is_err() || stream.flush().is_err() {
                         return;
+                    }
+                    // A change is told to every sender, under the request that made it.
+                    let asked = body["type"].as_str().unwrap_or_default();
+                    if !matches!(asked, "PING" | "GET_STATUS" | "GET_DEVICE_INFO") {
+                        let told = frame(&message.destination, "*", &message.namespace, &answer);
+                        for (link, orders) in &lock(&self.device).links {
+                            if *link != this {
+                                let _ = orders.send(Order::Write(told.clone()));
+                            }
+                        }
                     }
                 }
             }
