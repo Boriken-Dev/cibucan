@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Instant;
 
 use cibucan::error;
-use cibucan::guatiao::{Status, Value};
 use cibucan::guatiao::library::{Object, ProviderError};
+use cibucan::guatiao::{Status, Value};
 use cibucan::receivers::{
     Action, Command, FailureCause, Found, FoundEvents, Media, MediaTrack, Phase, Receivers, Remote,
     RemoteEvents, RemoteState, Shape,
