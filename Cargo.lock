@@ -517,9 +517,10 @@ dependencies = [
 [[package]]
 name = "coqui-transport"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/Boriken-Dev/coqui-transport?rev=c8b3829786393f89f34b892d223a394d9af1e7d1#c8b3829786393f89f34b892d223a394d9af1e7d1"
+source = "git+https://github.com/Boriken-Dev/coqui-transport?rev=294c3784e8f802c70fc050b250d6da5024b13b16#294c3784e8f802c70fc050b250d6da5024b13b16"
 dependencies = [
  "coqui-builder",
+ "libc",
 ]
 
 [[package]]
@@ -754,7 +755,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "guatiao"
 version = "0.0.0-alpha.1"
-source = "git+https://github.com/Boriken-Dev/guatiao?rev=79c9a64b01e60d3d44edd3fdc5939d329a4fec40#79c9a64b01e60d3d44edd3fdc5939d329a4fec40"
+source = "git+https://github.com/Boriken-Dev/guatiao?rev=59714ff29dde2e8a1213852ddb50d562cb200518#59714ff29dde2e8a1213852ddb50d562cb200518"
 dependencies = [
  "guatiao-derive",
  "libloading",
@@ -766,7 +767,7 @@ dependencies = [
 [[package]]
 name = "guatiao-derive"
 version = "0.0.0-alpha.1"
-source = "git+https://github.com/Boriken-Dev/guatiao?rev=79c9a64b01e60d3d44edd3fdc5939d329a4fec40#79c9a64b01e60d3d44edd3fdc5939d329a4fec40"
+source = "git+https://github.com/Boriken-Dev/guatiao?rev=59714ff29dde2e8a1213852ddb50d562cb200518#59714ff29dde2e8a1213852ddb50d562cb200518"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -776,7 +777,7 @@ dependencies = [
 [[package]]
 name = "guatiao-serde"
 version = "0.0.0-alpha.1"
-source = "git+https://github.com/Boriken-Dev/guatiao?rev=79c9a64b01e60d3d44edd3fdc5939d329a4fec40#79c9a64b01e60d3d44edd3fdc5939d329a4fec40"
+source = "git+https://github.com/Boriken-Dev/guatiao?rev=59714ff29dde2e8a1213852ddb50d562cb200518#59714ff29dde2e8a1213852ddb50d562cb200518"
 dependencies = [
  "guatiao",
  "serde",

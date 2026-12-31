@@ -29,8 +29,8 @@ cibucan-chromecast = { path = "crates/cibucan-chromecast" }
 
 # The plugin ABI, pinned by commit. `guatiao` declares `links`, so a build holds one revision of it: the hosts this
 # serves pin the same one.
-guatiao = { git = "https://github.com/Boriken-Dev/guatiao", rev = "79c9a64b01e60d3d44edd3fdc5939d329a4fec40" }
-guatiao-serde = { git = "https://github.com/Boriken-Dev/guatiao", rev = "79c9a64b01e60d3d44edd3fdc5939d329a4fec40" }
+guatiao = { git = "https://github.com/Boriken-Dev/guatiao", rev = "59714ff29dde2e8a1213852ddb50d562cb200518" }
+guatiao-serde = { git = "https://github.com/Boriken-Dev/guatiao", rev = "59714ff29dde2e8a1213852ddb50d562cb200518" }
 
 # Matroska headers, tracks and frames, read before a file is sliced at a time.
 matroska-demuxer = { version = "0.8", default-features = false }
@@ -50,7 +50,7 @@ clap = { version = "=4.6.10", default-features = false, features = ["std", "deri
 sysinfo = { version = "=0.38.4", default-features = false, features = ["system"] }
 # TLS configuration, and length-prefixed frames, for the Cast channel (MPL-2.0).
 coqui-sslcontext = { git = "https://github.com/Boriken-Dev/coqui-sslcontext", rev = "9eecec496505f9931390496fbce97df42566a266" }
-coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "c8b3829786393f89f34b892d223a394d9af1e7d1" }
+coqui-transport = { git = "https://github.com/Boriken-Dev/coqui-transport", rev = "294c3784e8f802c70fc050b250d6da5024b13b16" }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 # The Cast envelope's one protobuf message, and the JSON inside it (MIT or Apache-2.0; prost Apache-2.0).
 prost = { version = "0.14", default-features = false, features = ["std", "derive"] }
