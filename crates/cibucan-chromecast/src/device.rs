@@ -208,9 +208,11 @@ pub(crate) fn takes(model: &str, shape: Option<&Shape>) -> Vec<Takes> {
     if video.is_empty() || matches!(shape, Some(Shape::Speaker | Shape::Group)) {
         return result;
     }
-    let dolby = [codec::AAC, codec::AC3, codec::EAC3];
-    let mp4 = with_pictures(video, &[codec::H264, codec::HEVC, codec::AV1], &dolby);
-    let ts = with_pictures(video, &[codec::H264], &dolby);
+    // Not Dolby: whether it plays is up to the television or amplifier behind the device, which nothing here is told, and
+    // a load of it that does not play takes seconds to be refused.
+    let aac = [codec::AAC];
+    let mp4 = with_pictures(video, &[codec::H264, codec::HEVC, codec::AV1], &aac);
+    let ts = with_pictures(video, &[codec::H264], &aac);
     let webm = with_pictures(
         video,
         &[codec::VP8, codec::VP9, codec::AV1],

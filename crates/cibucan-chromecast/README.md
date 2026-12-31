@@ -59,7 +59,8 @@ session.load(Media {
 
 Each entry of a receiver's `takes` is read from its model's name, as Google's
 [supported media](https://developers.google.com/cast/docs/media) lists it, and is marked `not_sure`. Several
-generations call themselves "Chromecast" and get the oldest one's limits. A device does not say why it refused a load:
+generations call themselves "Chromecast" and get the oldest one's limits. Dolby sound is not listed: whether it plays
+depends on the television or amplifier behind the device, which it does not tell. A device does not say why it refused a load:
 a refusal with no error code is reported as the format's, so that a host tries its next one.
 
 ## What a host must know

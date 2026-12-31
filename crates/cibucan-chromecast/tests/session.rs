@@ -113,6 +113,8 @@ fn a_device_at_a_typed_address_says_who_it_is() {
     assert_eq!(receiver.addresses, [device.address.to_string()]);
     assert!(receiver.takes.iter().all(|takes| takes.not_sure));
     assert!(receiver.takes.iter().any(|t| t.format == "video/mp4"));
+    let mut tracks = receiver.takes.iter().flat_map(|takes| &takes.tracks);
+    assert!(!tracks.any(|track| ["ac3", "eac3"].contains(&track.encoding.as_str())));
     assert_eq!(provider.found().expect("found").receivers, [receiver]);
     assert!(provider.add("http://203.0.113.7/").is_err());
 }
