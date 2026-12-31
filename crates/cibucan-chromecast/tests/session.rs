@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Instant;
 
 use cibucan::error;
-use cibucan::guatiao::Status;
+use cibucan::guatiao::{Status, Value};
 use cibucan::guatiao::library::{Object, ProviderError};
 use cibucan::receivers::{
     Action, Command, FailureCause, Found, FoundEvents, Media, MediaTrack, Phase, Receivers, Remote,
@@ -115,6 +115,12 @@ fn a_device_at_a_typed_address_says_who_it_is() {
     assert!(receiver.takes.iter().any(|t| t.format == "video/mp4"));
     let mut tracks = receiver.takes.iter().flat_map(|takes| &takes.tracks);
     assert!(!tracks.any(|track| ["ac3", "eac3"].contains(&track.encoding.as_str())));
+    for takes in &receiver.takes {
+        for track in takes.tracks.iter().filter(|track| track.encoding == "aac") {
+            let most = track.limits.get("max_channels");
+            assert_eq!(most, Some(&Value::from(2_u64)), "{}", takes.format);
+        }
+    }
     assert_eq!(provider.found().expect("found").receivers, [receiver]);
     assert!(provider.add("http://203.0.113.7/").is_err());
 }

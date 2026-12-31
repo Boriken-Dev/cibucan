@@ -12,7 +12,7 @@ All notable changes to this project are documented here. The format is based on
   playback changes, with a clock-driven mock and contract suite. An item can be loaded paused and carry the host's
   id for it, and a live window says whether its beginning moves.
 - `cibucan-chromecast`: Google Cast devices as receivers, with its plugin: found over multicast DNS (feature `mdns`)
-  or added by address, and controlled through the default media receiver.
+  or added by address, and controlled through the default media receiver. AAC is listed with two channels at most.
 - `cibucan-cast`: the Cast v2 channel and its messages, without an async runtime.
 - `cibucan`: a host can say how long the piece being made will be (`Making::length_ms`) and how long those
   after it (`Pieces::ahead_ms`). Both are optional, and an outlet that is told neither lists what it did.

@@ -8,7 +8,7 @@ use cibucan::guatiao::library::ProviderError;
 use cibucan::guatiao::{Map, Value};
 use cibucan::receivers::{Receiver, Shape, Takes, TrackTakes};
 use cibucan_media::formats::{codec, known, medium};
-use cibucan_media::limits::{MAX_FRAME_RATE, MAX_HEIGHT, MAX_WIDTH};
+use cibucan_media::limits::{MAX_CHANNELS, MAX_FRAME_RATE, MAX_HEIGHT, MAX_WIDTH};
 
 /// The longest name, model or status kept of what a device says.
 const TEXT_MOST: usize = 256;
@@ -148,10 +148,19 @@ fn track(kind: &str, encoding: &str, limits: Map) -> TrackTakes {
     }
 }
 
+/// AAC of more than two channels is loaded and then fails while it plays (seen on a SHIELD), so it is never offered.
+const AAC_CHANNELS: u64 = 2;
+
 fn sound(encodings: &[&str]) -> Vec<TrackTakes> {
     encodings
         .iter()
-        .map(|name| track(medium::SOUND, name, Map::new()))
+        .map(|&name| {
+            let mut limits = Map::new();
+            if name == codec::AAC {
+                limits.set(MAX_CHANNELS, AAC_CHANNELS);
+            }
+            track(medium::SOUND, name, limits)
+        })
         .collect()
 }
 
